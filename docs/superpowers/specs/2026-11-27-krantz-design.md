@@ -4,10 +4,13 @@ A local, single-user mail agent that watches IMAP folders, classifies new mail
 with an OpenAI-compatible API, and performs deterministic actions: IMAP
 operations, CalDAV changes, desktop notifications, and user-defined commands.
 
-- Date: 2026-11-27
+- Date: 2026-11-28 (revision 2)
 - Status: draft, awaiting review
 - Target: Linux desktop, one user, one daemon
-- Language: Go
+- Language: Python 3.13+ (developed and tested on 3.15)
+- Revision history: rev 1 selected Go/Rust-adjacent trade-offs; rev 2 switches
+  to Python, moves category settings into `config.toml`, and expresses action
+  blocks in TOML.
 
 ## 1. Purpose and scope
 
@@ -36,16 +39,16 @@ operations, CalDAV changes, desktop notifications, and user-defined commands.
 
 Exactly one `krantz run` process owns all mutable state at any time.
 
-- All mutable state lives in memory behind a single `sync.Mutex` and is
+- All mutable state lives in memory behind a single `threading.RLock` and is
   persisted as one JSON snapshot written atomically.
 - The daemon is the only process that writes `state.json`.
 - The CLI is a client of the daemon over a Unix socket for all mutations.
 - There is no database, no lock file protocol, no cross-process transaction,
   and no second service.
 - A second `krantz run` invocation refuses to start: it takes an exclusive
-  `flock` on the PID file for the lifetime of the process, which also handles
-  stale PID files after a crash. This lock protects process uniqueness only;
-  it is not a data lock.
+  `fcntl.flock` on the PID file for the lifetime of the process, which also
+  handles stale PID files after a crash. This lock protects process uniqueness
+  only; it is not a data lock.
 
 If the daemon is stopped, `krantz review` can still list pending items by
 reading `state.json` read-only, but approval requires the daemon. Pending
@@ -55,61 +58,92 @@ actions simply wait.
 
 ```
              ┌────────────────────── krantz run (one process) ─────────────────────┐
-  IMAP ─────►│ goroutine per watched folder (owns its own *imap.Client)             │
-             │   IDLE (re-issued every 25 min) → on EXISTS: UID FETCH → extract     │
-             │   → dedupe → out (buffered 64)                                       │
-             │   reconnect with exponential backoff + jitter; poll if no IDLE       │
+  IMAP ─────►│ thread per watched folder (owns its own imaplib.IMAP4 connection)   │
+             │   IDLE(duration=29m) → on EXISTS: UID SEARCH → UID FETCH → extract   │
+             │   → dedupe → out (queue.Queue, maxsize 64)                           │
+             │   reconnect with exponential backoff + jitter; poll if no IDLE        │
              │        │                                                             │
              │        ▼                                                             │
-             │ classifier pool (2 goroutines): llm.Classify → validate → policy     │
+             │ classifier pool (2 threads): llm.classify → validate → policy        │
              │        │                                                             │
              │        ▼                                                             │
-             │ action queue (buffered 64)                                           │
+             │ action queue (maxsize 64)                                            │
              │        │                                                             │
-             │ executor (1 goroutine): idempotency check → execute → audit → state  │
+             │ executor (1 thread): idempotency check → execute → audit → state     │
              │    ├─ imap.*      (move, copy, flag, seen, label, trash)             │
              │    ├─ calendar.*  (tentative hold, create event, RSVP)               │
-             │    ├─ notify      (beeep → DBus)                                     │
-             │    └─ command.*   (exec, JSON on stdin, no shell)                    │
+             │    ├─ notify      (notify-send over DBus)                            │
+             │    └─ command.*   (subprocess, JSON on stdin, no shell)              │
              │                                                                      │
-             │ state.json (mutex + atomic replace)   audit.jsonl (append-only)      │
+             │ state.json (RLock + atomic replace)   audit.jsonl (append-only)      │
              └───────────────────────────┬──────────────────────────────────────────┘
                                          │ NDJSON over $XDG_RUNTIME_DIR/krantz/krantz.sock
                               krantz CLI (status, review, approve, reject, undo, why)
 ```
 
-Why one executor: mailbox writes must be ordered and serialized. Two goroutines
+Why one executor: mailbox writes must be ordered and serialized. Two threads
 setting flags on the same account can interleave and produce surprising state. A
 single executor also gives one place for rate limiting, burst breaking, and
 idempotency keys. Reads are parallel; writes are never.
 
-Backpressure: bounded channels; the watcher blocks rather than dropping. At
-tens of messages per day this is invisible.
+Watchers have a dedicated connection each because `imaplib` connections are not
+thread-safe and IDLE holds the connection. The executor owns a separate
+connection per account, reused across actions.
 
-Panic containment: every goroutine runs under `defer recover()`; a poison
-message is logged, marked failed, and does not terminate the process.
+Backpressure: bounded queues; the watcher blocks rather than dropping. At tens
+of messages per day this is invisible.
+
+Panic containment: every thread body is wrapped so an unexpected exception is
+logged, the message is marked failed, and the process survives. The main thread
+also installs `sys.excepthook` and `threading.excepthook` for the same reason.
 
 ## 4. Repository layout
 
 ```
 krantz/
-  cmd/krantz/main.go          # single binary; subcommands below
-  internal/
-    config/     config.go, secrets.go, validate.go
-    categories/ parse.go, validate.go
-    imapx/      client.go, watcher.go, ops.go
-    extract/    mime.go, html.go, ics.go
-    llm/        client.go, prompt.go, schema.go, cache.go
-    policy/     engine.go, gates.go, limits.go
-    store/      store.go, jsonstore.go, state.go, atomic.go
-    calendar/   caldav.go, freebusy.go, invite.go
-    actions/    action.go, imap.go, calendar.go, notify.go, command.go
-    pipeline/   pipeline.go
-    daemon/     daemon.go, socket.go, reconcile.go
-    audit/      audit.go
-    cli/        *.go
+  pyproject.toml
+  requirements.txt            # pinned, hashes optional
+  src/krantz/
+    __main__.py               # python -m krantz
+    cli.py                    # argparse subcommands
+    config.py                 # tomllib load + validation
+    secrets.py                # password_cmd
+    categories.py             # Markdown + TOML action blocks
+    imapx/
+      client.py               # connect, LOGIN, LIST, STATUS
+      watcher.py              # IDLE loop, reconnect, poll fallback
+      ops.py                  # UID-scoped move/copy/flag/seen/label/trash
+    extract/
+      mime.py                 # email.policy.default
+      html.py                 # HTMLParser → text
+      ics.py                  # icalendar parts
+    llm/
+      client.py               # urllib.request, retries, caps
+      prompt.py               # prompt build, prompt_version
+      schema.py               # strict output validation
+      cache.py                # LRU cache.json
+    policy/
+      engine.py               # category → plan
+      gates.py                # auto/queue/never, dangerous floor
+      limits.py               # budget, burst breaker, token bucket
+    store/
+      state.py                # snapshot, RLock, prune
+      atomic.py               # temp + fsync + os.replace
+    calendar/
+      caldav_client.py        # caldav.DAVClient wrapper
+      freebusy.py             # overlap query
+      invite.py               # METHOD:REQUEST handling
+    actions/
+      registry.py
+      imap.py, calendar.py, notify.py, command.py
+    pipeline.py
+    daemon.py                 # wiring, signals, health
+    socket_server.py          # AF_UNIX + SO_PEERCRED
+    audit.py
   deploy/krantz.service
-  testdata/eml/               # golden messages
+  tests/
+    fakeimap.py               # in-process IMAP subset server
+    testdata/eml/             # golden messages
   docs/superpowers/specs/
 ```
 
@@ -134,16 +168,16 @@ do their work, print, exit. They never touch `state.json`.
 | PID file | `$XDG_RUNTIME_DIR/krantz/krantz.pid` |
 | Logs | stderr → journald |
 
-State directory is `0700`; `state.json`, `cache.json`, and `audit.jsonl` are
-`0600`. If `XDG_RUNTIME_DIR` is unset (rare outside a login session), the
-runtime directory falls back to `/run/user/<uid>`; if that is not writable, the
-daemon refuses to start with an explicit error rather than silently skipping the
-socket.
+State directory is `0700`; `state.json`, `cache.json`, `audit.jsonl`, and
+`bodies.log` are `0600`. If `XDG_RUNTIME_DIR` is unset (rare outside a login
+session), the runtime directory falls back to `/run/user/<uid>`; if that is not
+writable, the daemon refuses to start with an explicit error rather than
+silently skipping the socket.
 
 ## 6. Configuration
 
-TOML, loaded once at startup and validated; any error is fatal with a precise
-message. `SIGHUP` reloads config and categories.
+TOML, read with `tomllib`, validated once at startup; any error is fatal with a
+precise message. `SIGHUP` reloads config and categories.
 
 ```toml
 [general]
@@ -151,6 +185,11 @@ timezone = "Europe/Berlin"
 dry_run = false
 log_level = "info"                 # debug | info | warn | error
 log_message_bodies = false         # opt-in, separate 0600 file, never journald
+
+[categories]
+file = "~/.config/krantz/categories.md"
+default = "needs-review"
+confidence_threshold = 0.75
 
 [llm]
 base_url = "http://127.0.0.1:11434/v1"
@@ -166,7 +205,7 @@ send_body = true                   # false = headers only; see §14
 [account.work]
 host = "imap.example.org"
 port = 993
-tls = "implicit"                   # implicit | starttls
+tls = "implicit"                   # implicit | starttls | none
 username = "me@example.org"
 password_cmd = ["secret-tool", "lookup", "service", "krantz", "account", "work"]
 watch = ["INBOX", "INBOX/Newsletters"]
@@ -186,6 +225,10 @@ hold_calendar = "Krantz Holds"
 backend = "desktop"                # desktop | command | none
 max_per_minute = 6
 
+# [notify.command]
+# path = "/usr/local/bin/krantz-notify"
+# timeout_seconds = 10
+
 [limits]
 max_actions_per_hour = 60
 burst_threshold = 20
@@ -198,20 +241,22 @@ timeout_seconds = 20
 
 Rules:
 
-- `password_cmd` is executed with `exec.CommandContext`, no shell, argv exactly
-  as written; stdout is trimmed and must be non-empty. This supports
-  `secret-tool`, `pass`, `gopass`, `age`, or any script.
+- `password_cmd` is executed with `subprocess.run`, no shell, argv exactly as
+  written; stdout is trimmed and must be non-empty. This supports
+  `secret-tool`, `pass`, `gopass`, `age`, or any script. It is called on each
+  connection attempt, not cached on disk.
 - A literal `password` key is rejected unless `general.allow_plaintext = true`
   is also set; that combination logs a warning on every start.
-- `tls = "implicit"` requires TLS ≥ 1.2 with verified certificates.
-  `tls = "none"` requires `allow_insecure = true` and logs a warning.
+- `tls = "implicit"` uses `ssl.create_default_context()` with certificate and
+  hostname verification. `tls = "none"` requires `allow_insecure = true` and
+  logs a warning.
 - Every folder in `watch` must exist per IMAP `LIST` at startup; otherwise the
   config is rejected. Folder names are raw IMAP names.
 - Destination folders used by `imap.move`/`imap.copy`/`imap.label` are resolved
   against the live `LIST` at startup. A missing destination is a startup warning,
   not fatal (the account may be fixed later); at execution time it is a clean
   action failure with one notification, never a silent drop.
-- `time/tzdata` is imported so `time.LoadLocation` works in a static binary.
+- `timezone` is loaded with `zoneinfo.ZoneInfo`; startup fails if it is unknown.
 - Per-account `max_input_chars` overrides the global value for that account.
 - On `SIGHUP`, config and categories are re-read and swapped atomically. A
   reload failure keeps the previous version and logs an error; in-flight
@@ -220,16 +265,13 @@ Rules:
 ## 7. Category file
 
 One Markdown file, human-edited, validated at load. It has two roles: prose for
-the model, and an action block for the policy engine. The action block is
+the model, and TOML action blocks for the policy engine. Action blocks are
 stripped before the prompt is built.
 
-```md
----
-version: 1
-default_category: needs_review
-confidence_threshold: 0.75
----
+Global classification settings live in `config.toml` (§6), so the Markdown has
+no front matter.
 
+```md
 ## Invoice
 A bill, receipt, payment request, or tax document from a vendor.
 
@@ -237,28 +279,39 @@ Positive: "Rechnung", "invoice", "your receipt", an amount plus a due date.
 Negative: marketing that mentions a price; order confirmations without an amount.
 
 <!-- actions
-auto:
-  - imap.move: { folder: "Receipts" }
-  - notify: { urgency: normal }
+[[auto]]
+action = "imap.move"
+folder = "Receipts"
+
+[[auto]]
+action = "notify"
+urgency = "normal"
 -->
 
 ## Meeting invite
 A calendar invitation, or a mail proposing a concrete meeting time.
 
 <!-- actions
-auto:
-  - calendar.tentative_hold: { calendar: "Krantz Holds" }
-  - notify: { urgency: high }
-queue:
-  - calendar.rsvp: { response: accept }
+[[auto]]
+action = "calendar.tentative_hold"
+calendar = "Krantz Holds"
+
+[[auto]]
+action = "notify"
+urgency = "high"
+
+[[queue]]
+action = "calendar.rsvp"
+response = "accept"
 -->
 
 ## Newsletter
 Bulk or promotional mail the user did not personally write.
 
 <!-- actions
-auto:
-  - imap.move: { folder: "Newsletters" }
+[[auto]]
+action = "imap.move"
+folder = "Newsletters"
 -->
 
 ## Needs review
@@ -266,38 +319,41 @@ Anything that does not clearly fit another category, or that the model is
 unsure about.
 
 <!-- actions
-auto:
-  - notify: { urgency: normal }
+[[auto]]
+action = "notify"
+urgency = "normal"
 -->
 ```
 
 Marking mail as read (`imap.seen`) is a dangerous action and is therefore
-downgraded to the queue; add `allow_dangerous_auto: true` to the block to opt in
+downgraded to the queue; add `allow_dangerous_auto = true` to the block to opt in
 per category.
 
 ### Parsing rules
 
-- YAML front matter (optional): `version`, `default_category`,
-  `confidence_threshold`, `model` (optional override). Unknown keys are errors.
 - Each `## <Name>` starts a category. The slug is the name lowercased, spaces
   replaced by `-`, other characters removed, and repeated `-` collapsed.
-- Prose under the heading, excluding the `<!-- actions ... -->` block, is what
-  the model sees, verbatim.
-- The first `<!-- actions ... -->` block per category is parsed as YAML with
-  strict unknown-field rejection. Actions must be grouped under `auto`,
-  `queue`, or `never`, and each list item must be a single-key mapping of
-  action name to params (or null).
-- No block means `auto: [notify]`.
+- Prose under the heading, excluding `<!-- actions ... -->`, is what the model
+  sees, verbatim.
+- The first `<!-- actions ... -->` block per category is parsed with
+  `tomllib.loads`. Each `[[auto]]`, `[[queue]]`, `[[never]]` entry is a table
+  whose `action` key names a registered action; remaining keys are its params.
+  Unknown keys are passed to the action's validator, which rejects unknown
+  params. Duplicate entries are allowed and keep their order.
+- `allow_dangerous_auto` is a top-level boolean in the block, default `false`.
+- No block means `auto = [notify]` with normal urgency.
 - A category name may appear once. Slugs must be unique.
-- `default_category` must exist, must have no actions other than `notify`, and
-  is used when the model output is unknown or below threshold.
-- `version` must be `1`; other values are rejected.
+- `categories.default` must name an existing category, must have no actions
+  other than `notify`, and is used when the model output is unknown or below
+  threshold.
+- Markdown constructs other than `##` headings and HTML comments are treated as
+  plain prose; there is no HTML rendering and no link processing.
 
 ### Hard floor (safety downgrade)
 
 Actions that are irreversible or hide mail are *dangerous*. If listed under
 `auto`, they are downgraded to `queue` at load time with a warning unless the
-category block sets `allow_dangerous_auto: true`:
+category block sets `allow_dangerous_auto = true`:
 
 `imap.trash`, `imap.seen`, `calendar.create_event`, `calendar.rsvp`.
 
@@ -306,14 +362,18 @@ silently enable them.
 
 ## 8. Classification contract
 
-Request: `POST {base_url}/chat/completions` with `temperature: 0`,
-`max_tokens` bounded, and a `response_format` negotiated per endpoint:
+Request: `POST {base_url}/chat/completions` via `urllib.request` with a
+`ssl.create_default_context()`, `timeout = llm.timeout_seconds`, and
+`Accept-Encoding: identity`. `temperature: 0`, `max_tokens` bounded, and a
+`response_format` negotiated per endpoint:
 
 1. `{"type":"json_schema","json_schema":{...}}` if the endpoint supports it,
 2. else `{"type":"json_object"}`,
 3. else prompt-only JSON.
 
-The negotiated capability is cached in `state.json` (`llm_caps`).
+The negotiated capability is cached in `state.json` (`llm_caps`). A rejected
+`response_format` (HTTP 400 with a recognizable message) downgrades the
+capability and retries immediately; no manual configuration is needed.
 
 Message text: headers (`From`, `To`, `Cc`, `Subject`, `Date`, `List-Id`,
 `Reply-To`) plus, when `send_body` is true, up to `max_input_chars` of the best
@@ -363,23 +423,29 @@ Output:
 
 Validation, all fatal to the individual classification (not to the daemon):
 
+- The decoded value must be a JSON object; top-level keys are limited to
+  `category`, `confidence`, `reason`, `facts`.
 - `category` must be a known slug or the literal `unknown`.
-- `confidence` is a number in `[0,1]`.
-- `reason` is at most 200 characters.
-- `facts` is optional; only the typed fields above are accepted. Unknown
-  top-level fields are rejected (`Decoder.DisallowUnknownFields`).
-- Timestamps must parse as RFC 3339 with an offset; timezone-less values are
-  rejected rather than guessed.
+- `confidence` is a number (not bool) in `[0,1]`.
+- `reason` is a string of at most 200 characters.
+- `facts` is optional; only the typed fields above are accepted, with unknown
+  fields rejected. `amount.value` is a decimal string and `amount.currency` a
+  three-letter uppercase code, both kept as strings to avoid float rounding.
+  `event.start`/`event.end` must be RFC 3339 with an explicit offset;
+  `datetime.fromisoformat` plus a `tzinfo is None` check enforces this.
+  Timezone-less values are rejected rather than guessed.
+- The response body is read with a hard cap of `max_response_bytes`; exceeding
+  it is a failure.
 
 Failure handling: one repair attempt appending "your previous output was
 invalid: <error>"; then a second attempt with the fallback model if configured;
 then `needs_review` with `reason = invalid_model_output` and a warning
-notification. HTTP 429/5xx/timeout: retry twice with backoff, then
-`needs_review`. Never block the pipeline indefinitely.
+notification. HTTP 429/5xx/timeout/connection error: retry twice with backoff,
+then `needs_review`. Never block the pipeline indefinitely.
 
 Caching: key = SHA-256 of (normalized message content + prompt_version + model),
-where `prompt_version` hashes the system prompt and the category file. Cached
-classifications skip the API. Cache is LRU-capped at 5000 entries in
+where `prompt_version` hashes the system prompt and the category file bytes.
+Cached classifications skip the API. Cache is LRU-capped at 5000 entries in
 `cache.json`.
 
 ## 9. Policy engine
@@ -391,9 +457,9 @@ Decision order:
 
 1. `dry_run` → plan is recorded in the audit log and executed for nothing;
    notifications suppressed.
-2. Category is `unknown`, or confidence < `confidence_threshold` → use
-   `default_category` and force `notify` + queue any other actions.
-3. Category is `never` for this action → skip, audit the skip.
+2. Category is `unknown`, or confidence < `confidence_threshold` → use the
+   configured default category and queue any action other than `notify`.
+3. Action is under `never` → skip, audit the skip.
 4. Action is dangerous and in `auto` → downgraded to `queue` (see §7).
 5. `pause` is set, or the hourly action budget is exhausted, or the burst
    breaker tripped → queue everything except `notify`.
@@ -404,37 +470,45 @@ pauses *actions* (not classification), emits one notification, and resumes
 automatically after the window. This bounds the damage of a mis-tuned category
 or a mail loop.
 
+Budget and burst counters live in `state.json` under `counters` and are
+persisted with each plan.
+
 ## 10. Actions
 
 All actions implement:
 
-```go
-type Action interface {
-    Name() string
-    Validate(params map[string]any) error
-    Plan(msg Message, facts Facts, params map[string]any) (Plan, error)
-    Execute(ctx context.Context, p Plan) (Result, error)
-    Reverse(p Plan) (Undo, bool)
-}
+```python
+class Action(Protocol):
+    name: str
+    def validate(self, params: dict) -> None: ...
+    def plan(self, msg: Message, facts: Facts, params: dict) -> Plan: ...
+    def execute(self, plan: Plan) -> Result: ...
+    def reverse(self, plan: Plan) -> Undo | None: ...
 ```
 
 ### IMAP (`imap.*`)
 
 | Action | Params | Notes |
 |---|---|---|
-| `imap.move` | `folder` | `UID MOVE`; fallback `UID COPY` + `UID STORE +FLAGS \Deleted` + targeted `EXPUNGE` |
+| `imap.move` | `folder` | `UID MOVE`; fallback `UID COPY` + `UID STORE +FLAGS \Deleted` + targeted `UID EXPUNGE` when UIDPLUS is present |
 | `imap.copy` | `folder` | `UID COPY` |
 | `imap.flag` | `flag` (default `\Flagged`) | `UID STORE +FLAGS` |
 | `imap.unflag` | `flag` | `UID STORE -FLAGS` |
-| `imap.seen` | `value` (bool) | dangerous; hidden mail |
-| `imap.label` | `label` | Gmail/label servers: copy to the label folder; if the folder is absent, fail cleanly |
+| `imap.seen` | `value` (bool) | dangerous; hides mail |
+| `imap.label` | `label` | Gmail/label servers: copy to the label folder; if absent, fail cleanly |
 | `imap.trash` | — | dangerous; move to `trash_folder`, never `EXPUNGE` the mailbox |
 
-Every operation is UID-scoped on a dedicated connection obtained from the
-watcher's client, or a fresh short-lived connection. No global `EXPUNGE`. No
-flag changes on UIDs that were not just classified.
+Every operation is UID-scoped on the executor's per-account connection. The
+source folder is selected immediately before the operation; the connection is
+not shared with watchers. No global `EXPUNGE`: if UIDPLUS is unavailable, the
+copy fallback leaves the `\Deleted` flag in place and logs instead of expunging.
+No flag changes on UIDs that were not just classified.
 
 ### Calendar (`calendar.*`)
+
+All calendar work runs in the executor thread; `caldav.DAVClient` is not shared
+across threads. Calls use a 30-second timeout where the client supports it; a
+timeout is an action failure, not a daemon failure.
 
 - `calendar.tentative_hold`: requires `facts.event`; queries the target
   calendar for overlap in `[start-15m, end+15m]`; if free, creates a VEVENT with
@@ -449,25 +523,33 @@ flag changes on UIDs that were not just classified.
   server", leaves the message untouched, and notifies once.
 
 Invitation detection is independent of the category: any `text/calendar` part
-with `METHOD:REQUEST` produces facts, so a misclassified invite still cannot
-cause an RSVP without the `calendar.rsvp` policy.
+with `METHOD:REQUEST` produces facts via `icalendar`, so a misclassified invite
+still cannot cause an RSVP without the `calendar.rsvp` policy. `METHOD:CANCEL`
+never creates or updates a hold: it notifies and queues the message for review.
+`METHOD:REPLY` only updates an existing event's attendee status and is queued
+when a matching UID is found.
 
 ### Notification (`notify`)
 
-`beeep.Notify(title, body, icon)` over DBus. Title is the category display
-name; body is `From — Subject`, truncated to 120 characters. Token bucket
-enforced at `max_per_minute`; duplicate notifications for the same message are
-suppressed. Coalescing: more than 5 pending notifications in 10 seconds →
-one summary notification. A missing notification daemon (beeep returns an
-error) is logged and never fails the action or the pipeline.
+`notify-send` via `subprocess.run` with `--app-name=krantz`, `--urgency`, and a
+fixed icon. Title is the category display name; body is `From — Subject`,
+truncated to 120 characters. Token bucket enforced at `max_per_minute`;
+duplicate notifications for the same message are suppressed. Coalescing: more
+than 5 pending notifications in 10 seconds → one summary notification. A missing
+notification daemon (non-zero exit or `FileNotFoundError`) is logged and never
+fails the action or the pipeline.
+
+Backends: `desktop` (above), `command` (runs the configured
+`[notify.command] path` with the same JSON-on-stdin contract as `command.*`,
+timeout from config, output capped and audited), and `none` (log only).
 
 ### Command (`command.<name>`)
 
 Configuration in `[actions.command.<name>]`; referenced from categories as
 `command.<name>` with optional params. Execution:
 
-- `exec.CommandContext`, argv exactly as configured (no shell), environment
-  reduced to `PATH`, `HOME`, `LANG`, `KRANTZ_*`, and a scrubbed set.
+- `subprocess.run`, argv exactly as configured (no shell), environment reduced
+  to `PATH`, `HOME`, `LANG`, `KRANTZ_*`, and a scrubbed set.
 - Payload on stdin:
 
 ```json
@@ -486,8 +568,7 @@ Configuration in `[actions.command.<name>]`; referenced from categories as
 }
 ```
 
-- No message body is passed unless the command config sets
-  `send_body = true`.
+- No message body is passed unless the command config sets `send_body = true`.
 - Timeout from config; stdout/stderr capped at 4 KiB and stored in the audit
   record.
 - Non-zero exit is an action failure. Retried at most twice with backoff, then
@@ -503,11 +584,11 @@ Configuration in `[actions.command.<name>]`; referenced from categories as
   "version": 1,
   "paused": false,
   "folders": {
-    "work/INBOX": { "uidvalidity": 1234, "last_uid": 5678, "last_seen": "2026-11-27T09:00:00Z" }
+    "work/INBOX": { "uidvalidity": 1234, "last_uid": 5678, "last_seen": "2026-11-28T09:00:00Z" }
   },
   "seen": {
     "<sha256(account|message-id)>": {
-      "at": "2026-11-27T09:00:00Z",
+      "at": "2026-11-28T09:00:00Z",
       "folder": "INBOX",
       "uid": 5678,
       "category": "invoice",
@@ -518,7 +599,7 @@ Configuration in `[actions.command.<name>]`; referenced from categories as
   "pending": [
     {
       "id": "9f2c8a1b4e6d4f0a9b3c2d1e5f607182",
-      "created_at": "2026-11-27T09:00:00Z",
+      "created_at": "2026-11-28T09:00:00Z",
       "status": "pending",
       "account": "work",
       "folder": "INBOX",
@@ -538,31 +619,40 @@ Configuration in `[actions.command.<name>]`; referenced from categories as
       "action_id": "9f2c...",
       "kind": "imap.move",
       "reverse": { "account": "work", "folder": "Receipts", "uid": 4711, "to": "INBOX" },
-      "at": "2026-11-27T09:00:01Z"
+      "at": "2026-11-28T09:00:01Z"
     }
   ],
   "counters": {
-    "hour_started": "2026-11-27T09:00:00Z",
+    "hour_started": "2026-11-28T09:00:00Z",
     "actions_this_hour": 3,
-    "paused_until": "2026-11-27T09:01:00Z"
+    "paused_until": "2026-11-28T09:01:00Z"
   },
   "llm_caps": { "response_format": "json_object" }
 }
 ```
 
+IDs are 16 random bytes from `secrets.token_hex(16)`.
+
+Dedupe key: `SHA-256(account + "|" + message-id)` when a Message-ID exists;
+otherwise `SHA-256(account + "|" + uidvalidity + "|" + uid + "|" + sha256(raw
+headers + body))`. The fallback is deliberately content-based so a re-delivered
+copy without a Message-ID is still recognized.
+
 Permissions: `state.json` is `0600`, its directory `0700`.
 
 ### Atomic persistence
 
-```go
-tmp, err := os.CreateTemp(dir, ".state-*")   // 0600
-// encode JSON to tmp
-tmp.Sync()
-tmp.Close()
-os.Rename(tmp.Name(), path)                  // atomic publish
-d, _ := os.Open(dir)
-d.Sync()
-d.Close()
+```python
+fd, tmp = tempfile.mkstemp(dir=dir, prefix=".state-")
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(snapshot, f, ensure_ascii=False, sort_keys=True)
+    f.flush()
+    os.fsync(f.fileno())
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)          # atomic publish
+dfd = os.open(dir, os.O_RDONLY)
+os.fsync(dfd)
+os.close(dfd)
 ```
 
 A `.bak` copy of the previous good snapshot is kept. If both fail to parse, the
@@ -570,8 +660,10 @@ daemon does not crash-loop: it logs, starts with empty state, and reconciles
 from IMAP over the last 7 days. A parse failure is never silently ignored.
 
 Every mutation sequence (mark seen + enqueue plans + write undo) is applied to
-the in-memory snapshot under the mutex and then persisted once. The snapshot is
-the commit point.
+the in-memory snapshot under the lock and then persisted once. Serialization and
+the atomic replace happen while the lock is held; the file is small and this
+happens tens of times per day, so contention is irrelevant and the invariant is
+easy to reason about.
 
 ### Crash windows and idempotency
 
@@ -605,9 +697,9 @@ generations kept. Records contain no message body by default.
 `SHA-256(account + "|" + message-id)`.
 
 ```json
-{"ts":"2026-11-27T09:00:00Z","kind":"classification","account":"work","folder":"INBOX","uid":4711,"message_id_hash":"…","category":"invoice","confidence":0.92,"model":"qwen2.5:7b-instruct","prompt_version":"…","latency_ms":840,"tokens_in":1200,"tokens_out":80}
-{"ts":"2026-11-27T09:00:01Z","kind":"action","action_id":"9f2c…","action":"imap.move","params":{"folder":"Receipts"},"status":"ok","duration_ms":120}
-{"ts":"2026-11-27T09:00:01Z","kind":"queue","action_id":"9f2c…","reason":"dangerous action"}
+{"ts":"2026-11-28T09:00:00Z","kind":"classification","account":"work","folder":"INBOX","uid":4711,"message_id_hash":"…","category":"invoice","confidence":0.92,"model":"qwen2.5:7b-instruct","prompt_version":"…","latency_ms":840,"tokens_in":1200,"tokens_out":80}
+{"ts":"2026-11-28T09:00:01Z","kind":"action","action_id":"9f2c…","action":"imap.move","params":{"folder":"Receipts"},"status":"ok","duration_ms":120}
+{"ts":"2026-11-28T09:00:01Z","kind":"queue","action_id":"9f2c…","reason":"dangerous action"}
 ```
 
 `log_message_bodies = true` writes bodies to a separate `bodies.log` with
@@ -616,10 +708,12 @@ generations kept. Records contain no message body by default.
 ## 13. Control socket
 
 - Path: `$XDG_RUNTIME_DIR/krantz/krantz.sock`, directory `0700`, socket `0600`.
-- Peer credentials checked with `SO_PEERCRED`; only the daemon's UID may
-  connect. Linux-only, matching the target.
+- Peer credentials checked with `SO_PEERCRED`:
+  `struct.unpack("3i", conn.getsockopt(SOL_SOCKET, SO_PEERCRED, 12))` yields
+  `(pid, uid, gid)`; only the daemon's UID may connect. Linux-only, matching the
+  target.
 - Protocol: newline-delimited JSON, one request per line, one response per
-  line; scanner capped at 1 MiB.
+  line; reads capped at 1 MiB.
 
 ```json
 {"cmd":"approve","args":{"id":"9f2c…"}}
@@ -628,7 +722,9 @@ generations kept. Records contain no message body by default.
 
 Commands: `status`, `review`, `why`, `approve`, `reject`, `undo`, `pause`,
 `resume`. Unknown commands and malformed JSON return `{"ok":false,"error":…}`
-without closing the daemon.
+without stopping the server. The server uses `socketserver.ThreadingMixIn` with
+`UnixStreamServer`; handlers only enqueue work for the executor, they never
+touch IMAP, CalDAV, or the state file directly.
 
 `why <id>` returns the stored classification, facts, policy decision, and the
 plan — the primary debugging tool for "why did it do that".
@@ -647,11 +743,11 @@ Threats and mitigations:
 | Mail loop / flood | dedupe by account+Message-ID, per-UID cursors, burst breaker, hourly budget, coalesced notifications |
 | Duplicate actions after crash | `in_flight` + server-side reconciliation; idempotent operations |
 | Credential leak | `password_cmd` only, `0600` files, no secrets in logs or audit, memory-only |
-| Malicious endpoint / proxy | response size cap, timeouts, TLS verification, strict JSON decoding |
+| Malicious endpoint / proxy | response size cap, timeouts, TLS verification, strict JSON validation |
 | Malicious category file (if copied from elsewhere) | strict schema, action registry, dangerous-action floor |
 | Local privilege escalation via socket | `0700` dir, `0600` socket, peer UID check |
 | Command action injection | no shell, argv list, JSON on stdin, scrubbed env, timeout, output cap |
-| Resource exhaustion | max message bytes, max attachment parse size, bounded channels, body cap |
+| Resource exhaustion | max message bytes, max attachment parse size, bounded queues, body cap |
 | Silent failure | every failure path produces an audit record; repeated failures produce one notification |
 
 Additional rules:
@@ -663,59 +759,85 @@ Additional rules:
 - Mail bodies are sent to the configured LLM endpoint. The config example
   points at a local endpoint; using a hosted API is a documented privacy
   decision, not a default hidden side effect.
-- `SIGTERM` drains the action queue with a 10-second deadline; unexecuted items
-  remain `pending`.
+- `SIGTERM`/`SIGINT` drains the action queue with a 10-second deadline;
+  unexecuted items remain `pending`.
+- The daemon runs with the systemd hardening from §17; it never needs root.
 
 ## 15. Error handling and reconnects
 
-- IMAP connect: `LOGIN`, verify `CAPABILITY`, `LIST` watched folders, then
-  `SELECT` read-write. Missing folder or failed login is fatal at startup and
+- IMAP connect: `imaplib.IMAP4_SSL` (implicit TLS) or `IMAP4` + `starttls()`,
+  `login()`, capability check, `LIST` watched folders, then `select()` the
+  folder read-write. Missing folder or failed login is fatal at startup and
   non-fatal on reconnect.
-- IDLE: re-issue every 25 minutes or when the server returns `* OK`. On
-  `EXISTS`, fetch `UID SEARCH UID <last_uid+1>:*`. If the server lacks IDLE,
-  poll every `poll_interval_seconds`.
-- UIDVALIDITY change: reset the cursor, scan messages since
-  `now - 7 days` in read-only mode, and process only those not in `seen`.
+- IDLE requires Python ≥3.13. Use
+  `with conn.idle(duration=1740) as idler: for typ, data in idler:` and break on
+  `EXISTS`; leaving the context sends `DONE`. If the server's `CAPABILITY`
+  lacks `IDLE`, poll every `poll_interval_seconds` with `NOOP`/`STATUS`.
+- On `EXISTS`, fetch `UID SEARCH UID <last_uid+1>:*`. IMAP normalizes
+  reversed ranges, so `*` can return the already-seen highest UID; results are
+  therefore filtered to UIDs strictly greater than the cursor. The watcher
+  processes results in ascending UID order and advances `last_uid` only after
+  the message is handed to the classifier queue.
+- UIDVALIDITY change: reset the cursor, scan messages since `now - 7 days` in
+  read-only mode, and process only those not in `seen`. The connection is
+  re-selected read-write afterwards.
 - Disconnect: exponential backoff from 1 s to 5 minutes with jitter, unlimited
   attempts, one notification per hour maximum while degraded.
-- Per-operation deadlines: IMAP 30 s, LLM 60 s, command from config, CalDAV
-  30 s.
+- Per-operation deadlines: IMAP 30 s (socket timeout), LLM
+  `timeout_seconds`, command from config, CalDAV 30 s.
 - Circuit breaker for the LLM: five consecutive transport failures → stop
   calling for 60 s, queue classifications as `needs_review` with a warning,
   resume automatically.
 
 ## 16. Testing
 
-Unit and integration tests run with `go test ./...`, `-race` in CI, and
-`-fuzz` for parsers.
+`pytest` runs the suite; `pytest-timeout` guards hangs. Parsers get
+`hypothesis` property tests.
 
-- **IMAP**: `go-imap/v2/imapserver` in-process. Cases: IDLE wake, fetch of a new
-  UID, MOVE with fallback, UIDVALIDITY reset, reconnect, unsupported IDLE
-  → polling, folder missing.
-- **CalDAV**: `go-webdav`'s CalDAV server in-process. Cases: overlap detection,
-  tentative hold created, duplicate UID not recreated, RSVP property rewritten,
-  server without scheduling.
-- **LLM**: `httptest` server. Cases: valid JSON, unknown category, confidence
-  out of range, malformed JSON, oversized response, 429, 500, timeout,
-  `response_format` rejected then accepted, prompt-injection fixture.
+- **IMAP**: `tests/fakeimap.py`, a threaded `socketserver` speaking the subset
+  we use (`CAPABILITY`, `LOGIN`, `LIST`, `SELECT`, `STATUS`, `UID SEARCH`,
+  `UID FETCH`, `UID STORE`, `UID COPY`, `UID MOVE`, `IDLE`/`DONE`, `LOGOUT`).
+  Cases: IDLE wake, new UID fetch, MOVE with fallback, UIDVALIDITY reset,
+  reconnect, unsupported IDLE → polling, folder missing. The fake can inject a
+  drop mid-IDLE to exercise backoff.
+- **CalDAV**: Radicale (pure Python, a dev dependency) started by a fixture on
+  a free localhost port with a temporary storage directory. Cases: overlap
+  detection, tentative hold created, duplicate UID not recreated, RSVP property
+  rewritten, server without scheduling.
+- **LLM**: `http.server.ThreadingHTTPServer` fixture. Cases: valid JSON, unknown
+  category, confidence out of range, malformed JSON, oversized response, 429,
+  500, timeout, `response_format` rejected then accepted, prompt-injection
+  fixture.
 - **Categories**: table tests for parsing, slug collisions, unknown action,
-  dangerous-action downgrade; fuzz the parser.
+  dangerous-action downgrade; `hypothesis` fuzzes the parser and the action
+  block decoder.
 - **Policy**: full matrix of category × gate × dry-run × budget × burst.
 - **Store**: atomic write, truncated file, corrupt file, `.bak` recovery,
-  prune.
+  prune, and a crash simulation that leaves `in_flight` and asserts
+  reconciliation.
 - **End-to-end**: fixture `.eml` files through extract → classify (fake
-  endpoint) → policy → action (in-process servers) → assert audit and state.
-- **Race**: the pipeline test runs under `-race` with concurrent watchers.
+  endpoint) → policy → action (fake IMAP + Radicale) → assert audit and state.
+- **Concurrency**: stress test with many watchers enqueueing while the executor
+  runs; assert no lost updates and a clean 10-second shutdown. Run the suite
+  under `python -X dev -W error` and repeat the concurrency tests.
 
 Golden classification quality (does the model pick the right category?) is not
-a unit test. It is a separate `go test -tags=eval` harness that requires a real
+a unit test. It is a separate `pytest -m eval` harness that requires a real
 endpoint and prints an accuracy/latency/cost table for a corpus.
 
 ## 17. Deployment
 
-- Static build: `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" ./cmd/krantz`.
-- Install to `~/.local/bin/krantz`; unit to
-  `~/.config/systemd/user/krantz.service`.
+- Recommended: a dedicated venv, then install the package.
+
+```sh
+python3.13 -m venv ~/.local/share/krantz/venv
+~/.local/share/krantz/venv/bin/pip install --require-virtualenv .
+```
+
+- Lockfile: `requirements.txt` with exact pins generated from the venv
+  (`pip freeze`); `pyproject.toml` keeps compatible ranges. `lxml` (via
+  `caldav`) ships manylinux wheels; a compiler is not required on x86_64.
+- Unit to `~/.config/systemd/user/krantz.service`.
 
 ```ini
 [Unit]
@@ -723,7 +845,7 @@ Description=krantz mail agent
 After=network-online.target
 
 [Service]
-ExecStart=%h/.local/bin/krantz run
+ExecStart=%h/.local/share/krantz/venv/bin/krantz run
 Restart=on-failure
 RestartSec=10
 RuntimeDirectory=krantz
@@ -743,38 +865,47 @@ WantedBy=default.target
   reachability, category validity, and socket/state writability, then exits
   non-zero on the first failure. This is the pre-flight before enabling the
   service.
+- Startup asserts `sys.version_info >= (3, 13)` and fails with a clear message
+  on older interpreters, because `imaplib.idle()` is required.
 
 ## 18. Dependencies
 
-| Purpose | Module | Version |
-|---|---|---|
-| IMAP + IDLE + MOVE | `github.com/emersion/go-imap/v2` | v2.0.0-beta.9 |
-| MIME | `github.com/emersion/go-message` | v0.18.2 |
-| CalDAV | `github.com/emersion/go-webdav` | v0.8.0 |
-| iCalendar | `github.com/arran4/golang-ical` | v0.3.8 |
-| Desktop notify | `github.com/gen2brain/beeep` | v0.12.0 |
-| TOML | `github.com/BurntSushi/toml` | v1.6.0 |
-| Markdown AST | `github.com/yuin/goldmark` | v1.8.7 |
-| Action block | `gopkg.in/yaml.v3` | v3.0.1 |
-| errgroup | `golang.org/x/sync` | latest |
-| HTML tokenizer | `golang.org/x/net/html` | latest |
-| Peer credentials | `golang.org/x/sys/unix` | latest |
-| Goroutine leak check | `go.uber.org/goleak` | latest, test only |
+Runtime:
 
-Deliberately absent: an OpenAI SDK (plain `net/http`), a database driver, and
-any cgo dependency. `go.sum` is committed; versions are pinned.
+| Purpose | Package | Version |
+|---|---|---|
+| CalDAV client | `caldav` | 3.7.x |
+| iCalendar parse/build | `icalendar` | 7.3.x |
+| Everything else | Python standard library | 3.13+ |
+
+Standard-library pieces doing real work: `imaplib`, `email` +
+`email.policy.default`, `html.parser`, `tomllib`, `json`, `urllib.request`,
+`ssl`, `socket`, `socketserver`, `subprocess`, `zoneinfo`, `logging`,
+`threading`, `queue`, `hashlib`, `tempfile`, `fcntl`, `struct`, `argparse`.
+
+`caldav` brings `lxml`, `niquests`, `dnspython`, `python-dateutil`, `pyyaml`,
+`recurring-ical-events`, and `calendaring-config`. That is an accepted cost for
+a maintained RFC 4791 client; we do not call those libraries directly.
+
+Dev only: `pytest`, `pytest-timeout`, `hypothesis`, `radicale`, `ruff`, `mypy`.
+
+Deliberately absent: an OpenAI SDK (plain `urllib.request`), a database driver,
+`requests`/`httpx` (stdlib HTTP is sufficient at this volume), and any compiled
+dependency we import ourselves.
 
 ## 19. Milestones
 
 **M0 — Offline skeleton.**
 Config load/validate, category parse/validate, `classify --eml`,
 `categories validate`, `check` against a mock endpoint. Acceptance: fixtures
-classify against `httptest`; invalid category files fail with a precise message.
+classify against a local `http.server`; invalid category files fail with a
+precise message.
 
 **M1 — Ingest and classify.**
 Watcher with IDLE/poll, dedupe, extraction, LLM client with negotiation and
-validation, audit, dry-run logging. Acceptance: in-process IMAP server test,
-`-race` clean, injection fixture cannot alter the action plan.
+validation, audit, dry-run logging. Acceptance: fake IMAP server test,
+injection fixture cannot alter the action plan, clean shutdown under
+`pytest-timeout`.
 
 **M2 — Act.**
 State store, policy engine, executor, IMAP actions, notifications, review
@@ -783,13 +914,12 @@ crash simulation reconciles correctly, dangerous actions queue.
 
 **M3 — Calendar.**
 CalDAV client, overlap check, tentative hold, invite facts, RSVP queue.
-Acceptance: in-process CalDAV tests; conflicting invite never silently
-accepted.
+Acceptance: Radicale tests; conflicting invite never silently accepted.
 
 **M4 — Harden.**
 Reconnect/backoff, UIDVALIDITY reset, burst breaker, circuit breaker, systemd
-unit, fuzz targets, documentation. Acceptance: soak test with a simulated
-flaky server; no goroutine leak (`goleak`).
+unit, parser fuzzing, documentation. Acceptance: soak test against a flaky fake
+server; no thread leaks after shutdown.
 
 **M5 — Tune.**
 Golden corpus, category examples, eval harness, cost/latency report.
@@ -811,34 +941,47 @@ Evolution is achieved through seams, in order of cost:
    stdin, no shell. This is the supported plugin mechanism.
 3. **Control socket**: already present; a tray app, an Evolution-side helper, or
    an MCP/JSON-RPC bridge can query and approve without changing the daemon.
-4. **Later, optional**: embedded Starlark (`go.starlark.net`) for in-process
-   actions without a rebuild; a SQLite store implementation behind `store.Store`
-   if volume or multi-machine use ever demands it.
+4. **Later, optional**: in-process action discovery via
+   `[project.entry-points."krantz.actions"]` (a Python-specific advantage over
+   Go), and a SQLite store behind `store.Store` if volume or multi-machine use
+   ever demands it.
 
-Go's `plugin` package is explicitly rejected: Linux-only, build-ID fragile,
-and unnecessary given the above.
+Unlike Go, Python has no ABI plugin problem; a third-party package can register
+actions through entry points without rebuilding anything. That is a genuine
+argument for Python here.
 
 ## 21. Risks
 
 | Risk | Mitigation |
 |---|---|
-| `go-imap/v2` is beta (v2.0.0-beta.9) | pin the exact version; isolate behind `imapx` interfaces; `go-imap` v1 fallback if an upgrade blocks |
-| `golang-ical` less complete than Python's `icalendar` | keep the parsed surface small (UID, SEQUENCE, METHOD, DTSTART/DTEND, ORGANIZER, ATTENDEE, SUMMARY, LOCATION); helper for property rewrite; test with real invites |
-| CalDAV scheduling varies by server | local event creation + queued RSVP; explicit "not supported" path; no silent success |
+| `imaplib.idle()` requires Python ≥3.13 | explicit version check at startup; document the requirement; 3.15 tested |
+| No static binary; venv drift | pinned `requirements.txt` from a clean venv; systemd points at the venv; `krantz check` reports interpreter and package versions |
+| `caldav`'s dependency tree (lxml, niquests, pyyaml, …) | isolate behind `calendar/caldav_client.py`; only that module imports it; keep a narrow used surface |
 | Small local models misclassify | confidence threshold, `needs_review`, fallback model, eval corpus |
+| Thread bugs (lost updates, shutdown races) | one lock, one writer thread, bounded queues, concurrency stress tests, `python -X dev` |
 | Category file grows unwieldy | single file, validated, `categories validate`, `why` explains decisions |
 | Prompt/category drift changes behavior | `prompt_version` in audit; cache keyed on it |
+| `notify-send` absent or no notification daemon | failure logged, never fatal; `notify.backend = "command"` alternative |
+| CalDAV scheduling varies by server | local event creation + queued RSVP; explicit "not supported" path; no silent success |
 
 ## 22. Decision log
 
-- **Go over Python/Rust**: single static binary, goroutine-per-folder fits the
-  concurrency shape, in-process IMAP and CalDAV test servers, ~20 MB RSS. Cost
-  accepted: weaker iCalendar library, beta `go-imap/v2`, no in-process dynamic
-  plugin system.
+- **Python over Go**: chosen by the user in revision 2. Python wins on the two
+  areas where this project actually spends its complexity budget: iCalendar and
+  invitation handling (`icalendar` 7.3, `caldav` 3.7), and action extensibility
+  (entry points, no rebuild). Accepted costs: no static binary, a venv,
+  `caldav`'s dependency tree, no built-in race detector, and a 3.13+ floor for
+  `imaplib.idle()`.
+- **Threads over asyncio**: all libraries we depend on are blocking
+  (`imaplib`, `caldav`, `urllib`). One thread per folder, a classifier pool, and
+  a single executor are simpler than wrapping blocking clients in an event loop.
 - **JSON snapshot over SQLite**: one daemon, one writer, tens of messages per
   day. Transactions and SQL are not needed; atomic replace plus idempotent
   actions cover crash consistency. `store.Store` keeps SQLite a later swap.
 - **Unix socket over a second process**: CLI mutations must be serialized
   through the single daemon; a socket is a file, not a service.
+- **TOML action blocks instead of YAML**: `tomllib` is stdlib, and the project
+  already uses TOML for configuration. No direct PyYAML dependency, despite
+  `caldav` pulling it transitively.
 - **Model emits category only**: removes prompt-injection-to-action escalation
   as a class of bug.
