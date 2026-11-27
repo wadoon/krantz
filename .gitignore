@@ -1,4 +1,5 @@
 /krantz
+/target
 *.test
 *.out
 .superpowers/
