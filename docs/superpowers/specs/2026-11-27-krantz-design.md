@@ -1,5 +1,8 @@
 # krantz — Design Spec
 
+> **Superseded** by `2026-11-28-krantz-rust-mvp-design.md` (Rust, single-threaded
+> MVP). Kept for the Go/Python trade-off record.
+
 A local, single-user mail agent that watches IMAP folders, classifies new mail
 with an OpenAI-compatible API, and performs deterministic actions: IMAP
 operations, CalDAV changes, desktop notifications, and user-defined commands.
