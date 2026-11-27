@@ -87,11 +87,13 @@ time, in a fixed order. Signals are handled with `signal-hook::flag` writing an
 
 ### Why polling, not IDLE
 
-`imap` 2.4 has no IDLE. True IDLE in one thread requires a non-blocking socket
-or an async runtime. The MVP polls every `poll_interval_seconds` (default 60).
-Worst-case latency is one interval. This is the deliberate simplification that
-keeps the codebase small; IDLE is a post-MVP upgrade behind the same
-`MailSource` trait.
+`imap` 2.4.1 does support IDLE, including `wait_with_timeout`, so near-real-time
+arrival is possible without async. The MVP still polls every
+`poll_interval_seconds` (default 60) because it is simpler to reason about and
+to test. Worst-case latency is one interval. The `MailSource` trait keeps the
+upgrade local: a later version can round-robin `SELECT` + `idle()?
+.wait_with_timeout(2s)` across folders in the same single thread, with no
+runtime change.
 
 ## 4. Repository layout
 
@@ -154,6 +156,7 @@ one second.
 | LLM cache | `$XDG_STATE_HOME/krantz/cache.json` |
 | Pending queue | `$XDG_STATE_HOME/krantz/pending/` |
 | Decisions | `$XDG_STATE_HOME/krantz/decisions/` |
+| Control | `$XDG_STATE_HOME/krantz/control/` |
 | Failed | `$XDG_STATE_HOME/krantz/failed/` |
 | PID file | `$XDG_STATE_HOME/krantz/krantz.pid` |
 | Logs | stderr → journald |
@@ -174,6 +177,7 @@ timezone = "Europe/Berlin"
 dry_run = false
 log_level = "info"                 # debug | info | warn | error
 log_message_bodies = false         # opt-in, separate 0600 file
+poll_interval_seconds = 60
 
 [llm]
 base_url = "http://127.0.0.1:11434/v1"
@@ -194,7 +198,6 @@ username = "me@example.org"
 password_cmd = ["secret-tool", "lookup", "service", "krantz", "account", "work"]
 watch = ["INBOX", "INBOX/Newsletters"]
 trash_folder = "Trash"
-poll_interval_seconds = 60
 max_message_bytes = 1048576
 
 [calendar.personal]
@@ -216,6 +219,7 @@ burst_window_seconds = 60
 
 [actions.command.cleanup]
 path = "/usr/local/bin/krantz-cleanup"
+args = []
 timeout_seconds = 20
 send_body = false
 ```
@@ -237,8 +241,6 @@ Rules:
   points directly at a calendar collection; no discovery in the MVP. It must end
   with `/`, because event hrefs are `{url}{uid}.ics`.
 - `poll_interval_seconds` is clamped to `[10, 3600]`.
-- Per-account `max_message_bytes` overrides nothing else; `max_input_chars` is
-  global.
 
 ## 7. Category file
 
@@ -594,11 +596,15 @@ The queue is **not** in `state.json`; files are the source of truth:
 - `pending/<id>.inflight` — renamed just before execution.
 - `decisions/<id>.json` — written by `krantz approve|reject`:
   `{"id":"…","decision":"approve","at":"…"}`.
+- `control/<uuid>.json` — written by `krantz pause|resume|undo`:
+  `{"cmd":"pause"}` or `{"cmd":"undo","undo_id":"…"}`. The daemon consumes and
+  deletes these on its next tick, so the CLI still never writes state.
 - `failed/<id>.json` — plan plus `error`, kept for inspection.
 
 `krantz review` lists `pending/`; `krantz review --failed` lists `failed/`;
 `krantz why <id>` prints the stored classification, facts, policy reason, and
-plan.
+plan for a pending or failed id. `krantz status` reads `state.json` and the
+queue directories.
 
 ### Atomic write
 
@@ -692,6 +698,8 @@ Additional rules:
   reconnect on subsequent cycles. One notification per hour while degraded.
 - UIDVALIDITY change: reset the cursor, scan `SINCE now-7d` read-only, process
   only messages not in `seen`.
+- First run with no cursor: same initial `SINCE now-7d` scan, so the first start
+  does not process an entire archive.
 - Per-operation deadlines: IMAP 30 s, LLM 60 s, CalDAV 30 s, command from
   config.
 - LLM circuit breaker: five consecutive transport failures → skip calls for
@@ -759,7 +767,7 @@ commented starter config and category file.
 
 | Purpose | Crate | Version |
 |---|---|---|
-| IMAP | `imap` (rustls TLS) | 2.4.1 |
+| IMAP | `imap` (native-tls) | 2.4.1 |
 | MIME | `mail-parser` | 1.0.2 |
 | HTML → text | `html2text` | 0.17.4 |
 | iCalendar | `icalendar` | 0.17.17 |
@@ -825,9 +833,9 @@ are:
 3. **Files as an API** — `pending/` and `decisions/` are already a stable,
    inspectable interface; a tray app or a small UI can read them without a
    socket.
-4. **Later**: a Unix socket or MCP facade if a UI needs push; a `tokio`
-   current-thread build with `async-imap` IDLE; SQLite behind a store trait if
-   volume ever demands it.
+4. **Later**: a Unix socket or MCP facade if a UI needs push; single-threaded
+   IDLE via `imap::extensions::idle::Handle::wait_with_timeout`; SQLite behind a
+   store trait if volume ever demands it.
 
 Deliberately deferred: RSVP/iTIP, event updates and deletion, `X-GM-LABELS`,
 OAuth2, attachment OCR, digest mails, reply drafting.
@@ -836,7 +844,8 @@ OAuth2, attachment OCR, digest mails, reply drafting.
 
 | Risk | Mitigation |
 |---|---|
-| `imap` 2.4 has no IDLE | polling at 60 s; `MailSource` trait keeps the IDLE upgrade local |
+| `imap` 2.4.1 lacks `MOVE`/`UID MOVE` | copy + store `\Deleted` + `UID EXPUNGE`; capability check selects the path |
+| Polling latency up to 60 s | configurable interval; `idle()?.wait_with_timeout()` is a drop-in single-thread upgrade |
 | No in-process IMAP test server | thin protocol layer, fake trait for logic, optional Dovecot integration tests |
 | `icalendar` less complete than iCalendar's edge cases | only the fields we need; UTC-only writes; reject unparseable invites to review |
 | Hand-rolled CalDAV | small surface (search + PUT), fixtures from real servers, `If-None-Match`, no destructive operations |
@@ -850,7 +859,7 @@ OAuth2, attachment OCR, digest mails, reply drafting.
 - **Rust over Go/Python**: user's choice. Accepted costs: no in-process IMAP
   test server, weaker YAML/iCalendar ecosystem, longer implementation time.
 - **Single thread, no async**: user's constraint. Consequence: polling instead
-  of IDLE.
+  of IDLE, even though `imap` 2.4.1 supports IDLE with a timeout.
 - **JSON state, no database**: one writer, tens of messages per day; the queue is
   a directory of immutable files.
 - **No control socket**: decisions are files; no peer authentication needed, no
