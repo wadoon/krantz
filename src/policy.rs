@@ -1,0 +1,438 @@
+//! Deterministic policy engine (spec §9, brief task 11).
+//!
+//! `resolve` maps a validated classification plus the category's
+//! `auto`/`queue`/`never` arrays to an ordered plan of `PlanItem`s. Every
+//! gating input (pause, hourly budget, burst breaker) comes in via
+//! [`PolicyCtx`], so the function is pure with respect to its arguments:
+//!
+//! 1. unknown category (the literal `"unknown"` or a slug not in the set) or
+//!    confidence below threshold → the `default_category`, with everything
+//!    except `notify` forced to `Queue`;
+//! 2. `never` actions are skipped (the caller audits them);
+//! 3. dangerous actions in `auto` are queued unless the category opts in
+//!    with `allow_dangerous_auto` (spec §7 hard floor, re-checked per §9);
+//! 4. paused / hourly budget exhausted / burst tripped → every non-notify
+//!    `auto` action is queued;
+//! 5. otherwise `auto`.
+//!
+//! Declaration order is preserved: the `auto` list, then the `queue` list.
+//!
+//! Produced interface for the later tasks (daemon): not read by the binary
+//! yet.
+#![allow(dead_code)]
+
+use crate::categories::CategorySet;
+use crate::model::{Action, Classification, Mode, PlanItem};
+
+/// Gating state evaluated per poll cycle (spec §9 steps 5/6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyCtx {
+    /// `krantz pause` is in effect: queue everything except `notify`.
+    pub paused: bool,
+    /// Actions already executed within the current hour window.
+    pub actions_this_hour: u32,
+    /// `[limits] max_actions_per_hour`; `actions_this_hour >= max` is
+    /// exhausted (so a zero budget is exhausted from the start).
+    pub max_actions_per_hour: u32,
+    /// The burst breaker is tripped: queue everything except `notify`.
+    pub burst_tripped: bool,
+}
+
+/// The ordered action plan for one classified message (spec §9).
+///
+/// Input is a *validated* classification (Task 7's `validate`): the
+/// confidence is finite and in `[0, 1]`. `never` actions never appear in the
+/// result — the caller audits them. Declaration order is preserved: the
+/// `auto` list, then the `queue` list.
+pub fn resolve(cats: &CategorySet, cls: &Classification, ctx: &PolicyCtx) -> Vec<PlanItem> {
+    let unknown = cls.category == "unknown" || cats.get(&cls.category).is_none();
+    let (category, force_queue) = if unknown || cls.confidence < cats.confidence_threshold {
+        (cats.default(), true)
+    } else {
+        (cats.get(&cls.category).expect("checked above"), false)
+    };
+    let gated = force_queue
+        || ctx.paused
+        || ctx.burst_tripped
+        || ctx.actions_this_hour >= ctx.max_actions_per_hour;
+
+    let mut plan = Vec::with_capacity(category.auto.len() + category.queue.len());
+    for action in &category.auto {
+        // Dangerous actions in `auto` are queued unless the category opts
+        // in with `allow_dangerous_auto` (spec §7 hard floor, re-checked per
+        // spec §9 step 4). Gating (forced queue, paused, budget, burst)
+        // queues every non-notify action.
+        let mode = if (action.is_dangerous() && !category.allow_dangerous_auto)
+            || (gated && !matches!(action, Action::Notify { .. }))
+        {
+            Mode::Queue
+        } else {
+            Mode::Auto
+        };
+        plan.push(PlanItem {
+            action: action.clone(),
+            mode,
+        });
+    }
+    for action in &category.queue {
+        plan.push(PlanItem {
+            action: action.clone(),
+            mode: Mode::Queue,
+        });
+    }
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::categories::{Category, CategorySet};
+    use crate::model::{Action, Classification, Facts, Mode, PlanItem, Urgency};
+
+    use super::{PolicyCtx, resolve};
+
+    /// A confident, open context: nothing paused, empty budget window.
+    fn ctx() -> PolicyCtx {
+        PolicyCtx {
+            paused: false,
+            actions_this_hour: 0,
+            max_actions_per_hour: 60,
+            burst_tripped: false,
+        }
+    }
+
+    fn cls(category: &str, confidence: f64) -> Classification {
+        Classification {
+            category: category.into(),
+            confidence,
+            reason: String::new(),
+            facts: Facts::default(),
+        }
+    }
+
+    const SRC: &str = r#"+++
+version = 1
+default_category = "needs-review"
+confidence_threshold = 0.75
++++
+## Invoice
+A bill.
+```krantz-actions
+[[auto]]
+action = "imap.move"
+params = { folder = "Receipts" }
+[[auto]]
+action = "notify"
+params = { urgency = "normal" }
+[[queue]]
+action = "imap.copy"
+params = { folder = "Archive" }
+[[never]]
+action = "imap.flag"
+params = {}
+```
+## Needs review
+Fallback.
+"#;
+
+    fn category(slug: &str, auto: Vec<Action>, allow_dangerous_auto: bool) -> Category {
+        Category {
+            name: slug.to_string(),
+            slug: slug.to_string(),
+            prose: String::new(),
+            auto,
+            queue: Vec::new(),
+            never: Vec::new(),
+            allow_dangerous_auto,
+        }
+    }
+
+    /// A hand-built set (bypassing `parse`, whose default-category rule would
+    /// reject non-notify entries in the default): `needs-review` carries the
+    /// given `auto` list.
+    fn manual_set(default_auto: &[Action], extra: &[Category]) -> CategorySet {
+        let mut categories = vec![category("needs-review", default_auto.to_vec(), false)];
+        categories.extend_from_slice(extra);
+        CategorySet {
+            version: 1,
+            default_category: "needs-review".into(),
+            confidence_threshold: 0.75,
+            model: None,
+            categories,
+            prompt_version: "test".into(),
+        }
+    }
+
+    // --- brief tests ---
+
+    #[test]
+    fn auto_stays_auto() {
+        let cats = CategorySet::parse(SRC).unwrap();
+        let plan = resolve(&cats, &cls("invoice", 0.9), &ctx());
+        assert_eq!(
+            plan,
+            vec![
+                PlanItem {
+                    action: Action::ImapMove {
+                        folder: "Receipts".into()
+                    },
+                    mode: Mode::Auto,
+                },
+                PlanItem {
+                    action: Action::Notify {
+                        urgency: Urgency::Normal
+                    },
+                    mode: Mode::Auto,
+                },
+                PlanItem {
+                    action: Action::ImapCopy {
+                        folder: "Archive".into()
+                    },
+                    mode: Mode::Queue,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn never_is_dropped() {
+        let cats = CategorySet::parse(SRC).unwrap();
+        let plan = resolve(&cats, &cls("invoice", 0.9), &ctx());
+        assert!(
+            plan.iter()
+                .all(|p| !matches!(p.action, Action::ImapFlag { .. })),
+            "never action must be absent from the plan: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn low_confidence_uses_default_and_queues_non_notify() {
+        let cats = manual_set(
+            &[
+                Action::Notify {
+                    urgency: Urgency::Normal,
+                },
+                Action::ImapMove {
+                    folder: "Receipts".into(),
+                },
+            ],
+            &[category(
+                "invoice",
+                vec![Action::ImapMove {
+                    folder: "Receipts".into(),
+                }],
+                false,
+            )],
+        );
+        let plan = resolve(&cats, &cls("invoice", 0.5), &ctx());
+        assert_eq!(
+            plan,
+            vec![
+                PlanItem {
+                    action: Action::Notify {
+                        urgency: Urgency::Normal
+                    },
+                    mode: Mode::Auto,
+                },
+                PlanItem {
+                    action: Action::ImapMove {
+                        folder: "Receipts".into()
+                    },
+                    mode: Mode::Queue,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_category_uses_default() {
+        let cats = CategorySet::parse(SRC).unwrap();
+        let expected = vec![PlanItem {
+            action: Action::Notify {
+                urgency: Urgency::Normal,
+            },
+            mode: Mode::Auto,
+        }];
+        // The literal "unknown", even when confident ...
+        assert_eq!(resolve(&cats, &cls("unknown", 0.99), &ctx()), expected);
+        // ... and a slug the file does not define.
+        assert_eq!(resolve(&cats, &cls("nope", 0.99), &ctx()), expected);
+    }
+
+    #[test]
+    fn paused_queues_everything_but_notify() {
+        let cats = CategorySet::parse(SRC).unwrap();
+        let c = PolicyCtx {
+            paused: true,
+            ..ctx()
+        };
+        let plan = resolve(&cats, &cls("invoice", 0.9), &c);
+        assert_eq!(
+            plan,
+            vec![
+                PlanItem {
+                    action: Action::ImapMove {
+                        folder: "Receipts".into()
+                    },
+                    mode: Mode::Queue,
+                },
+                PlanItem {
+                    action: Action::Notify {
+                        urgency: Urgency::Normal
+                    },
+                    mode: Mode::Auto,
+                },
+                PlanItem {
+                    action: Action::ImapCopy {
+                        folder: "Archive".into()
+                    },
+                    mode: Mode::Queue,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn budget_exhausted_queues_actions() {
+        let cats = CategorySet::parse(SRC).unwrap();
+        let c = PolicyCtx {
+            actions_this_hour: 60,
+            max_actions_per_hour: 60,
+            ..ctx()
+        };
+        let plan = resolve(&cats, &cls("invoice", 0.9), &c);
+        assert_eq!(plan[0].mode, Mode::Queue);
+        assert_eq!(plan[1].mode, Mode::Auto, "notify stays auto");
+        assert_eq!(plan[2].mode, Mode::Queue);
+    }
+
+    #[test]
+    fn burst_tripped_queues_actions() {
+        let cats = CategorySet::parse(SRC).unwrap();
+        let c = PolicyCtx {
+            burst_tripped: true,
+            ..ctx()
+        };
+        let plan = resolve(&cats, &cls("invoice", 0.9), &c);
+        assert_eq!(plan[0].mode, Mode::Queue);
+        assert_eq!(plan[1].mode, Mode::Auto, "notify stays auto");
+        assert_eq!(plan[2].mode, Mode::Queue);
+    }
+
+    #[test]
+    fn dangerous_auto_stays_auto_when_opted_in() {
+        let cats = manual_set(
+            &[Action::Notify {
+                urgency: Urgency::Normal,
+            }],
+            &[category(
+                "trash-bin",
+                vec![
+                    Action::ImapTrash,
+                    Action::Notify {
+                        urgency: Urgency::Normal,
+                    },
+                ],
+                true,
+            )],
+        );
+        let plan = resolve(&cats, &cls("trash-bin", 0.9), &ctx());
+        assert_eq!(
+            plan,
+            vec![
+                PlanItem {
+                    action: Action::ImapTrash,
+                    mode: Mode::Auto,
+                },
+                PlanItem {
+                    action: Action::Notify {
+                        urgency: Urgency::Normal
+                    },
+                    mode: Mode::Auto,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn dangerous_auto_is_queued_by_default() {
+        let cats = manual_set(
+            &[Action::Notify {
+                urgency: Urgency::Normal,
+            }],
+            &[category(
+                "trash-bin",
+                vec![
+                    Action::ImapTrash,
+                    Action::Notify {
+                        urgency: Urgency::Normal,
+                    },
+                ],
+                false,
+            )],
+        );
+        let plan = resolve(&cats, &cls("trash-bin", 0.9), &ctx());
+        assert_eq!(
+            plan,
+            vec![
+                PlanItem {
+                    action: Action::ImapTrash,
+                    mode: Mode::Queue,
+                },
+                PlanItem {
+                    action: Action::Notify {
+                        urgency: Urgency::Normal
+                    },
+                    mode: Mode::Auto,
+                },
+            ]
+        );
+    }
+
+    // --- supplementary coverage for the spec §9 rules the brief tests do
+    // not pin down (budget boundary, zero budget, queue-list notify) ---
+
+    #[test]
+    fn budget_below_cap_keeps_auto() {
+        let cats = CategorySet::parse(SRC).unwrap();
+        let c = PolicyCtx {
+            actions_this_hour: 59,
+            max_actions_per_hour: 60,
+            ..ctx()
+        };
+        let plan = resolve(&cats, &cls("invoice", 0.9), &c);
+        assert_eq!(plan[0].mode, Mode::Auto);
+    }
+
+    #[test]
+    fn zero_budget_is_exhausted_from_the_start() {
+        let cats = CategorySet::parse(SRC).unwrap();
+        let c = PolicyCtx {
+            max_actions_per_hour: 0,
+            ..ctx()
+        };
+        let plan = resolve(&cats, &cls("invoice", 0.9), &c);
+        assert_eq!(plan[0].mode, Mode::Queue);
+    }
+
+    #[test]
+    fn notify_in_queue_list_stays_queue() {
+        let mut cats = CategorySet::parse(SRC).unwrap();
+        // The parsed set's queue list has `imap.copy`; add a notify to it.
+        let invoice = cats
+            .categories
+            .iter_mut()
+            .find(|c| c.slug == "invoice")
+            .unwrap();
+        invoice.queue.push(Action::Notify {
+            urgency: Urgency::Critical,
+        });
+        let plan = resolve(&cats, &cls("invoice", 0.9), &ctx());
+        let queued_notify = plan.iter().find(
+            |p| matches!(&p.action, Action::Notify { urgency } if *urgency == Urgency::Critical),
+        );
+        assert!(
+            queued_notify.is_some_and(|p| p.mode == Mode::Queue),
+            "notify declared in the queue list must stay queued: {plan:?}"
+        );
+    }
+}
