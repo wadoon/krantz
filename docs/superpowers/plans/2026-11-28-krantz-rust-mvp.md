@@ -597,14 +597,15 @@ pub fn resolve(cats: &CategorySet, cls: &Classification, ctx: &PolicyCtx) -> Vec
 #[test] fn paused_queues_everything_but_notify() { /* ctx.paused */ }
 #[test] fn budget_exhausted_queues_actions() { /* 60/60 */ }
 #[test] fn burst_tripped_queues_actions() { /* burst_tripped */ }
-#[test] fn dangerous_auto_is_queued_even_if_parser_allowed_it() { /* construct Category manually with allow_dangerous_auto=true and trash in auto -> Queue */ }
+#[test] fn dangerous_auto_stays_auto_when_opted_in() { /* allow_dangerous_auto=true -> Mode::Auto */ }
+#[test] fn dangerous_auto_is_queued_by_default() { /* allow_dangerous_auto=false -> Mode::Queue */ }
 ```
 
 - [ ] **Step 2: Run to verify failure** — `cargo test policy:: -v`.
 
 - [ ] **Step 3: Implement**
 
-Resolve the effective category: if `cls.category == "unknown"` or `cls.confidence < cats.confidence_threshold`, use `cats.default()`, set `force_queue = true`, and keep only `notify` as auto. Then walk `never` (skip), `auto` (danger check → queue), `queue` (queue). Apply `ctx` gating: paused/budget/burst turn every non-notify auto into queue. Preserve declaration order.
+Resolve the effective category: if `cls.category == "unknown"` or `cls.confidence < cats.confidence_threshold`, use `cats.default()`, set `force_queue = true`, and keep only `notify` as auto. Then walk `never` (skip), `auto` (dangerous and not `allow_dangerous_auto` → queue), `queue` (queue). Apply `ctx` gating: paused/budget/burst turn every non-notify auto into queue. Preserve declaration order.
 
 - [ ] **Step 4: Run to verify pass** — `cargo test policy:: -v`.
 
@@ -655,7 +656,7 @@ impl ImapSession { pub fn connect(acct: &AccountConfig, password: &str) -> anyho
 
 - [ ] **Step 3: Implement**
 
-Connect with `imap::connect((host, port), host, &tls_connector)` for implicit TLS and `imap::connect_starttls(...)` for STARTTLS; both return `Client<native_tls::TlsStream<TcpStream>>`, so store `imap::Session` of that concrete type (no boxing). Then `login`. Cache `CAPABILITY` via `session.capabilities()` into `Capabilities`. `select` returns `mailbox.uid_validity.unwrap_or(0)` and errors when absent. `search_new` uses `UID {last+1}:*`; `search_since` uses `SINCE {date}` with `chrono` date formatting. `fetch` uses `UID FETCH {uid} (BODY.PEEK[])` and errors when the fetched body exceeds `max_bytes` (check `RFC822.SIZE` first). `move_uid` prefers `MOVE` only if `caps.move_` and otherwise calls `copy_uid(uid,dest)`, `store_flag(uid,"\\Deleted",true)`, `expunge_uid(uid)`. `expunge_uid` uses `UID EXPUNGE {uid}` when `uidplus`, else returns an error instructing the user to enable UIDPLUS — never call a global `expunge`. `contains` uses `UID SEARCH HEADER Message-ID "<id>"` in the target folder and restores the previous folder selection.
+Connect with `imap::connect((host, port), host, &tls_connector)` for implicit TLS and `imap::connect_starttls(...)` for STARTTLS; both return `Client<native_tls::TlsStream<TcpStream>>`, so store `imap::Session` of that concrete type (no boxing). Then `login`. Cache `CAPABILITY` via `session.capabilities()` into `Capabilities`. `select` returns `mailbox.uid_validity` and errors when absent (RFC 3501 requires it; 0 is not a valid sentinel). `search_new` uses `UID {last+1}:*`; `search_since` uses `SINCE {date}` with `chrono` date formatting. `fetch` uses `UID FETCH {uid} (BODY.PEEK[])` and errors when the fetched body exceeds `max_bytes` (check `RFC822.SIZE` first). `move_uid` prefers `MOVE` only if `caps.move_` and otherwise calls `copy_uid(uid,dest)`, `store_flag(uid,"\\Deleted",true)`, `expunge_uid(uid)`. `expunge_uid` uses `UID EXPUNGE {uid}` when `uidplus`, else returns an error instructing the user to enable UIDPLUS — never call a global `expunge`. `contains` uses `UID SEARCH HEADER Message-ID "<id>"` in the target folder and restores the previous folder selection.
 
 - [ ] **Step 4: Run to verify pass** — `cargo test imapx:: -v`.
 
