@@ -379,7 +379,7 @@ pub struct EventFacts {
 /// The structured facts the model may extract from a message.
 ///
 /// Every field is optional, so `{}` parses as "no facts".
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Facts {
     #[serde(default)]
@@ -401,6 +401,8 @@ pub struct Classification {
     pub category: String,
     pub confidence: f64,
     pub reason: String,
+    /// Spec §8: `facts` is optional; `{}` and omission both mean "no facts".
+    #[serde(default)]
     pub facts: Facts,
 }
 
@@ -471,6 +473,15 @@ mod tests {
     fn classification_rejects_unknown_fields() {
         let j = r#"{"category":"x","confidence":0.5,"reason":"r","bogus":1}"#;
         assert!(serde_json::from_str::<Classification>(j).is_err());
+    }
+
+    #[test]
+    fn classification_facts_is_optional() {
+        // Spec §8: `facts` is optional — omitting it means "no facts".
+        let c: Classification =
+            serde_json::from_str(r#"{"category":"x","confidence":0.5,"reason":"r"}"#).unwrap();
+        assert!(c.facts.deadline.is_none());
+        assert!(c.facts.needs_reply.is_none());
     }
 
     // --- supplementary coverage for the dynamic command.<name> tag and the

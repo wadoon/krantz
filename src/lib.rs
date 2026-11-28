@@ -1,0 +1,15 @@
+//! Krantz: a single-threaded mail triage daemon (design spec §2).
+//!
+//! Library target so integration tests can drive the pipeline components;
+//! the binary (`src/main.rs`) is a thin clap dispatch over it.
+
+pub mod categories;
+pub mod cli;
+pub mod config;
+pub mod extract;
+pub mod ics;
+pub mod llm;
+pub mod model;
+pub mod paths;
+pub mod secrets;
+pub mod store;

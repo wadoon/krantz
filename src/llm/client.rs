@@ -1,0 +1,470 @@
+//! OpenAI-compatible classifier client (spec §8).
+//!
+//! `LlmClient` posts the prompt from [`crate::llm::prompt::build_prompt`] to
+//! `{base_url}/chat/completions` via `ureq`, negotiates the richest
+//! `response_format` the endpoint accepts (json_schema → json_object →
+//! prompt-only), enforces the response size cap, retries 429/5xx/transport
+//! failures twice with 1 s/3 s backoff, repairs invalid model output once,
+//! and then tries the first configured fallback model once. Results are kept
+//! in the LRU [`Cache`].
+//!
+//! The API key (resolved from `LlmConfig::api_key_env` at construction) is
+//! only ever sent as a `Bearer` header and never logged.
+
+use std::fmt;
+use std::io::Read;
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::json;
+use ureq::{Agent, config};
+
+use crate::categories::CategorySet;
+use crate::config::LlmConfig;
+use crate::llm::prompt::{build_prompt, validate};
+use crate::model::{Classification, Extracted, ResponseFormat};
+use crate::store::cache::Cache;
+
+/// LRU cap of the classification cache (spec §8).
+const CACHE_CAP: usize = 5000;
+
+/// Hard bound on the tokens the model may emit (spec §8: bounded
+/// `max_tokens`). The output contract is a small JSON object — category,
+/// confidence, reason of at most 200 chars, and a few optional facts — so
+/// 512 tokens is a generous ceiling.
+const MAX_OUTPUT_TOKENS: u32 = 512;
+
+/// Backoff sleeps before the two transport retries (spec §8).
+const RETRY_BACKOFF: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
+
+/// The classification step of the pipeline.
+///
+/// `caps` reports the negotiated `response_format` so the daemon can persist
+/// it in `state.json` (spec §8/§12); a client without negotiation reports
+/// `None`.
+pub trait Classifier {
+    fn classify(&mut self, ex: &Extracted) -> anyhow::Result<Classification>;
+    fn caps(&self) -> Option<ResponseFormat> {
+        None
+    }
+}
+
+/// One OpenAI-compatible chat-completions client, per endpoint.
+pub struct LlmClient {
+    agent: Agent,
+    /// `{base_url}/chat/completions`.
+    url: String,
+    cfg: LlmConfig,
+    cats: CategorySet,
+    cache: Cache,
+    /// The richest `response_format` the endpoint accepted so far; a 400
+    /// that rejects `response_format` steps this down (sticky).
+    format: ResponseFormat,
+    /// Bearer token from `cfg.api_key_env`, `None` when the variable is
+    /// unset or empty. Never logged.
+    api_key: Option<String>,
+}
+
+/// `Debug` must never leak the API key.
+impl fmt::Debug for LlmClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LlmClient")
+            .field("url", &self.url)
+            .field("model", &self.cfg.model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("response_format", &self.format)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Error from one logical call: model-side output problems (repairable) vs
+/// endpoint-side problems (fatal for this classify).
+enum RequestError {
+    /// 2xx, but the output failed JSON parsing or [`validate`]: model-side
+    /// problem, repairable by re-asking with the error (spec §8).
+    InvalidOutput(String),
+    /// A transport or HTTP problem that will not heal within this classify.
+    Fatal(String),
+}
+
+impl fmt::Display for RequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RequestError::InvalidOutput(msg) => write!(f, "invalid model output: {msg}"),
+            RequestError::Fatal(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// What one HTTP round trip produced; [`LlmClient::request`] drives the
+/// retry state machine over these.
+enum RoundTrip {
+    /// 2xx with a valid classification (boxed: the enum is carried through
+    /// the retry loop, and `Classification` is large).
+    Done(Box<Classification>),
+    /// 2xx with unusable output; the message is model-facing (it goes into
+    /// the repair prompt).
+    InvalidOutput(String),
+    /// 400 whose body mentions `response_format`: step the caps down.
+    FormatRejected,
+    /// 429, 5xx, or a transport failure (timeout, connect, ...): retryable.
+    Retryable,
+    /// Anything else that will not heal within this classify call.
+    Fatal(String),
+}
+
+impl LlmClient {
+    /// Build a client for `cfg`'s endpoint.
+    ///
+    /// The API key is read from `cfg.api_key_env` once, here: an unset or
+    /// empty variable means the request goes out without an
+    /// `Authorization` header (allowed for local endpoints, spec §6).
+    pub fn new(cfg: LlmConfig, cats: CategorySet) -> Result<Self> {
+        let url = format!(
+            "{}{}",
+            cfg.base_url.trim_end_matches('/'),
+            "/chat/completions"
+        );
+        url::Url::parse(&url).with_context(|| format!("invalid chat completions URL {url:?}"))?;
+        let agent = Agent::new_with_config(
+            config::Config::builder()
+                .timeout_global(Some(Duration::from_secs(cfg.timeout_seconds)))
+                // 4xx/5xx arrive as responses, not errors: the client reads
+                // error bodies (e.g. to detect a `response_format` rejection).
+                .http_status_as_error(false)
+                .build(),
+        );
+        let api_key = match &cfg.api_key_env {
+            Some(var) => {
+                let key = std::env::var(var).unwrap_or_default();
+                if key.is_empty() {
+                    None
+                } else {
+                    // The variable name is fine to log; the value never is.
+                    log::debug!("using API key from env {var}");
+                    Some(key)
+                }
+            }
+            None => None,
+        };
+        Ok(LlmClient {
+            agent,
+            url,
+            cfg,
+            cats,
+            cache: Cache::new(CACHE_CAP),
+            format: ResponseFormat::JsonSchema,
+            api_key,
+        })
+    }
+
+    /// The negotiated `response_format` cap (the daemon persists it).
+    pub fn response_format(&self) -> ResponseFormat {
+        self.format.clone()
+    }
+
+    /// Override the negotiated cap (the daemon restores it from
+    /// `state.json`).
+    pub fn set_response_format(&mut self, f: ResponseFormat) {
+        self.format = f;
+    }
+
+    /// Load the cache snapshot from `path`.
+    ///
+    /// A missing file is a first run: the cache stays empty. A corrupt file
+    /// is an error (the daemon decides what to do with a broken snapshot).
+    pub fn load_cache(&mut self, path: &Path) -> Result<()> {
+        match Cache::load(path) {
+            Ok(cache) => self.cache = cache,
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(err) => return Err(err),
+        }
+        Ok(())
+    }
+
+    /// Persist the cache snapshot to `path` (atomic, mode `0600`).
+    pub fn save_cache(&self, path: &Path) -> Result<()> {
+        self.cache.save(path)
+    }
+
+    /// One logical call to `model` with the given prompt.
+    ///
+    /// Transport-level failures (429, 5xx, timeout, connect error) are
+    /// retried twice with [`RETRY_BACKOFF`] sleeps (spec §8). A 400 whose
+    /// body mentions `response_format` steps [`Self::format`] down one level
+    /// and re-asks — at most until the prompt-only level, where a further
+    /// rejection is fatal.
+    fn request(
+        &mut self,
+        model: &str,
+        system: &str,
+        user: &str,
+    ) -> Result<Classification, RequestError> {
+        let mut retries = 0;
+        loop {
+            match self.round_trip(model, system, user) {
+                RoundTrip::Done(cls) => return Ok(*cls),
+                RoundTrip::InvalidOutput(msg) => return Err(RequestError::InvalidOutput(msg)),
+                RoundTrip::FormatRejected => {
+                    let lower = match step_down(&self.format) {
+                        Some(lower) => lower,
+                        None => {
+                            return Err(RequestError::Fatal(format!(
+                                "endpoint rejected response_format; prompt-only mode already in use: model {model}"
+                            )));
+                        }
+                    };
+                    log::debug!(
+                        "endpoint {} rejected {:?}; stepping down to {lower:?}",
+                        self.url,
+                        self.format
+                    );
+                    self.format = lower;
+                }
+                RoundTrip::Retryable => {
+                    if retries == RETRY_BACKOFF.len() {
+                        return Err(RequestError::Fatal(format!(
+                            "LLM endpoint {url} kept failing (429/5xx/transport) after {n} retries: model {model}",
+                            url = self.url,
+                            n = RETRY_BACKOFF.len()
+                        )));
+                    }
+                    let delay = RETRY_BACKOFF[retries];
+                    log::warn!(
+                        "LLM endpoint unreliable (model {model}); retry {} in {delay:?}",
+                        retries + 1
+                    );
+                    std::thread::sleep(delay);
+                    retries += 1;
+                }
+                RoundTrip::Fatal(msg) => return Err(RequestError::Fatal(msg)),
+            }
+        }
+    }
+
+    /// One HTTP round trip.
+    fn round_trip(&self, model: &str, system: &str, user: &str) -> RoundTrip {
+        let bytes = match serde_json::to_vec(&self.payload(model, system, user)) {
+            Ok(bytes) => bytes,
+            Err(e) => return RoundTrip::Fatal(format!("serializing request: {e}")),
+        };
+        let mut req = self
+            .agent
+            .post(self.url.as_str())
+            .header("Content-Type", "application/json");
+        if let Some(key) = &self.api_key {
+            req = req.header("Authorization", format!("Bearer {key}"));
+        }
+        let mut resp = match req.send(bytes) {
+            Ok(resp) => resp,
+            // Timeouts, connect failures, protocol errors: all retryable
+            // within this call's budget.
+            Err(e) => {
+                log::warn!("LLM request transport error (model {model}): {e}");
+                return RoundTrip::Retryable;
+            }
+        };
+        let status = resp.status();
+        if (200..300).contains(&status.as_u16()) {
+            let body = match read_capped(resp.body_mut(), self.cfg.max_response_bytes) {
+                Ok(body) => body,
+                Err(msg) => return RoundTrip::Fatal(msg),
+            };
+            match self.parse_completion(&body) {
+                Ok(cls) => RoundTrip::Done(Box::new(cls)),
+                Err(msg) => RoundTrip::InvalidOutput(msg),
+            }
+        } else if status.as_u16() == 400 {
+            let body = read_capped_lossy(resp.body_mut(), self.cfg.max_response_bytes);
+            if body.contains("response_format") {
+                RoundTrip::FormatRejected
+            } else {
+                RoundTrip::Fatal(format!("endpoint returned 400 for model {model}: {body}"))
+            }
+        } else if status.as_u16() == 429 || (500..600).contains(&status.as_u16()) {
+            log::debug!("endpoint returned {status} for model {model}");
+            RoundTrip::Retryable
+        } else {
+            let body = read_capped_lossy(resp.body_mut(), self.cfg.max_response_bytes);
+            RoundTrip::Fatal(format!(
+                "endpoint returned {status} for model {model}: {body}"
+            ))
+        }
+    }
+
+    /// The request JSON (spec §8): model, messages, temperature, bounded
+    /// `max_tokens`, and `response_format` per the negotiated caps.
+    fn payload(&self, model: &str, system: &str, user: &str) -> serde_json::Value {
+        let mut payload = json!({
+            "model": model,
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": user },
+            ],
+            "temperature": self.cfg.temperature,
+            "max_tokens": MAX_OUTPUT_TOKENS,
+        });
+        if let Some(f) = response_format_json(self.format.clone()) {
+            payload["response_format"] = f;
+        }
+        payload
+    }
+
+    /// Parse a 2xx chat-completions body into a validated
+    /// [`Classification`]; every failure here is model-side and repairable.
+    fn parse_completion(&self, body: &[u8]) -> Result<Classification, String> {
+        let envelope: serde_json::Value =
+            serde_json::from_slice(body).map_err(|e| format!("response is not valid JSON: {e}"))?;
+        let content = envelope
+            .get("choices")
+            .and_then(|choices| choices.get(0))
+            .and_then(|choice| choice.get("message"))
+            .and_then(|message| message.get("content"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "response has no choices[0].message.content string".to_string())?;
+        let output = strip_code_fences(content);
+        let cls: Classification = serde_json::from_str(&output)
+            .map_err(|e| format!("model output is not a valid classification JSON: {e}"))?;
+        validate(&cls, &self.cats).map_err(|e| format!("model output failed validation: {e}"))?;
+        Ok(cls)
+    }
+}
+
+impl Classifier for LlmClient {
+    fn classify(&mut self, ex: &Extracted) -> Result<Classification> {
+        let (system, user) =
+            build_prompt(&self.cats, ex, self.cfg.send_body, self.cfg.max_input_chars);
+        // Owned copies: `request` mutably borrows the client while the call
+        // arguments are in flight.
+        let model = self.cfg.model.clone();
+        let prompt_version = self.cats.prompt_version.clone();
+        let primary_key = Cache::key(&user, &prompt_version, &model);
+        if let Some(cls) = self.cache.get(&primary_key) {
+            log::debug!("cache hit for message {}", ex.message_id);
+            return Ok(cls.clone());
+        }
+
+        // Attempt 1: the configured model.
+        match self.request(&model, &system, &user) {
+            Ok(cls) => {
+                self.cache.put(primary_key, cls.clone());
+                Ok(cls)
+            }
+            Err(RequestError::InvalidOutput(err)) => {
+                // Repair: one re-ask with the error appended (spec §8).
+                let repaired = format!("{user}\n\nyour previous output was invalid: {err}");
+                match self.request(&model, &system, &repaired) {
+                    Ok(cls) => {
+                        self.cache.put(primary_key, cls.clone());
+                        Ok(cls)
+                    }
+                    Err(second) => {
+                        // Then the first fallback model, once (spec §8).
+                        if let Some(fb) = self.cfg.fallback_models.first().cloned() {
+                            match self.request(&fb, &system, &user) {
+                                Ok(cls) => {
+                                    let key = Cache::key(&user, &prompt_version, &fb);
+                                    self.cache.put(key, cls.clone());
+                                    return Ok(cls);
+                                }
+                                Err(_) => bail!(
+                                    "classification failed: repair and fallback model {fb} both failed: {second}"
+                                ),
+                            }
+                        }
+                        bail!("classification failed after one repair: {second}")
+                    }
+                }
+            }
+            Err(RequestError::Fatal(err)) => bail!("classification failed: {err}"),
+        }
+    }
+
+    /// This client negotiates: report the current cap so the daemon can
+    /// persist it in `state.json` (spec §8/§12).
+    fn caps(&self) -> Option<ResponseFormat> {
+        Some(self.format.clone())
+    }
+}
+
+/// Step the caps down one level; `None` at the prompt-only floor.
+fn step_down(f: &ResponseFormat) -> Option<ResponseFormat> {
+    match f {
+        ResponseFormat::JsonSchema => Some(ResponseFormat::JsonObject),
+        ResponseFormat::JsonObject => Some(ResponseFormat::Plain),
+        ResponseFormat::Plain => None,
+    }
+}
+
+/// The `response_format` object per caps; `None` at the prompt-only level.
+fn response_format_json(f: ResponseFormat) -> Option<serde_json::Value> {
+    match f {
+        ResponseFormat::JsonSchema => Some(json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "classification",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "category": { "type": "string" },
+                        "confidence": { "type": "number" },
+                        "reason": { "type": "string" },
+                        "facts": { "type": "object" }
+                    },
+                    "required": ["category", "confidence", "reason"],
+                    "additionalProperties": false
+                }
+            }
+        })),
+        ResponseFormat::JsonObject => Some(json!({ "type": "json_object" })),
+        ResponseFormat::Plain => None,
+    }
+}
+
+/// Read at most `max` bytes of the response body; `max + 1` is enough to
+/// prove an overflow, which is a hard error (spec §8/§14).
+fn read_capped(body: &mut ureq::Body, max: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let n = body
+        .as_reader()
+        .take((max as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("reading response body: {e}"))?;
+    if n > max {
+        return Err(format!("response body exceeds max_response_bytes ({max})"));
+    }
+    Ok(buf)
+}
+
+/// Like `read_capped` but lossy: for error bodies the text is only
+/// diagnostic, so an overflow degrades to the truncated text.
+fn read_capped_lossy(body: &mut ureq::Body, max: usize) -> String {
+    let mut buf = Vec::new();
+    let _ = body.as_reader().take(max as u64).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).chars().take(500).collect()
+}
+
+/// Models sometimes wrap the JSON in a Markdown fence despite the prompt;
+/// strip one leading fence (and its info line) plus the trailing fence if
+/// present.
+fn strip_code_fences(content: &str) -> String {
+    let t = content.trim();
+    if let Some(rest) = t.strip_prefix("```") {
+        let (info, tail) = match rest.split_once('\n') {
+            Some(pair) => pair,
+            None => (rest, ""),
+        };
+        let info = info.trim();
+        if (info.is_empty() || info.eq_ignore_ascii_case("json"))
+            && let Some(tail) = tail.strip_suffix("```")
+        {
+            return tail.trim().to_string();
+        }
+    }
+    t.to_string()
+}
