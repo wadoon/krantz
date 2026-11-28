@@ -139,9 +139,10 @@ fn render_item(item: &PendingItem, error: Option<&str>) -> String {
     out
 }
 
-/// The compact one-line S/MIME block of `why` (spec §7), or `None` when the
-/// item carries no S/MIME facts (a pre-S/MIME queue file prints nothing).
-fn smime_line(facts: &SmimeFacts) -> Option<String> {
+/// The compact one-line S/MIME block shared by `why` and `classify` (spec
+/// §7), or `None` when the message carries no S/MIME facts (a pre-S/MIME
+/// queue file, or plain mail, prints nothing).
+pub(crate) fn smime_line(facts: &SmimeFacts) -> Option<String> {
     if *facts == SmimeFacts::default() {
         return None;
     }

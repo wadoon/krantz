@@ -30,7 +30,7 @@ fn dispatch(cmd: Cmd) -> Result<()> {
         Cmd::Approve(args) => approve(&paths, &args.id),
         Cmd::Reject(args) => reject(&paths, &args.id),
         Cmd::Undo(args) => undo(&paths, &args.id),
-        Cmd::Classify(args) => classify(&paths, &args.eml, args.json),
+        Cmd::Classify(args) => classify(&paths, &args.eml, args.json, args.account.as_deref()),
         Cmd::Check => check(&paths),
         Cmd::Clean(args) => clean(&paths, &args.older_than),
     }

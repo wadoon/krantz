@@ -93,6 +93,9 @@ pub struct ClassifyArgs {
     /// The message file to classify
     #[arg(long)]
     pub eml: PathBuf,
+    /// The account whose S/MIME configuration decrypts or verifies the message
+    #[arg(long)]
+    pub account: Option<String>,
     /// Print the classification and plan as JSON
     #[arg(long)]
     pub json: bool,

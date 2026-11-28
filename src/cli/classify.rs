@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 
 use crate::actions;
@@ -15,10 +15,11 @@ use crate::categories::CategorySet;
 use crate::config::{AccountConfig, Config};
 use crate::extract;
 use crate::llm::{Classifier, LlmClient};
-use crate::model::{Classification, Extracted, Mode, PlanItem};
+use crate::model::{Classification, Extracted, Mode, PlanItem, SmimeFacts};
 use crate::paths::Paths;
 use crate::pipeline::{self, IcsOutcome};
 use crate::policy::{self, PolicyCtx, SmimeGate};
+use crate::smime::Envelope;
 use crate::store::state::State;
 
 /// The result of classifying one message: the model's answer plus the
@@ -27,17 +28,21 @@ use crate::store::state::State;
 pub struct Report {
     pub classification: Classification,
     pub plan: Vec<PlanItem>,
+    /// S/MIME facts from extraction; the default means "not S/MIME" and is
+    /// omitted from the output.
+    pub smime: SmimeFacts,
 }
 
 /// The CLI entry point.
-pub fn classify(paths: &Paths, eml: &Path, json: bool) -> Result<()> {
+pub fn classify(paths: &Paths, eml: &Path, json: bool, account: Option<&str>) -> Result<()> {
     let (cfg, cats) = load_inputs(paths)?;
     let raw = std::fs::read(eml).with_context(|| format!("reading {}", eml.display()))?;
+    let account = resolve_account(&cfg, account, &raw)?;
     let mut classifier =
         LlmClient::new(cfg.llm.clone(), cats.clone()).context("building the LLM classifier")?;
     let state = State::load(&paths.state_file).ok();
     let policy = policy_ctx(&cfg, state.as_ref());
-    let report = classify_bytes_with_policy(&cfg, &cats, &mut classifier, &raw, &policy)?;
+    let report = classify_bytes_with_policy(&cfg, &cats, &mut classifier, &raw, account, &policy)?;
     if json {
         println!(
             "{}",
@@ -48,6 +53,35 @@ pub fn classify(paths: &Paths, eml: &Path, json: bool) -> Result<()> {
         print!("{}", render_human(&report));
     }
     Ok(())
+}
+
+/// Resolve `--account <name>` against the configured accounts.
+///
+/// With no flag, an S/MIME envelope is refused: extracting the ciphertext
+/// would classify gibberish, and only a named account has the identity
+/// needed to decrypt it.
+fn resolve_account<'a>(
+    cfg: &'a Config,
+    name: Option<&'a str>,
+    raw: &[u8],
+) -> Result<Option<(&'a AccountConfig, &'a str)>> {
+    match name {
+        Some(name) => {
+            let account = cfg
+                .accounts
+                .get(name)
+                .with_context(|| format!("unknown account {name:?}"))?;
+            Ok(Some((account, name)))
+        }
+        None => {
+            if crate::smime::detect(raw) != Envelope::None {
+                bail!(
+                    "S/MIME message; pass --account <name> to use an account's S/MIME configuration"
+                );
+            }
+            Ok(None)
+        }
+    }
 }
 
 /// Load config and categories from the normal paths.
@@ -106,29 +140,30 @@ pub fn classify_bytes(
     raw: &[u8],
 ) -> Result<Report> {
     let policy = best_case_policy(cfg);
-    classify_bytes_with_policy(cfg, cats, classifier, raw, &policy)
+    classify_bytes_with_policy(cfg, cats, classifier, raw, None, &policy)
 }
 
 /// [`classify_bytes`] with explicit policy inputs (read from `state.json` by
-/// the CLI).
+/// the CLI) and an optional account whose S/MIME configuration prepares the
+/// message before extraction.
 pub fn classify_bytes_with_policy(
     cfg: &Config,
     cats: &CategorySet,
     classifier: &mut dyn Classifier,
     raw: &[u8],
+    account: Option<(&AccountConfig, &str)>,
     policy: &PolicyCtx,
 ) -> Result<Report> {
-    let extracted = extract_for_classify(cfg, raw, None)?;
+    let extracted = extract_for_classify(cfg, raw, account)?;
     classify_extracted(cfg, cats, classifier, &extracted, policy)
 }
 
 /// Extract one message for classification, applying an account's S/MIME
 /// configuration when `account` is given.
 ///
-/// The CLI has no account flag yet, so it passes `None` (the plain path).
-/// The later `--account` task only has to resolve the named account and pass
-/// it here: the decrypt/verify-before-extract logic is shared with the poll
-/// pipeline via [`pipeline::prepare_and_extract`].
+/// The decrypt/verify-before-extract logic is shared with the poll pipeline
+/// via [`pipeline::prepare_and_extract`]; a disabled S/MIME config passes the
+/// message through untouched.
 pub fn extract_for_classify(
     cfg: &Config,
     raw: &[u8],
@@ -165,11 +200,12 @@ fn classify_extracted(
     Ok(Report {
         classification,
         plan,
+        smime: extracted.smime.clone(),
     })
 }
 
 fn report_json(report: &Report) -> serde_json::Value {
-    serde_json::json!({
+    let mut json = serde_json::json!({
         "category": report.classification.category,
         "confidence": report.classification.confidence,
         "reason": report.classification.reason,
@@ -180,7 +216,11 @@ fn report_json(report: &Report) -> serde_json::Value {
         })).collect::<Vec<_>>(),
         "plan_is_best_case": true,
         "burst_simulated": false,
-    })
+    });
+    if report.smime != SmimeFacts::default() {
+        json["smime"] = serde_json::json!(report.smime);
+    }
+    json
 }
 
 fn render_human(report: &Report) -> String {
@@ -194,6 +234,9 @@ fn render_human(report: &Report) -> String {
     let facts =
         serde_json::to_string(&report.classification.facts).unwrap_or_else(|_| "{}".to_string());
     out.push_str(&format!("facts: {facts}\n"));
+    if let Some(line) = super::inspect::smime_line(&report.smime) {
+        out.push_str(&format!("{line}\n"));
+    }
     out.push_str("plan (best case; burst not simulated):\n");
     for item in &report.plan {
         out.push_str(&format!(
@@ -216,12 +259,13 @@ fn mode_name(mode: &Mode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Action, EventFacts, Facts};
+    use crate::config::SmimeConfig;
+    use crate::model::{
+        Action, EventFacts, Facts, SmimeDecryption, SmimeFacts, SmimeSignature, SmimeTrust,
+    };
     use crate::store::state::State;
 
-    fn cfg() -> Config {
-        Config::parse(
-            r#"
+    const MINIMAL_CONFIG: &str = r#"
 [general]
 timezone = "UTC"
 dry_run = false
@@ -241,9 +285,26 @@ send_body = true
 backend = "none"
 
 [limits]
-"#,
-        )
-        .unwrap()
+"#;
+
+    const MINIMAL_CATEGORIES: &str = r#"+++
+version = 1
+default_category = "needs-review"
+confidence_threshold = 0.75
++++
+## Invoice
+A bill.
+```krantz-actions
+[[auto]]
+action = "imap.move"
+params = { folder = "Receipts" }
+```
+## Needs review
+Fallback.
+"#;
+
+    fn cfg() -> Config {
+        Config::parse(MINIMAL_CONFIG).unwrap()
     }
 
     fn cats() -> CategorySet {
@@ -408,7 +469,8 @@ Fallback.
         let raw = include_bytes!("../../testdata/eml/plain.eml");
         let mut classifier = FakeClassifier::new();
         let report =
-            classify_bytes_with_policy(&config, &cats, &mut classifier, raw, &policy).unwrap();
+            classify_bytes_with_policy(&config, &cats, &mut classifier, raw, None, &policy)
+                .unwrap();
 
         let text = render_human(&report);
         assert!(text.contains("category: invoice"), "{text}");
@@ -505,10 +567,196 @@ Fallback.
         paths.ensure().unwrap();
         // A missing config fails before touching any state; the test only
         // pins that the report path itself is pure.
-        assert!(classify(&paths, Path::new("missing.eml"), false).is_err());
+        assert!(classify(&paths, Path::new("missing.eml"), false, None).is_err());
         assert!(
             State::load(&paths.state_file).is_err(),
             "classify must not write state.json"
         );
+    }
+
+    fn write_minimal_inputs(paths: &Paths) {
+        std::fs::write(&paths.config_file, MINIMAL_CONFIG).unwrap();
+        std::fs::write(&paths.categories_file, MINIMAL_CATEGORIES).unwrap();
+    }
+
+    /// A well-formed account whose S/MIME tools point at paths that do not
+    /// exist, so `prepare` fails deterministically without touching the
+    /// network or a real NSS DB.
+    fn account_with_smime(enabled: bool) -> AccountConfig {
+        AccountConfig {
+            host: "imap.example.org".into(),
+            port: 993,
+            tls: crate::config::TlsMode::Implicit,
+            username: "me@example.org".into(),
+            password: None,
+            password_cmd: Vec::new(),
+            watch: vec!["INBOX".into()],
+            trash_folder: "Trash".into(),
+            max_message_bytes: 1_048_576,
+            smime: Some(SmimeConfig {
+                enabled,
+                nss_db: "/nonexistent/krantz-nssdb".into(),
+                identity: "me@example.org".into(),
+                password_cmd: Vec::new(),
+                openssl: "/nonexistent/openssl".into(),
+                certutil: "/nonexistent/certutil".into(),
+                pk12util: "/nonexistent/pk12util".into(),
+                openssl_timeout_seconds: 5,
+                trusted_ca_file: String::new(),
+                queue_dangerous_on_bad_signature: true,
+            }),
+        }
+    }
+
+    #[test]
+    fn classify_accepts_account_flag() {
+        use clap::Parser;
+
+        let cli = crate::cli::Cli::try_parse_from([
+            "krantz",
+            "classify",
+            "--eml",
+            "message.eml",
+            "--account",
+            "work",
+        ])
+        .unwrap();
+        match cli.cmd {
+            crate::cli::Cmd::Classify(args) => assert_eq!(args.account.as_deref(), Some("work")),
+            _ => panic!("expected the classify subcommand"),
+        }
+
+        let cli = crate::cli::Cli::try_parse_from(["krantz", "classify", "--eml", "message.eml"])
+            .unwrap();
+        match cli.cmd {
+            crate::cli::Cmd::Classify(args) => assert_eq!(args.account, None),
+            _ => panic!("expected the classify subcommand"),
+        }
+    }
+
+    #[test]
+    fn encrypted_without_account_errors_helpfully() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        paths.ensure().unwrap();
+        write_minimal_inputs(&paths);
+        let eml = tmp.path().join("encrypted.eml");
+        std::fs::write(&eml, include_bytes!("../../testdata/smime/enveloped.eml")).unwrap();
+
+        let err = classify(&paths, &eml, false, None).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("--account"),
+            "the error must name --account: {message}"
+        );
+    }
+
+    #[test]
+    fn unknown_account_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        paths.ensure().unwrap();
+        write_minimal_inputs(&paths);
+        let eml = tmp.path().join("plain.eml");
+        std::fs::write(&eml, include_bytes!("../../testdata/eml/plain.eml")).unwrap();
+
+        let err = classify(&paths, &eml, false, Some("nope")).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("unknown account") && message.contains("nope"),
+            "an unknown account must be named: {message}"
+        );
+    }
+
+    #[test]
+    fn classify_prints_smime_status() {
+        let report = Report {
+            classification: Classification {
+                category: "invoice".into(),
+                confidence: 0.93,
+                reason: "fake classifier".into(),
+                facts: Facts::default(),
+            },
+            plan: Vec::new(),
+            smime: SmimeFacts {
+                encrypted: true,
+                decryption: SmimeDecryption::Ok,
+                signed: true,
+                signer: Some("Alice <alice@example.org>".into()),
+                signature: SmimeSignature::Valid,
+                trust: SmimeTrust::Trusted,
+                error: None,
+            },
+        };
+
+        let human = render_human(&report);
+        assert!(human.contains("smime:"), "{human}");
+        assert!(human.contains("encrypted=ok"), "{human}");
+        assert!(
+            human.contains("signer=Alice <alice@example.org>"),
+            "{human}"
+        );
+
+        let json = report_json(&report);
+        assert_eq!(json["smime"]["encrypted"], true);
+        assert_eq!(json["smime"]["trust"], "trusted");
+        assert_eq!(json["smime"]["signature"], "valid");
+
+        let plain = Report {
+            smime: SmimeFacts::default(),
+            ..report
+        };
+        assert!(
+            !render_human(&plain).contains("smime:"),
+            "default facts must add nothing"
+        );
+        assert!(
+            report_json(&plain).get("smime").is_none(),
+            "default facts must add nothing"
+        );
+    }
+
+    #[test]
+    fn enabled_account_prepares_but_disabled_passes_through() {
+        let raw = include_bytes!("../../testdata/smime/enveloped.eml");
+        let config = cfg();
+
+        let enabled = account_with_smime(true);
+        let extracted = extract_for_classify(&config, raw, Some((&enabled, "work"))).unwrap();
+        assert!(
+            extracted.smime.encrypted,
+            "an enabled account must run prepare"
+        );
+        assert_eq!(extracted.smime.decryption, SmimeDecryption::Failed);
+
+        let disabled = account_with_smime(false);
+        let extracted = extract_for_classify(&config, raw, Some((&disabled, "work"))).unwrap();
+        assert_eq!(
+            extracted.smime,
+            SmimeFacts::default(),
+            "a disabled account must pass through"
+        );
+    }
+
+    #[test]
+    fn prepared_facts_reach_the_report() {
+        let raw = include_bytes!("../../testdata/smime/enveloped.eml");
+        let config = cfg();
+        let enabled = account_with_smime(true);
+        let mut classifier = FakeClassifier::new();
+        let policy = best_case_policy(&config);
+        let report = classify_bytes_with_policy(
+            &config,
+            &cats(),
+            &mut classifier,
+            raw,
+            Some((&enabled, "work")),
+            &policy,
+        )
+        .unwrap();
+
+        assert!(report.smime.encrypted);
+        assert!(render_human(&report).contains("smime:"));
+        assert_eq!(report_json(&report)["smime"]["encrypted"], true);
     }
 }
