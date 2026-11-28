@@ -261,7 +261,8 @@ impl CategorySet {
         let mut hasher = sha2::Sha256::new();
         hasher.update(input.as_bytes());
         let digest = hasher.finalize();
-        let prompt_version = hex::encode(&digest[..16]);
+        // Contract: the first 16 hex characters of the SHA-256 digest.
+        let prompt_version = hex::encode(digest)[..16].to_string();
 
         Ok(CategorySet {
             version: front.version,
@@ -301,6 +302,9 @@ impl CategorySet {
 /// and actions without params require an empty table. `command.<name>`
 /// requires a non-empty `name`.
 pub fn parse_action(name: &str, params: &toml::Table) -> Result<Action> {
+    // `params` is borrowed and `Value::try_into` (the strict,
+    // deny_unknown_fields path) consumes its value, so the small params
+    // table is cloned once per call.
     let value = toml::Value::Table(params.clone());
     match name {
         "imap.move" => {
@@ -342,6 +346,7 @@ pub fn parse_action(name: &str, params: &toml::Table) -> Result<Action> {
             Ok(Action::Notify { urgency: p.urgency })
         }
         other if other.starts_with("command.") => {
+            // `<name>` is validated against configured `[actions.command.*]` later.
             let cmd = &other["command.".len()..];
             if cmd.is_empty() {
                 bail!("command action name is empty (got {other:?})");
@@ -615,7 +620,8 @@ params = {}
     fn wrong_version_is_error() {
         let src = SRC.replace("version = 1", "version = 2");
         let err = parse_error(&src);
-        assert!(err.contains("version"), "unexpected error: {err}");
+        assert!(err.contains("must be 1"), "unexpected error: {err}");
+        assert!(err.contains("2"), "unexpected error: {err}");
     }
 
     #[test]
@@ -654,6 +660,7 @@ params = { folder = "Receipts" }
         let b = CategorySet::parse(&SRC.replace("A vendor bill.", "A bill."))
             .unwrap()
             .prompt_version;
+        assert_eq!(a.len(), 16);
         assert_ne!(a, b);
     }
 
