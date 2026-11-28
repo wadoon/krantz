@@ -1,0 +1,471 @@
+//! TOML configuration: loading and validation (spec §6).
+//!
+//! `Config::parse` deserializes, applies the `poll_interval_seconds` clamp,
+//! and runs `validate`, so a parsed config is always valid. `validate` is
+//! public so callers can re-check a config they mutated in memory.
+//!
+//! Produced interface for the later tasks (secrets, daemon, actions): not
+//! read by the binary yet.
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::Deserialize;
+
+use anyhow::{Context, Result, bail};
+
+/// `poll_interval_seconds` is clamped to `[10, 3600]` (spec §6).
+const MIN_POLL_INTERVAL_SECONDS: u64 = 10;
+const MAX_POLL_INTERVAL_SECONDS: u64 = 3600;
+
+/// The TLS mode of an IMAP connection (spec §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TlsMode {
+    /// `tls = "implicit"`: TLS from the start of the connection.
+    Implicit,
+    /// `tls = "starttls"`: plaintext connection upgraded with STARTTLS.
+    Starttls,
+    /// `tls = "none"`: no encryption; only with `general.allow_insecure`.
+    None,
+}
+
+/// `[general]` settings.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct General {
+    pub timezone: String,
+    pub dry_run: bool,
+    pub log_level: String,
+    /// Opt-in; bodies go to a separate `0600` file (spec §13).
+    pub log_message_bodies: bool,
+    #[serde(default = "default_poll_interval_seconds")]
+    pub poll_interval_seconds: u64,
+    /// Opt in to non-HTTPS calendar URLs and `tls = "none"` accounts.
+    #[serde(default)]
+    pub allow_insecure: bool,
+    /// Opt in to literal `password` keys on accounts and calendars.
+    #[serde(default)]
+    pub allow_plaintext: bool,
+}
+
+/// `[llm]` settings: the OpenAI-compatible endpoint.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmConfig {
+    /// Must start with `http` (validated); the example points at a local endpoint.
+    pub base_url: String,
+    pub model: String,
+    /// Name of the environment variable holding the API key; `None` is
+    /// allowed for local endpoints.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default = "default_llm_timeout_seconds")]
+    pub timeout_seconds: u64,
+    pub max_input_chars: usize,
+    pub max_response_bytes: usize,
+    pub temperature: f32,
+    pub fallback_models: Vec<String>,
+    pub send_body: bool,
+}
+
+/// One IMAP account (`[account.NAME]`).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountConfig {
+    pub host: String,
+    pub port: u16,
+    pub tls: TlsMode,
+    pub username: String,
+    /// Plaintext password; only accepted with `general.allow_plaintext = true`.
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Program + argv run for the password; no shell, stdout trimmed.
+    pub password_cmd: Vec<String>,
+    /// Folders polled; every one must exist per IMAP `LIST` (checked at runtime).
+    pub watch: Vec<String>,
+    #[serde(default = "default_trash_folder")]
+    pub trash_folder: String,
+    #[serde(default = "default_max_message_bytes")]
+    pub max_message_bytes: usize,
+}
+
+/// One CalDAV calendar (`[calendar.NAME]`).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalendarConfig {
+    /// URL of the calendar collection; must end with `/` (event hrefs are
+    /// `{url}{uid}.ics`) and be `https` unless `general.allow_insecure`.
+    pub url: String,
+    pub username: String,
+    /// Plaintext password; only accepted with `general.allow_plaintext = true`.
+    #[serde(default)]
+    pub password: Option<String>,
+    pub password_cmd: Vec<String>,
+    pub display_name: String,
+    /// Search window padding around the event range, in days.
+    #[serde(default = "default_search_pad_days")]
+    pub search_pad_days: i64,
+}
+
+/// The notification backend (`[notify] backend`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyBackend {
+    /// `notify-send`.
+    Desktop,
+    /// Run `[notify] command_path` with the text as JSON on stdin.
+    Command,
+    None,
+}
+
+/// `[notify]` settings.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NotifyConfig {
+    pub backend: NotifyBackend,
+    /// Token-bucket rate for notifications (spec §10).
+    #[serde(default = "default_max_per_minute")]
+    pub max_per_minute: u32,
+    /// Used by `backend = "command"`.
+    #[serde(default)]
+    pub command_path: Option<String>,
+}
+
+/// One user command (`[actions.command.NAME]`).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandConfig {
+    /// Program path; args are passed verbatim, no shell (spec §10).
+    pub path: String,
+    pub args: Vec<String>,
+    #[serde(default = "default_command_timeout_seconds")]
+    pub timeout_seconds: u64,
+    pub send_body: bool,
+}
+
+/// `[limits]` settings: hourly budget and burst breaker (spec §9).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsConfig {
+    #[serde(default = "default_max_actions_per_hour")]
+    pub max_actions_per_hour: u32,
+    #[serde(default = "default_burst_threshold")]
+    pub burst_threshold: u32,
+    #[serde(default = "default_burst_window_seconds")]
+    pub burst_window_seconds: u64,
+}
+
+/// `[actions]` settings.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionsConfig {
+    /// Named commands, keyed by the table name.
+    pub command: BTreeMap<String, CommandConfig>,
+}
+
+/// The whole krantz configuration (`config.toml`).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub general: General,
+    pub llm: LlmConfig,
+    /// `[account.NAME]` tables.
+    #[serde(rename = "account", default)]
+    pub accounts: BTreeMap<String, AccountConfig>,
+    /// `[calendar.NAME]` tables.
+    #[serde(rename = "calendar", default)]
+    pub calendars: BTreeMap<String, CalendarConfig>,
+    pub notify: NotifyConfig,
+    pub limits: LimitsConfig,
+    /// `[actions.command.NAME]` tables.
+    #[serde(rename = "actions", default)]
+    pub actions: ActionsConfig,
+}
+
+impl Config {
+    /// Read and parse the config file at `path`.
+    ///
+    /// The result is clamped and validated; any error is fatal with a
+    /// precise message (spec §6).
+    pub fn load(path: &Path) -> Result<Config> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading config file {}", path.display()))?;
+        Self::parse(&raw).with_context(|| format!("loading configuration from {}", path.display()))
+    }
+
+    /// Parse a config from TOML text: deserialize, clamp bounds, validate.
+    ///
+    /// `parse` is the testable entry point; `load` is for callers.
+    pub fn parse(s: &str) -> Result<Config> {
+        let mut config: Config = toml::from_str(s).context("parsing configuration as TOML")?;
+        config.clamp_poll_interval();
+        config.validate().context("validating configuration")?;
+        Ok(config)
+    }
+
+    /// Check every cross-field rule from spec §6.
+    ///
+    /// `parse` already ran this; call it again after mutating a config in
+    /// memory.
+    pub fn validate(&self) -> Result<()> {
+        self.validate_general()?;
+        for (name, account) in &self.accounts {
+            self.validate_account(name, account)?;
+        }
+        for (name, calendar) in &self.calendars {
+            self.validate_calendar(name, calendar)?;
+        }
+        if !self.llm.base_url.starts_with("http") {
+            bail!(
+                "llm.base_url must start with http:// or https://, got {:?}",
+                self.llm.base_url
+            );
+        }
+        Ok(())
+    }
+
+    /// Apply the `poll_interval_seconds` clamp: `[10, 3600]` (spec §6).
+    fn clamp_poll_interval(&mut self) {
+        self.general.poll_interval_seconds = self
+            .general
+            .poll_interval_seconds
+            .clamp(MIN_POLL_INTERVAL_SECONDS, MAX_POLL_INTERVAL_SECONDS);
+    }
+
+    fn validate_general(&self) -> Result<()> {
+        if !(MIN_POLL_INTERVAL_SECONDS..=MAX_POLL_INTERVAL_SECONDS)
+            .contains(&self.general.poll_interval_seconds)
+        {
+            bail!(
+                "general.poll_interval_seconds {} is outside [{}; {}]",
+                self.general.poll_interval_seconds,
+                MIN_POLL_INTERVAL_SECONDS,
+                MAX_POLL_INTERVAL_SECONDS
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_account(&self, name: &str, account: &AccountConfig) -> Result<()> {
+        if account.watch.is_empty() {
+            bail!("account {name}: watch must not be empty");
+        }
+        if account.password.is_some() {
+            if self.general.allow_plaintext {
+                log::warn!(
+                    "account {name}: using a literal plaintext password (general.allow_plaintext = true)"
+                );
+            } else {
+                bail!(
+                    "account {name}: a literal password is not allowed; use password_cmd, or set general.allow_plaintext = true"
+                );
+            }
+        }
+        if account.tls == TlsMode::None {
+            if self.general.allow_insecure {
+                log::warn!(
+                    "account {name}: tls = \"none\" allows unencrypted IMAP (general.allow_insecure = true)"
+                );
+            } else {
+                bail!("account {name}: tls = \"none\" requires general.allow_insecure = true");
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_calendar(&self, name: &str, calendar: &CalendarConfig) -> Result<()> {
+        if !calendar.url.ends_with('/') {
+            bail!(
+                "calendar {name}: url must end with a trailing slash, got {:?}",
+                calendar.url
+            );
+        }
+        if !calendar.url.starts_with("https://") {
+            if self.general.allow_insecure {
+                log::warn!("calendar {name}: using non-https url (general.allow_insecure = true)");
+            } else {
+                bail!(
+                    "calendar {name}: url must be https:// unless general.allow_insecure = true, got {:?}",
+                    calendar.url
+                );
+            }
+        }
+        if calendar.password.is_some() && !self.general.allow_plaintext {
+            bail!(
+                "calendar {name}: a literal password is not allowed; use password_cmd, or set general.allow_plaintext = true"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn default_poll_interval_seconds() -> u64 {
+    60
+}
+
+fn default_trash_folder() -> String {
+    "Trash".into()
+}
+
+fn default_max_message_bytes() -> usize {
+    1048576
+}
+
+fn default_search_pad_days() -> i64 {
+    1
+}
+
+fn default_llm_timeout_seconds() -> u64 {
+    60
+}
+
+fn default_command_timeout_seconds() -> u64 {
+    20
+}
+
+fn default_max_per_minute() -> u32 {
+    6
+}
+
+fn default_max_actions_per_hour() -> u32 {
+    60
+}
+
+fn default_burst_threshold() -> u32 {
+    20
+}
+
+fn default_burst_window_seconds() -> u64 {
+    60
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn full_toml() -> &'static str {
+        include_str!("../testdata/config/full.toml")
+    }
+
+    #[test]
+    fn parses_spec_example() {
+        let c = Config::parse(full_toml()).unwrap();
+        assert_eq!(c.accounts["work"].port, 993);
+        assert_eq!(c.general.poll_interval_seconds, 60);
+    }
+
+    #[test]
+    fn clamps_poll_interval() {
+        let c = Config::parse(
+            &full_toml().replace("poll_interval_seconds = 60", "poll_interval_seconds = 5"),
+        )
+        .unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.general.poll_interval_seconds, 10);
+    }
+
+    /// The full error chain of a failed `Config::parse` (anyhow's plain
+    /// `Display` only shows the outermost context).
+    fn parse_error(toml: &str) -> String {
+        format!("{:#}", Config::parse(toml).unwrap_err())
+    }
+
+    #[test]
+    fn rejects_calendar_url_without_slash() {
+        let mut c = Config::parse(full_toml()).unwrap();
+        c.calendars.get_mut("personal").unwrap().url.pop(); // drop the trailing '/'
+        let err = format!("{:#}", c.validate().unwrap_err());
+        assert!(err.contains("trailing slash"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_unknown_key() {
+        assert!(Config::parse("[general]\nbogus = 1\n").is_err());
+    }
+
+    #[test]
+    fn rejects_literal_password_without_optin() {
+        let toml = full_toml().replace(
+            "[account.work]\n",
+            "[account.work]\npassword = \"hunter2\"\n",
+        );
+        let err = parse_error(&toml);
+        assert!(err.contains("password"), "unexpected error: {err}");
+    }
+
+    // --- supplementary coverage for the spec §6 rules the five brief tests
+    // do not pin down (opt-in acceptance, tls, https, empty watch) ---
+
+    #[test]
+    fn allows_literal_password_with_optin() {
+        let toml = full_toml()
+            .replace("[general]\n", "[general]\nallow_plaintext = true\n")
+            .replace(
+                "[account.work]\n",
+                "[account.work]\npassword = \"hunter2\"\n",
+            );
+        let c = Config::parse(&toml).unwrap();
+        assert_eq!(c.accounts["work"].password.as_deref(), Some("hunter2"));
+    }
+
+    #[test]
+    fn rejects_tls_none_without_optin() {
+        let toml = full_toml().replace("tls = \"implicit\"", "tls = \"none\"");
+        let err = parse_error(&toml);
+        assert!(err.contains("allow_insecure"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn allows_tls_none_with_optin() {
+        let toml = full_toml()
+            .replace("[general]\n", "[general]\nallow_insecure = true\n")
+            .replace("tls = \"implicit\"", "tls = \"none\"");
+        let c = Config::parse(&toml).unwrap();
+        assert_eq!(c.accounts["work"].tls, TlsMode::None);
+    }
+
+    #[test]
+    fn rejects_http_calendar_url_without_optin() {
+        let toml = full_toml().replace("https://cloud.example.org/", "http://cloud.example.org/");
+        let err = parse_error(&toml);
+        assert!(err.contains("https"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn allows_http_calendar_url_with_optin() {
+        let toml = full_toml()
+            .replace("[general]\n", "[general]\nallow_insecure = true\n")
+            .replace("https://cloud.example.org/", "http://cloud.example.org/");
+        let c = Config::parse(&toml).unwrap();
+        assert!(c.calendars["personal"].url.starts_with("http://"));
+    }
+
+    #[test]
+    fn rejects_empty_watch() {
+        let toml = full_toml().replace("watch = [\"INBOX\", \"INBOX/Newsletters\"]", "watch = []");
+        let err = parse_error(&toml);
+        assert!(err.contains("watch"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_unknown_top_level_table() {
+        assert!(Config::parse("[bogus]\nx = 1\n").is_err());
+    }
+
+    #[test]
+    fn rejects_missing_required_field() {
+        assert!(Config::parse("[general]\ntimezone = \"Europe/Berlin\"\n").is_err());
+    }
+
+    #[test]
+    fn load_reads_file_and_reports_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, full_toml()).unwrap();
+        let c = Config::load(&path).unwrap();
+        assert_eq!(c.accounts["work"].port, 993);
+        assert!(Config::load(&tmp.path().join("missing.toml")).is_err());
+    }
+}

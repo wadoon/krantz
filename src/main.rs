@@ -1,6 +1,7 @@
 //! Krantz binary: one process, one thread.
 
 mod cli;
+mod config;
 mod model;
 mod paths;
 
