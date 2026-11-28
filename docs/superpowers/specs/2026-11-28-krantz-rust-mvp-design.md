@@ -467,11 +467,13 @@ personal to the user; invitations remain in their mail client for RSVP.
 
 ### Notification (`notify`)
 
-`notify-send --app-name=krantz --urgency=<low|normal|critical>` with title =
-category display name and body = `From — Subject` truncated to 120 characters.
-Token bucket at `max_per_minute`; duplicates for the same message suppressed;
-more than 5 pending notifications in 10 seconds coalesce into one summary. A
-missing `notify-send` is logged once and never fails the pipeline.
+`notify-send --app-name=krantz --urgency=<low|normal|critical> -- <title> <body>`
+with title = category display name and body = `From — Subject` truncated to 120
+characters. Token bucket at `max_per_minute`; duplicates for the same message
+suppressed. After 5 distinct notifications within 10 seconds, the next one is
+replaced by a single summary (`N messages need attention`) and the burst counter
+resets; the rate bucket still caps the total per minute. A missing `notify-send`
+is logged once and never fails the pipeline.
 
 `backend = "command"` runs `command_path` with the notification text as a JSON
 object on stdin, for users without a notification daemon.
