@@ -10,7 +10,9 @@
 //!    except `notify` forced to `Queue`;
 //! 2. `never` actions are skipped (the caller audits them);
 //! 3. dangerous actions in `auto` are queued unless the category opts in
-//!    with `allow_dangerous_auto` (spec §7 hard floor, re-checked per §9);
+//!    with `allow_dangerous_auto` (spec §7 hard floor, re-checked per §9),
+//!    and a bad or untrusted S/MIME signature queues them even when the
+//!    category opted in (spec §6);
 //! 4. paused / hourly budget exhausted / burst tripped → every non-notify
 //!    `auto` action is queued;
 //! 5. otherwise `auto`.
@@ -22,7 +24,9 @@
 #![allow(dead_code)]
 
 use crate::categories::CategorySet;
-use crate::model::{Action, Classification, Mode, PlanItem};
+use crate::model::{
+    Action, Classification, Mode, PlanItem, SmimeFacts, SmimeSignature, SmimeTrust,
+};
 
 /// S/MIME gating for one message (spec §6).
 ///
@@ -33,6 +37,23 @@ use crate::model::{Action, Classification, Mode, PlanItem};
 pub struct SmimeGate {
     pub bad_signature: bool,
     pub queue_dangerous: bool,
+}
+
+impl SmimeGate {
+    /// Derive the per-message gate from the extracted facts and the account's
+    /// `queue_dangerous_on_bad_signature` setting (spec §6).
+    ///
+    /// A signature counts as bad when verification failed, or when the
+    /// message is signed but the signer does not chain to a trusted CA.
+    /// Unsigned and plain mail never set `bad_signature`.
+    pub fn for_message(facts: &SmimeFacts, queue_dangerous: bool) -> Self {
+        let bad_signature = facts.signature == SmimeSignature::Invalid
+            || (facts.signed && facts.trust != SmimeTrust::Trusted);
+        Self {
+            bad_signature,
+            queue_dangerous,
+        }
+    }
 }
 
 /// Gating state evaluated per poll cycle (spec §9 steps 5/6).
@@ -73,9 +94,13 @@ pub fn resolve(cats: &CategorySet, cls: &Classification, ctx: &PolicyCtx) -> Vec
     for action in &category.auto {
         // Dangerous actions in `auto` are queued unless the category opts
         // in with `allow_dangerous_auto` (spec §7 hard floor, re-checked per
-        // spec §9 step 4). Gating (forced queue, paused, budget, burst)
-        // queues every non-notify action.
-        let mode = if (action.is_dangerous() && !category.allow_dangerous_auto)
+        // spec §9 step 4). A bad S/MIME signature overrides that opt-in
+        // (spec §6). Gating (forced queue, paused, budget, burst) queues
+        // every non-notify action.
+        let bad_signature_gate =
+            action.is_dangerous() && ctx.smime_gate.queue_dangerous && ctx.smime_gate.bad_signature;
+        let mode = if bad_signature_gate
+            || (action.is_dangerous() && !category.allow_dangerous_auto)
             || (gated && !matches!(action, Action::Notify { .. }))
         {
             Mode::Queue
@@ -99,7 +124,10 @@ pub fn resolve(cats: &CategorySet, cls: &Classification, ctx: &PolicyCtx) -> Vec
 #[cfg(test)]
 mod tests {
     use crate::categories::{Category, CategorySet};
-    use crate::model::{Action, Classification, Facts, Mode, PlanItem, Urgency};
+    use crate::model::{
+        Action, Classification, Facts, Mode, PlanItem, SmimeFacts, SmimeSignature, SmimeTrust,
+        Urgency,
+    };
 
     use super::{PolicyCtx, SmimeGate, resolve};
 
@@ -410,6 +438,185 @@ Fallback.
         assert!(!gate.bad_signature);
         assert!(!gate.queue_dangerous);
         assert_eq!(ctx().smime_gate, SmimeGate::default());
+    }
+
+    /// [`ctx`] with an explicit S/MIME gate.
+    fn smime_ctx(bad_signature: bool, queue_dangerous: bool) -> PolicyCtx {
+        PolicyCtx {
+            smime_gate: SmimeGate {
+                bad_signature,
+                queue_dangerous,
+            },
+            ..ctx()
+        }
+    }
+
+    /// A category that opts dangerous actions into `auto`.
+    fn opted_in_trash_set() -> CategorySet {
+        manual_set(
+            &[Action::Notify {
+                urgency: Urgency::Normal,
+            }],
+            &[category(
+                "trash-bin",
+                vec![
+                    Action::ImapTrash,
+                    Action::Notify {
+                        urgency: Urgency::Normal,
+                    },
+                ],
+                true,
+            )],
+        )
+    }
+
+    #[test]
+    fn gate_derives_bad_signature_from_facts() {
+        let facts = |signed: bool, signature: SmimeSignature, trust: SmimeTrust| SmimeFacts {
+            signed,
+            signature,
+            trust,
+            ..SmimeFacts::default()
+        };
+        // A failed verification is bad whatever the trust says.
+        assert!(
+            SmimeGate::for_message(
+                &facts(true, SmimeSignature::Invalid, SmimeTrust::Trusted),
+                true
+            )
+            .bad_signature
+        );
+        // Signed but not chained to a trusted CA is bad.
+        for trust in [SmimeTrust::Untrusted, SmimeTrust::Unknown] {
+            assert!(
+                SmimeGate::for_message(&facts(true, SmimeSignature::Valid, trust.clone()), true)
+                    .bad_signature,
+                "{trust:?} must be bad"
+            );
+        }
+        // A trusted signature and unsigned mail are not bad.
+        assert!(
+            !SmimeGate::for_message(
+                &facts(true, SmimeSignature::Valid, SmimeTrust::Trusted),
+                true
+            )
+            .bad_signature
+        );
+        assert!(!SmimeGate::for_message(&SmimeFacts::default(), true).bad_signature);
+        // The account setting is carried through unchanged.
+        assert!(
+            !SmimeGate::for_message(
+                &facts(true, SmimeSignature::Invalid, SmimeTrust::Unknown),
+                false
+            )
+            .queue_dangerous
+        );
+    }
+
+    #[test]
+    fn invalid_signature_queues_trash_even_when_opted_in() {
+        let cats = opted_in_trash_set();
+        let plan = resolve(&cats, &cls("trash-bin", 0.9), &smime_ctx(true, true));
+        assert_eq!(
+            plan,
+            vec![
+                PlanItem {
+                    action: Action::ImapTrash,
+                    mode: Mode::Queue,
+                },
+                PlanItem {
+                    action: Action::Notify {
+                        urgency: Urgency::Normal
+                    },
+                    mode: Mode::Auto,
+                },
+            ],
+            "a bad signature must override allow_dangerous_auto for dangerous actions"
+        );
+    }
+
+    #[test]
+    fn invalid_signature_leaves_safe_actions_alone() {
+        let cats = manual_set(
+            &[],
+            &[category(
+                "invoice",
+                vec![
+                    Action::ImapMove {
+                        folder: "Receipts".into(),
+                    },
+                    Action::Notify {
+                        urgency: Urgency::Normal,
+                    },
+                ],
+                false,
+            )],
+        );
+        let plan = resolve(&cats, &cls("invoice", 0.9), &smime_ctx(true, true));
+        assert_eq!(
+            plan,
+            vec![
+                PlanItem {
+                    action: Action::ImapMove {
+                        folder: "Receipts".into()
+                    },
+                    mode: Mode::Auto,
+                },
+                PlanItem {
+                    action: Action::Notify {
+                        urgency: Urgency::Normal
+                    },
+                    mode: Mode::Auto,
+                },
+            ],
+            "the gate must not touch non-dangerous actions"
+        );
+    }
+
+    #[test]
+    fn good_signature_respects_opt_in() {
+        let cats = opted_in_trash_set();
+        // A valid signature from a trusted signer: the normal hard floor.
+        let plan = resolve(&cats, &cls("trash-bin", 0.9), &smime_ctx(false, true));
+        assert_eq!(
+            plan,
+            vec![
+                PlanItem {
+                    action: Action::ImapTrash,
+                    mode: Mode::Auto,
+                },
+                PlanItem {
+                    action: Action::Notify {
+                        urgency: Urgency::Normal
+                    },
+                    mode: Mode::Auto,
+                },
+            ],
+            "a trusted signature with allow_dangerous_auto behaves as before"
+        );
+    }
+
+    #[test]
+    fn gate_false_keeps_normal_policy() {
+        let cats = opted_in_trash_set();
+        // The account disabled queue_dangerous_on_bad_signature.
+        let plan = resolve(&cats, &cls("trash-bin", 0.9), &smime_ctx(true, false));
+        assert_eq!(
+            plan,
+            vec![
+                PlanItem {
+                    action: Action::ImapTrash,
+                    mode: Mode::Auto,
+                },
+                PlanItem {
+                    action: Action::Notify {
+                        urgency: Urgency::Normal
+                    },
+                    mode: Mode::Auto,
+                },
+            ],
+            "queue_dangerous = false restores the normal opt-in gate"
+        );
     }
 
     // --- supplementary coverage for the spec §9 rules the brief tests do

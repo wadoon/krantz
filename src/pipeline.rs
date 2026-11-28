@@ -41,7 +41,7 @@ use crate::model::{
     Action, Classification, Extracted, Facts, MessageRef, Mode, PlanItem, SmimeDecryption,
     SmimeEvent, SmimeFacts,
 };
-use crate::policy::{self, PolicyCtx};
+use crate::policy::{self, PolicyCtx, SmimeGate};
 use crate::store::state::{SeenEntry, State};
 use anyhow::{Context, Result};
 
@@ -444,7 +444,16 @@ pub fn poll_folder(
         if nested_smime {
             force_nested_smime(&mut cls, deps.cats);
         }
-        let mut plan = policy::resolve(deps.cats, &cls, &deps.policy);
+        // The folder-level context is shared by every message in the poll;
+        // the S/MIME gate is per message (design §6), so resolve against a
+        // copy rather than mutating `deps.policy`.
+        let queue_dangerous = acct
+            .smime
+            .as_ref()
+            .is_none_or(|smime| smime.queue_dangerous_on_bad_signature);
+        let mut policy_ctx = deps.policy;
+        policy_ctx.smime_gate = SmimeGate::for_message(&ex.smime, queue_dangerous);
+        let mut plan = policy::resolve(deps.cats, &cls, &policy_ctx);
         if ics_outcome == IcsOutcome::Rejected || decryption_failed || nested_smime {
             force_queue_non_notify(&mut plan);
         }
@@ -1949,6 +1958,69 @@ exit 2
             m.body.contains("verified body"),
             "verified content must reach extraction: {:?}",
             m.body
+        );
+    }
+
+    #[test]
+    fn invalid_signature_queues_a_dangerous_auto_action_even_when_opted_in() {
+        let _lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let decrypted = dir.path().join("unused");
+        // verify exits non-zero: the signature is invalid (spec §6).
+        let config = config_with_smime(dir.path(), &decrypted, 1, 1, None);
+        let mut mail = FakeMail::new(1);
+        mail.add_raw(1, SMIME_SIGNED);
+
+        // A category that explicitly opts dangerous actions into `auto`: the
+        // S/MIME gate must still hold them for review.
+        let mut cats = cats();
+        cats.categories.push(Category {
+            name: "Trash bin".into(),
+            slug: "trash-bin".into(),
+            prose: String::new(),
+            auto: vec![
+                Action::ImapTrash,
+                Action::Notify {
+                    urgency: Urgency::Normal,
+                },
+            ],
+            queue: Vec::new(),
+            never: Vec::new(),
+            allow_dangerous_auto: true,
+        });
+        let mut classifier = FakeClassifier::new("trash-bin", 0.9);
+        let mut state = State::default();
+        let mut deps = PollDeps {
+            mail: &mut mail,
+            classifier: &mut classifier,
+            state: &mut state,
+            cats: &cats,
+            cfg: &config,
+            policy: ctx(),
+        };
+
+        let (stats, msgs) =
+            poll_folder(&mut deps, "work", "INBOX", &config.accounts["work"]).unwrap();
+
+        assert_eq!(stats.fetched, 1);
+        let m = &msgs[0];
+        assert!(m.smime.signed);
+        assert_eq!(m.smime.signature, SmimeSignature::Invalid);
+        assert_eq!(
+            m.plan,
+            vec![
+                PlanItem {
+                    action: Action::ImapTrash,
+                    mode: Mode::Queue,
+                },
+                PlanItem {
+                    action: Action::Notify {
+                        urgency: Urgency::Normal
+                    },
+                    mode: Mode::Auto,
+                },
+            ],
+            "an invalid signature must queue the dangerous action; notify stays auto"
         );
     }
 
