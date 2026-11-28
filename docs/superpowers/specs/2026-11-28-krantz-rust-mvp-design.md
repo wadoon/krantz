@@ -284,7 +284,7 @@ params = { duration_minutes = 30 }
 
 [[auto]]
 action = "notify"
-params = { urgency = "high" }
+params = { urgency = "critical" }
 ```
 
 ## Newsletter
