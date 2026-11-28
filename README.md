@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/wadoon/krantz/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/wadoon/krantz/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="Rust 1.99+" src="https://img.shields.io/badge/rust-1.99%2B-orange">
-  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue">
+  <img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue">
   <img alt="async: none" src="https://img.shields.io/badge/async-none-success">
   <img alt="database: none" src="https://img.shields.io/badge/database-none-success">
 </p>
@@ -313,4 +313,13 @@ KRANTZ_IMAP_DESTRUCTIVE=1 \
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+GPL-3.0-or-later. See [LICENSE](LICENSE).
+
+Copyright (C) 2026 Alexander Weigl.
+
+krantz is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. It is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE.

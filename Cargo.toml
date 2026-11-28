@@ -3,6 +3,10 @@ name = "krantz"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
+license = "GPL-3.0-or-later"
+description = "A single-threaded mail triage daemon: IMAP + OpenAI-compatible classification + deterministic actions."
+repository = "https://github.com/wadoon/krantz"
+readme = "README.md"
 
 [dependencies]
 anyhow = "1.0.105"
