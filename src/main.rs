@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod model;
 mod paths;
+mod secrets;
 
 use anyhow::{Result, bail};
 use clap::Parser;
