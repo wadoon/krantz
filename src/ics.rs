@@ -378,9 +378,9 @@ mod tests {
         let base = "BEGIN:VCALENDAR\nVERSION:2.0\nMETHOD:REQUEST\nBEGIN:VEVENT\n\
                     UID:t-4@example.org\nDTSTAMP:20261201T100000Z\n\
                     DTSTART:20261202T100000Z\nSUMMARY:x\n";
-        let ics = format!("{base}ORGANIZER:ÄÖÜ-ÄÖÜ-ÄÖÜ\nEND:VEVENT\nEND:VCALENDAR\n");
+        let ics = format!("{base}ORGANIZER:ÄÖÄÖÄÖÄÖ:x\nEND:VEVENT\nEND:VCALENDAR\n");
         let ev = parse_invite(&ics).unwrap().unwrap();
-        assert_eq!(ev.organizer.as_deref(), Some("ÄÖÜ-ÄÖÜ-ÄÖÜ"));
+        assert_eq!(ev.organizer.as_deref(), Some("ÄÖÄÖÄÖÄÖ:x"));
 
         let ics = format!("{base}ORGANIZER:mailto:äö@example.org\nEND:VEVENT\nEND:VCALENDAR\n");
         let ev = parse_invite(&ics).unwrap().unwrap();
