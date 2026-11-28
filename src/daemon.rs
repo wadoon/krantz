@@ -779,6 +779,7 @@ impl Runtime {
     fn dispatch_message(&mut self, cm: &ClassifiedMessage, now: DateTime<Utc>) -> Result<()> {
         self.recent_messages.push(now);
         self.audit_classification(cm, now)?;
+        self.audit_smime(cm, now);
         if self.cfg.general.log_message_bodies {
             self.log_body(cm, now);
         }
@@ -1367,6 +1368,39 @@ impl Runtime {
             .with_context(|| "auditing the classification")
     }
 
+    /// Audit every S/MIME operation of one message (spec §7).
+    ///
+    /// Each event records only the outcome: the kind, the result, the
+    /// signer, the trust verdict, the duration, and the error. It never
+    /// records the body, the decrypted content, key material, or a signer
+    /// certificate.
+    fn audit_smime(&mut self, cm: &ClassifiedMessage, now: DateTime<Utc>) {
+        for event in &cm.smime_events {
+            let mut line = json!({
+                "ts": rfc3339(now),
+                "kind": format!("smime.{}", event.kind),
+                "account": cm.msg.account,
+                "folder": cm.msg.folder,
+                "uid": cm.msg.uid,
+                "message_id_hash": message_id_hash(&cm.msg.account, &cm.msg.message_id),
+                "result": event.result,
+                "duration_ms": event.duration_ms,
+            });
+            if let serde_json::Value::Object(map) = &mut line {
+                if let Some(signer) = &event.signer {
+                    map.insert("signer".into(), json!(signer));
+                }
+                if let Some(trust) = &event.trust {
+                    map.insert("trust".into(), json!(trust));
+                }
+                if let Some(error) = &event.error {
+                    map.insert("error".into(), json!(error));
+                }
+            }
+            let _ = self.audit.log(&line);
+        }
+    }
+
     /// Audit one executed (or dropped) action (spec §13). The `detail`
     /// carries the per-status payload (e.g. `{"reason": ...}` when skipped).
     fn audit_action(
@@ -1833,8 +1867,8 @@ mod tests {
     use crate::imapx::{Capabilities, MailSource};
     use crate::llm::Classifier;
     use crate::model::{
-        Action, Classification, Extracted, Facts, MessageRef, Mode, PlanItem, SmimeSignature,
-        SmimeTrust,
+        Action, Classification, Extracted, Facts, MessageRef, Mode, PlanItem, SmimeEvent,
+        SmimeSignature, SmimeTrust,
     };
     use crate::notify::{Notification, Notifier};
     use crate::paths::Paths;
@@ -2270,6 +2304,77 @@ backend = "none"
             pending[0].smime, cm.smime,
             "the queued item must carry the message's S/MIME facts"
         );
+    }
+
+    #[test]
+    fn daemon_logs_smime_events_without_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut rt, paths) = make_runtime(
+            &tmp,
+            FakeMail::new(tmp.path().join("mail.log")),
+            FakeClassifier::new(),
+        );
+        let mut cm = classified(Vec::new(), Facts::default());
+        cm.body = "TOP SECRET plaintext body".into();
+        cm.smime_events = vec![
+            SmimeEvent {
+                kind: "decrypt".into(),
+                result: "ok".into(),
+                signer: None,
+                trust: None,
+                error: None,
+                duration_ms: 12,
+            },
+            SmimeEvent {
+                kind: "verify".into(),
+                result: "valid".into(),
+                signer: Some("Alice <alice@example.org>".into()),
+                trust: Some(SmimeTrust::Trusted),
+                error: None,
+                duration_ms: 34,
+            },
+        ];
+
+        rt.dispatch_message(&cm, now()).unwrap();
+
+        let audit = std::fs::read_to_string(&paths.audit_file).unwrap();
+        let lines: Vec<serde_json::Value> = audit
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let decrypt = lines
+            .iter()
+            .find(|line| line["kind"] == "smime.decrypt")
+            .unwrap_or_else(|| panic!("no smime.decrypt line: {audit}"));
+        assert_eq!(decrypt["account"], "work");
+        assert_eq!(decrypt["folder"], "INBOX");
+        assert_eq!(decrypt["uid"], 4711);
+        assert_eq!(
+            decrypt["message_id_hash"],
+            message_id_hash("work", "m1@example.org")
+        );
+        assert_eq!(decrypt["result"], "ok");
+        assert_eq!(decrypt["duration_ms"], 12);
+        assert!(decrypt.get("signer").is_none(), "{decrypt}");
+        assert!(decrypt.get("trust").is_none(), "{decrypt}");
+
+        let verify = lines
+            .iter()
+            .find(|line| line["kind"] == "smime.verify")
+            .unwrap_or_else(|| panic!("no smime.verify line: {audit}"));
+        assert_eq!(verify["result"], "valid");
+        assert_eq!(verify["signer"], "Alice <alice@example.org>");
+        assert_eq!(verify["trust"], "trusted");
+        assert_eq!(verify["duration_ms"], 34);
+
+        // No content, ever: the body is not an audit field and not present.
+        assert!(!audit.contains("TOP SECRET"), "{audit}");
+        assert!(!audit.contains("BEGIN CERTIFICATE"), "{audit}");
+        for line in &lines {
+            assert!(line.get("body").is_none(), "{line}");
+            assert!(line.get("content").is_none(), "{line}");
+            assert!(line.get("text").is_none(), "{line}");
+        }
     }
 
     fn write_decision(paths: &Paths, file: &str, id: &str, kind: DecisionKind) {

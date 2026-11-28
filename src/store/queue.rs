@@ -649,4 +649,34 @@ mod tests {
         assert_eq!(pending[0].subject, "");
         assert_eq!(pending[0].from, "");
     }
+
+    #[test]
+    fn pending_item_round_trips_smime() {
+        let (_tmp, q) = queue();
+        let mut it = item("abc123");
+        it.smime = SmimeFacts {
+            encrypted: true,
+            decryption: crate::model::SmimeDecryption::Ok,
+            signed: true,
+            signer: Some("Alice <alice@example.org>".into()),
+            signature: crate::model::SmimeSignature::Valid,
+            trust: crate::model::SmimeTrust::Untrusted,
+            error: None,
+        };
+
+        q.enqueue(&it).unwrap();
+
+        let raw = std::fs::read_to_string(q.root.join("pending").join("abc123.json")).unwrap();
+        assert!(raw.contains("\"smime\""), "smime must be serialized: {raw}");
+        assert!(raw.contains("\"signature\": \"valid\""), "{raw}");
+        assert!(raw.contains("\"trust\": \"untrusted\""), "{raw}");
+        // Only facts: no certificate or key material in the queue file.
+        assert!(!raw.contains("BEGIN CERTIFICATE"), "{raw}");
+        assert!(!raw.contains("PRIVATE KEY"), "{raw}");
+
+        let pending = q.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0], it);
+        assert_eq!(pending[0].smime, it.smime);
+    }
 }
