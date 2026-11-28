@@ -258,6 +258,12 @@ mod tests {
             message_id_hash("other", "<abc@example.org>")
         );
     }
+    
+    #[test]
+    fn message_id_hash_known_answer() {
+        let h = message_id_hash("work", "<abc@example.org>");
+        assert_eq!(h, "8170fd2a179828fd");
+    }
 
     // --- supplementary coverage for the spec §13 rules the four brief tests
     // do not pin down (oversized lines, parent creation) ---

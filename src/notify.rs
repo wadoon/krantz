@@ -90,6 +90,7 @@ impl Notifier for DesktopNotifier {
         let mut child = match Command::new("notify-send")
             .arg("--app-name=krantz")
             .arg(format!("--urgency={}", urgency_flag(&n.urgency)))
+            .arg("--")
             .arg(&n.title)
             .arg(&n.body)
             .spawn()
@@ -412,6 +413,40 @@ mod tests {
         assert_eq!(v["title"], "Invoice");
         assert_eq!(v["body"], "Acme — payment due");
         assert_eq!(v["urgency"], "critical");
+    }
+
+    #[test]
+    fn desktop_notifier_handles_dash_title() {
+        let tmp = tempfile::tempdir().unwrap();
+        let args_path = tmp.path().join("args.txt");
+        let script_path = tmp.path().join("notify-send");
+        std::fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                args_path.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&script_path).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&script_path, p).unwrap();
+        }
+        let orig_path = std::env::var_os("PATH").unwrap_or_default();
+        let new_path = format!("{}:{}", tmp.path().display(), orig_path.to_string_lossy());
+        unsafe { std::env::set_var("PATH", new_path); }
+        let mut notifier = DesktopNotifier;
+        let n = Notification {
+            title: "-x".into(),
+            body: "body".into(),
+            urgency: Urgency::Normal,
+        };
+        notifier.notify(&n).unwrap();
+        unsafe { std::env::set_var("PATH", &orig_path); }
+        let content = std::fs::read_to_string(&args_path).unwrap();
+        assert!(content.split_whitespace().any(|a| a == "--"));
     }
 
     /// `PATH=""` makes `notify-send` unresolvable: the failure is logged once
