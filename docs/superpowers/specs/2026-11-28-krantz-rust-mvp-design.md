@@ -579,7 +579,7 @@ reporting the event count.
       "id": "3a7b...",
       "action_id": "9f2c...",
       "action": "imap.move",
-      "reverse": { "account": "work", "folder": "Receipts", "uid": 4711, "to": "INBOX" },
+      "reverse": { "kind": "move", "account": "work", "folder": "Receipts", "uid": 4711, "to": "INBOX" },
       "at": "2026-11-28T09:00:01Z"
     }
   ],
@@ -591,6 +591,10 @@ reporting the event count.
   "llm_caps": "json_object"
 }
 ```
+
+`reverse.kind` is `move` or `flag`. A flag undo carries
+`{ "kind": "flag", "account": …, "folder": …, "uid": …, "flag": "\\Flagged", "add": true }`
+so the inverse flag operation can be replayed.
 
 The queue is **not** in `state.json`; files are the source of truth:
 
