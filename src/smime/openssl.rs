@@ -145,8 +145,7 @@ pub(crate) fn verify_in(
     ca: Option<&Path>,
     temp_root: Option<&Path>,
 ) -> Result<VerifyOutput, VerifyError> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("krantz-smime-verify-");
+    let builder = super::private_tempdir_builder("krantz-smime-verify-");
     let dir = match temp_root {
         Some(root) => builder.tempdir_in(root),
         None => builder.tempdir(),

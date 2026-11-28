@@ -204,30 +204,31 @@ Requirements:
   written to argv or logs; an empty argv means no password.
 
 `krantz check` probes every enabled account: `openssl version`, `certutil -H`
-and `pk12util -H`, the DB path and identity, the private key (with an explicit
-warning when the NSS tools cannot list keys), and the trust bundle. It never
-decrypts a message and never prints a password or key.
+and `pk12util -H`, the DB path and identity, the private key (`check` reports
+`key not verified` when the NSS tools cannot list keys), and the trust bundle.
+It never decrypts a message and never prints a password or key.
 
 Detection happens on the raw RFC 822 bytes before extraction, over a bounded
 header scan:
 
 - **Encrypted** (`application/pkcs7-mime`, `smime-type=enveloped-data`) is
-  decrypted; the inner headers, body, attachments, `text/calendar` invites, and
-  links are then extracted and classified. The IMAP location
-  (folder/UID/UIDVALIDITY) and outer `Message-ID` are kept.
+  decrypted; the inner headers, body, attachments, and `text/calendar` invites
+  are then extracted and classified (URLs remain part of the body text). The
+  IMAP location (folder/UID/UIDVALIDITY) and outer `Message-ID` are kept.
 - **Signed** (`multipart/signed` with a PKCS#7 signature, or
   `application/pkcs7-mime` with `smime-type=signed-data`) is verified and the
   signer subject/email is recorded. A failed verification still extracts the
   body from the original message, but marks the signature `invalid`; no
-  content is trusted for policy purposes.
+  dangerous action is auto-executed on it, while ordinary move/copy/notify
+  still run.
 - Anything else is plain mail. A malformed or unrecognized top-level
   `Content-Type` is not a crash and not S/MIME: the normal extractor runs on
   the raw bytes.
 
 The resulting facts (`encrypted`, `decryption`, `signed`, `signer`,
-`signature`, `trust`, `error`) are read-only inputs to the prompt, are shown by
-`krantz why`, and can be inspected offline with
-`krantz classify --eml msg.eml --account work`. The model never emits them.
+`signature`, `trust`, `error`) are recorded on the message and shown by
+`krantz why`; `krantz classify --eml msg.eml --account work` runs the same
+extraction, fallbacks, and S/MIME gate offline. The model never emits them.
 Each operation is audited as `smime.decrypt` / `smime.verify` with the result,
 signer, trust, and duration — never content or key material.
 
@@ -262,9 +263,10 @@ goes through a bounded bridge: `certutil` lists and exports the certificate,
 `openssl pkcs12` produces a combined key+cert PEM. That PEM lives in a `0700`
 temporary directory with `0600` files for the duration of one `openssl smime`
 call and is removed afterwards on every path, including errors. The NSS
-password travels through a `0600` password file, never argv. All external
-calls use argv plus stdin/stdout, the configured timeout (30 s default), and a
-killed process group; no network access is added and certificate chains are not
+password travels through a `0600` password file, never argv. Bridge and
+OpenSSL calls use argv plus stdin/stdout, `openssl_timeout_seconds` (30 s
+default), and a killed process group; the `-H` tool probes use 5 s and
+`password_cmd` 10 s. No network access is added and certificate chains are not
 fetched.
 
 Out of scope: signing or encrypting outgoing mail, in-process PKCS#11, PGP,
@@ -283,7 +285,7 @@ certificate management.
 | `krantz reject <id>` | Discard one queued plan |
 | `krantz undo <id>` | Reverse a recorded move or flag |
 | `krantz pause` / `resume` | Hold or resume non-notify auto actions |
-| `krantz classify --eml msg.eml [--account work] [--json]` | Classify one file, print the plan, execute nothing; `--account` applies that account's S/MIME setup |
+| `krantz classify --eml msg.eml [--account work] [--json]` | Classify one file, print the plan, execute nothing; `--account` applies that account's S/MIME extraction and policy gate |
 | `krantz check` | Verify config, folders, S/MIME tools and identity, CalDAV, notifications, LLM |
 | `krantz clean --older-than 30d` | Delete stale failed items |
 | `krantz init` | Write starter config and categories |
@@ -374,7 +376,7 @@ construction, the file queue, atomic state recovery, IMAP command construction,
 CalDAV XML/similarity, notification limits, command I/O, the daemon tick, the
 CLI, and an end-to-end poll → classify → queue → approve → act → audit loop.
 Real `openssl smime` sign/encrypt/decrypt round trips run when `openssl` is
-installed and skip with a note otherwise. 521 tests run by default; two are
+installed and skip with a note otherwise. 523 tests run by default; two are
 `#[ignore]`.
 
 Live tests are opt-in:

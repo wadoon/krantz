@@ -32,6 +32,22 @@ pub(crate) fn tool_timeout(cfg: &SmimeConfig) -> Duration {
     Duration::from_secs(cfg.openssl_timeout_seconds.max(1))
 }
 
+/// A `tempfile` builder whose directory is created `0700` (design §9).
+///
+/// `tempfile`'s default is the process umask (often `0755`); the transient
+/// S/MIME files include key material and must not be listable or enterable by
+/// other users.
+pub(crate) fn private_tempdir_builder(prefix: &str) -> tempfile::Builder<'_, '_> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder
+}
+
 /// The message and S/MIME facts after one preparation pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prepared {
@@ -56,7 +72,7 @@ pub fn prepare(raw: &[u8], cfg: &SmimeConfig, account: &str) -> Prepared {
     if envelope == Envelope::None {
         return passthrough(raw);
     }
-    match tempfile::TempDir::new() {
+    match private_tempdir_builder("krantz-smime-").tempdir() {
         Ok(root) => prepare_in(raw, cfg, account, root.path()),
         Err(err) => {
             log::warn!("could not create the S/MIME temp directory for account {account}: {err}");
@@ -127,10 +143,7 @@ fn prepare_enveloped(
     let mut events = Vec::new();
 
     let started = Instant::now();
-    let dir = match tempfile::Builder::new()
-        .prefix("krantz-smime-decrypt-")
-        .tempdir_in(temp_root)
-    {
+    let dir = match private_tempdir_builder("krantz-smime-decrypt-").tempdir_in(temp_root) {
         Ok(dir) => dir,
         Err(err) => {
             log::warn!("could not create the S/MIME temp directory for account {account}: {err}");
@@ -334,33 +347,28 @@ fn verify_message(raw: &[u8], cfg: &SmimeConfig, account: &str, temp_root: &Path
 
     // Keep the TempDir alive until `verify` has exited; the bundle is 0600.
     let ca_dir = match bundle {
-        Some(bytes) => {
-            match tempfile::Builder::new()
-                .prefix("krantz-smime-ca-")
-                .tempdir_in(temp_root)
-            {
-                Ok(dir) => {
-                    let path = dir.path().join("ca.pem");
-                    match write_private(&path, &bytes) {
-                        Ok(()) => Some(dir),
-                        Err(err) => {
-                            log::warn!(
-                                "could not write the S/MIME trust bundle for account {account}: {err}"
-                            );
-                            error = Some("trust_bundle".to_owned());
-                            None
-                        }
+        Some(bytes) => match private_tempdir_builder("krantz-smime-ca-").tempdir_in(temp_root) {
+            Ok(dir) => {
+                let path = dir.path().join("ca.pem");
+                match write_private(&path, &bytes) {
+                    Ok(()) => Some(dir),
+                    Err(err) => {
+                        log::warn!(
+                            "could not write the S/MIME trust bundle for account {account}: {err}"
+                        );
+                        error = Some("trust_bundle".to_owned());
+                        None
                     }
                 }
-                Err(err) => {
-                    log::warn!(
-                        "could not create the S/MIME trust directory for account {account}: {err}"
-                    );
-                    error = Some("trust_bundle".to_owned());
-                    None
-                }
             }
-        }
+            Err(err) => {
+                log::warn!(
+                    "could not create the S/MIME trust directory for account {account}: {err}"
+                );
+                error = Some("trust_bundle".to_owned());
+                None
+            }
+        },
         None => None,
     };
     let ca_path = ca_dir.as_ref().map(|dir| dir.path().join("ca.pem"));
@@ -558,6 +566,11 @@ mod tests {
         crate::smime::test_support::lock_fake_tools()
     }
 
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+    }
+
     fn script(dir: &Path, name: &str, body: &str) -> String {
         let path = dir.join(name);
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake tool");
@@ -699,6 +712,7 @@ if [ "$1" = "pkcs12" ]; then
   printf '%s\n' '-----BEGIN PRIVATE KEY-----' 'KEY-DATA' '-----END PRIVATE KEY-----' \
     '-----BEGIN CERTIFICATE-----' 'CERT-DATA' '-----END CERTIFICATE-----' > "$out"
   printf '%s' "$(dirname "$out")" > '{seen}'
+  printf '%s' "$(stat -c %a "$(dirname "$out")")" > '{identity_mode}'
   exit 0
 fi
 if [ "$1" = "smime" ] && [ "$2" = "-decrypt" ]; then
@@ -723,6 +737,7 @@ if [ "$1" = "smime" ] && [ "$2" = "-verify" ]; then
     printf '%s\n' '-----BEGIN CERTIFICATE-----' 'SIGNER' '-----END CERTIFICATE-----' > "$signer"
     printf '%s' "$(dirname "$signer")" > '{signer_dir}'
     printf '%s' "$(stat -c %a "$signer")" > '{signer_mode}'
+    printf '%s' "$(stat -c %a "$(dirname "$signer")")" > '{signer_dir_mode}'
   fi
   if [ -n "$ca" ]; then
     cat "$ca" > '{ca_seen}'
@@ -739,9 +754,11 @@ exit 2
 "#,
                 decrypted = decrypted.display(),
                 seen = seen.display(),
+                identity_mode = dir.join("identity-dir-mode").display(),
                 ca_seen = dir.join("ca-seen").display(),
                 signer_dir = dir.join("signer-dir").display(),
                 signer_mode = dir.join("signer-mode").display(),
+                signer_dir_mode = dir.join("signer-dir-mode").display(),
             ),
         )
     }
@@ -793,6 +810,14 @@ exit 2
     }
 
     #[test]
+    fn private_tempdir_builder_creates_0700() {
+        let dir = private_tempdir_builder("krantz-smime-test-")
+            .tempdir()
+            .expect("temp dir");
+        assert_eq!(mode_of(dir.path()), 0o700, "S/MIME temp dirs must be 0700");
+    }
+
+    #[test]
     fn decrypted_mail_replaces_content_and_sets_ok() {
         let _lock = lock();
         let dir = tempfile::tempdir().expect("temp dir");
@@ -810,6 +835,11 @@ exit 2
         assert_eq!(prepared.events[0].kind, "decrypt");
         assert_eq!(prepared.events[0].result, "ok");
         assert_eq!(prepared.events[0].error, None);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("identity-dir-mode")).expect("identity dir mode"),
+            "700",
+            "the identity (key) directory must be 0700"
+        );
         assert!(temp_root_is_empty(root.path()));
     }
 
@@ -890,6 +920,11 @@ exit 2
             fs::read_to_string(dir.path().join("signer-mode")).expect("signer mode recorded"),
             "600",
             "signer.pem must be 0600"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("signer-dir-mode")).expect("signer dir mode"),
+            "700",
+            "the signer directory must be 0700"
         );
         assert!(temp_root_is_empty(root.path()));
     }

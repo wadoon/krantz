@@ -344,8 +344,7 @@ fn cert_email(cfg: &SmimeConfig, nickname: &str) -> Result<Option<String>> {
 /// `krantz check` can warn instead of failing. The database password only ever
 /// goes through a transient `0600` file, never argv.
 pub fn key_present(cfg: &SmimeConfig, id: &NssIdentity) -> Result<Option<bool>> {
-    let dir = tempfile::Builder::new()
-        .prefix("krantz-smime-keys-")
+    let dir = super::private_tempdir_builder("krantz-smime-keys-")
         .tempdir()
         .context("creating the S/MIME key-check directory")?;
     let password_path = dir.path().join(DB_PASSWORD_FILE);

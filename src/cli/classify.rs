@@ -15,7 +15,7 @@ use crate::categories::CategorySet;
 use crate::config::{AccountConfig, Config};
 use crate::extract;
 use crate::llm::{Classifier, LlmClient};
-use crate::model::{Classification, Extracted, Mode, PlanItem, SmimeFacts};
+use crate::model::{Classification, Extracted, Mode, PlanItem, SmimeDecryption, SmimeFacts};
 use crate::paths::Paths;
 use crate::pipeline::{self, IcsOutcome};
 use crate::policy::{self, PolicyCtx, SmimeGate};
@@ -145,7 +145,10 @@ pub fn classify_bytes(
 
 /// [`classify_bytes`] with explicit policy inputs (read from `state.json` by
 /// the CLI) and an optional account whose S/MIME configuration prepares the
-/// message before extraction.
+/// message before extraction. That account also supplies the per-message
+/// S/MIME gate, and the daemon's fallback rules for failed decryption and
+/// nested layers are applied here too, so the printed plan matches the poll
+/// pipeline.
 pub fn classify_bytes_with_policy(
     cfg: &Config,
     cats: &CategorySet,
@@ -155,7 +158,13 @@ pub fn classify_bytes_with_policy(
     policy: &PolicyCtx,
 ) -> Result<Report> {
     let extracted = extract_for_classify(cfg, raw, account)?;
-    classify_extracted(cfg, cats, classifier, &extracted, policy)
+    classify_extracted(
+        cats,
+        classifier,
+        &extracted,
+        account.map(|(acct, _)| acct),
+        policy,
+    )
 }
 
 /// Extract one message for classification, applying an account's S/MIME
@@ -178,10 +187,10 @@ pub fn extract_for_classify(
 }
 
 fn classify_extracted(
-    _cfg: &Config,
     cats: &CategorySet,
     classifier: &mut dyn Classifier,
     extracted: &Extracted,
+    account: Option<&AccountConfig>,
     policy: &PolicyCtx,
 ) -> Result<Report> {
     let mut classification = classifier
@@ -193,8 +202,23 @@ fn classify_extracted(
         cats,
         "classify --eml",
     );
-    let mut plan = policy::resolve(cats, &classification, policy);
-    if ics == IcsOutcome::Rejected {
+    // Mirror the daemon's S/MIME fallbacks and per-message gate (design §5,
+    // §6) so an offline run prints the plan the poll pipeline would produce.
+    let decryption_failed = extracted.smime.decryption == SmimeDecryption::Failed;
+    if decryption_failed {
+        pipeline::force_decryption_failure(&mut classification, cats);
+    }
+    let nested_smime = extracted.smime.error.as_deref() == Some("nested");
+    if nested_smime {
+        pipeline::force_nested_smime(&mut classification, cats);
+    }
+    let queue_dangerous = account
+        .and_then(|account| account.smime.as_ref())
+        .is_none_or(|smime| smime.queue_dangerous_on_bad_signature);
+    let mut policy = *policy;
+    policy.smime_gate = SmimeGate::for_message(&extracted.smime, queue_dangerous);
+    let mut plan = policy::resolve(cats, &classification, &policy);
+    if ics == IcsOutcome::Rejected || decryption_failed || nested_smime {
         pipeline::force_queue_non_notify(&mut plan);
     }
     Ok(Report {
@@ -758,5 +782,132 @@ Fallback.
         assert!(report.smime.encrypted);
         assert!(render_human(&report).contains("smime:"));
         assert_eq!(report_json(&report)["smime"]["encrypted"], true);
+    }
+
+    fn extracted_with_smime(smime: SmimeFacts) -> Extracted {
+        Extracted {
+            message_id: "smime-test@example.org".into(),
+            from: "Bob <bob@example.org>".into(),
+            to: "me@example.org".into(),
+            cc: None,
+            reply_to: None,
+            subject: "S/MIME test".into(),
+            date: "2026-11-28T00:00:00Z".into(),
+            list_id: None,
+            text: "body".into(),
+            ics: None,
+            attachments: Vec::new(),
+            smime,
+        }
+    }
+
+    /// `Invoice` auto-trashes and opts into dangerous auto actions, so only
+    /// the per-message S/MIME gate can turn that plan item into `Queue`.
+    fn dangerous_auto_cats() -> CategorySet {
+        use crate::categories::Category;
+        CategorySet {
+            version: 1,
+            default_category: "needs-review".into(),
+            confidence_threshold: 0.75,
+            prompt_version: "test".into(),
+            model: None,
+            categories: vec![
+                Category {
+                    name: "Invoice".into(),
+                    slug: "invoice".into(),
+                    prose: "A bill.".into(),
+                    auto: vec![Action::ImapTrash],
+                    queue: Vec::new(),
+                    never: Vec::new(),
+                    allow_dangerous_auto: true,
+                },
+                Category {
+                    name: "Needs review".into(),
+                    slug: "needs-review".into(),
+                    prose: "Fallback.".into(),
+                    auto: Vec::new(),
+                    queue: Vec::new(),
+                    never: Vec::new(),
+                    allow_dangerous_auto: false,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn invalid_signature_queues_auto_trash_like_the_daemon() {
+        let config = cfg();
+        let account = account_with_smime(true);
+        let extracted = extracted_with_smime(SmimeFacts {
+            signed: true,
+            signature: SmimeSignature::Invalid,
+            trust: SmimeTrust::Trusted,
+            ..SmimeFacts::default()
+        });
+        let mut classifier = FakeClassifier::new();
+
+        let report = classify_extracted(
+            &dangerous_auto_cats(),
+            &mut classifier,
+            &extracted,
+            Some(&account),
+            &best_case_policy(&config),
+        )
+        .unwrap();
+
+        assert_eq!(
+            report.plan,
+            vec![PlanItem {
+                action: Action::ImapTrash,
+                mode: Mode::Queue,
+            }],
+            "an invalid signature must queue a dangerous auto action"
+        );
+        assert!(
+            render_human(&report).contains("imap.trash (queue)"),
+            "{}",
+            render_human(&report)
+        );
+    }
+
+    #[test]
+    fn failed_decryption_prints_default_category_and_queued_plan() {
+        let config = cfg();
+        let account = account_with_smime(true);
+        let extracted = extracted_with_smime(SmimeFacts {
+            encrypted: true,
+            decryption: SmimeDecryption::Failed,
+            error: Some("decrypt_failed".into()),
+            ..SmimeFacts::default()
+        });
+        let mut classifier = FakeClassifier::new();
+
+        let report = classify_extracted(
+            &force_queue_cats(),
+            &mut classifier,
+            &extracted,
+            Some(&account),
+            &best_case_policy(&config),
+        )
+        .unwrap();
+
+        assert_eq!(report.classification.category, "needs-review");
+        assert_eq!(report.classification.confidence, 0.0);
+        assert_eq!(
+            report.classification.reason,
+            pipeline::DECRYPTION_FAILED_REASON
+        );
+        assert_eq!(
+            report.plan,
+            vec![PlanItem {
+                action: Action::ImapMove {
+                    folder: "Unsorted".into(),
+                },
+                mode: Mode::Queue,
+            }]
+        );
+        let human = render_human(&report);
+        assert!(human.contains("category: needs-review"), "{human}");
+        assert!(human.contains("imap.move (queue)"), "{human}");
     }
 }
