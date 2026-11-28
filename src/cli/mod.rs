@@ -33,9 +33,9 @@ pub enum Cmd {
     Run,
     /// Show daemon state and recent decisions
     Status,
-    /// Pause polling until resumed
+    /// Pause actions (polling and classification continue)
     Pause,
-    /// Resume polling after a pause
+    /// Resume actions after a pause
     Resume,
     /// List mail pending a human decision
     Review(ReviewArgs),
