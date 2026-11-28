@@ -5,10 +5,11 @@
 //! program and the operation, never stderr, argv, or message content.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::bounded;
 use crate::child;
@@ -30,6 +31,44 @@ pub struct VerifyOutput {
     /// `CN <email>` when both are known, else the email or subject. Display
     /// data only; policy never matches on this string.
     pub signer: Option<String>,
+}
+
+/// Why a verification did not produce verified content.
+///
+/// The distinction is policy-relevant: only [`VerifyError::InvalidSignature`]
+/// means the signature is bad. A tool failure leaves it undecided.
+#[derive(Debug)]
+pub enum VerifyError {
+    /// `openssl smime -verify` exited non-zero.
+    InvalidSignature,
+    /// The tool could not run, timed out, or produced unusable output.
+    Tool(anyhow::Error),
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VerifyError::InvalidSignature => {
+                f.write_str("openssl reported an invalid S/MIME signature")
+            }
+            VerifyError::Tool(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for VerifyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            VerifyError::InvalidSignature => None,
+            VerifyError::Tool(err) => Some(err.as_ref()),
+        }
+    }
+}
+
+impl From<anyhow::Error> for VerifyError {
+    fn from(err: anyhow::Error) -> Self {
+        VerifyError::Tool(err)
+    }
 }
 
 /// Decrypt one enveloped S/MIME message with the identity PEM.
@@ -54,14 +93,40 @@ pub fn decrypt(raw: &[u8], cfg: &SmimeConfig, identity_pem: &Path) -> Result<Vec
 ///
 /// With a trust bundle the certificate chain is checked against `ca`;
 /// without one OpenSSL only checks the signature (`-noverify`). A non-zero
-/// exit is an error: callers mark the signature invalid. The signer
-/// certificate and OpenSSL's transient directory are removed on every path.
-pub fn verify(raw: &[u8], cfg: &SmimeConfig, ca: Option<&Path>) -> Result<VerifyOutput> {
-    let dir = tempfile::Builder::new()
-        .prefix("krantz-smime-verify-")
-        .tempdir()
-        .context("creating the S/MIME signer directory")?;
+/// exit is [`VerifyError::InvalidSignature`]; any other failure is
+/// [`VerifyError::Tool`]. The signer certificate and OpenSSL's transient
+/// directory are removed on every path.
+pub fn verify(
+    raw: &[u8],
+    cfg: &SmimeConfig,
+    ca: Option<&Path>,
+) -> Result<VerifyOutput, VerifyError> {
+    verify_in(raw, cfg, ca, None)
+}
+
+/// [`verify`] with transient files rooted at `temp_root` when given.
+///
+/// The signer certificate is pre-created `0600` in that directory and removed
+/// with the returned directory on every path, including errors.
+pub(crate) fn verify_in(
+    raw: &[u8],
+    cfg: &SmimeConfig,
+    ca: Option<&Path>,
+    temp_root: Option<&Path>,
+) -> Result<VerifyOutput, VerifyError> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("krantz-smime-verify-");
+    let dir = match temp_root {
+        Some(root) => builder.tempdir_in(root),
+        None => builder.tempdir(),
+    }
+    .map_err(|err| {
+        VerifyError::Tool(anyhow::Error::new(err).context("creating the S/MIME signer directory"))
+    })?;
     let signer_path = dir.path().join(SIGNER_FILE);
+    super::write_private(&signer_path, b"").map_err(|err| {
+        VerifyError::Tool(anyhow::Error::new(err).context("creating the S/MIME signer file"))
+    })?;
 
     let mut args = vec![
         OsString::from("smime"),
@@ -81,9 +146,45 @@ pub fn verify(raw: &[u8], cfg: &SmimeConfig, ca: Option<&Path>) -> Result<Verify
         None => args.push(OsString::from("-noverify")),
     }
 
-    let content = run_openssl(cfg, &args, raw, OUTPUT_CAP, "verify the S/MIME signature")?;
+    let content = run_verify(cfg, &args, raw)?;
+    restrict(&signer_path);
     let signer = read_signer(cfg, &signer_path);
     Ok(VerifyOutput { content, signer })
+}
+
+/// Run `openssl smime -verify`, splitting a bad signature from a tool failure.
+fn run_verify(cfg: &SmimeConfig, args: &[OsString], stdin: &[u8]) -> Result<Vec<u8>, VerifyError> {
+    let program = &cfg.openssl;
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    child::remove_sensitive_env(&mut cmd);
+    let output =
+        bounded::run(&mut cmd, stdin, tool_timeout(cfg), OUTPUT_CAP + 1).map_err(|err| {
+            VerifyError::Tool(
+                err.context(format!("running {program} to verify the S/MIME signature")),
+            )
+        })?;
+    if output.status != Some(0) {
+        return Err(VerifyError::InvalidSignature);
+    }
+    if output.stdout.len() > OUTPUT_CAP {
+        return Err(VerifyError::Tool(anyhow!(
+            "{program} output exceeded the {OUTPUT_CAP}-byte limit while trying to verify the S/MIME signature"
+        )));
+    }
+    Ok(output.stdout)
+}
+
+/// Force `0600` on the signer certificate OpenSSL wrote. It was pre-created
+/// `0600`, so this is belt-and-braces; a failure cannot invalidate a signature.
+fn restrict(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Run one `openssl` command through [`bounded::run`] and return its stdout.
@@ -468,7 +569,7 @@ exit 2
     }
 
     #[test]
-    fn verification_failure_is_an_error() {
+    fn verification_failure_is_typed_invalid() {
         let _lock = lock_fake_tools();
         let dir = tempfile::tempdir().expect("temp dir");
         let cfg = SmimeConfig {
@@ -479,29 +580,103 @@ exit 2
             ..base_cfg(dir.path())
         };
 
-        let err = verify(b"raw signed\n", &cfg, None)
-            .expect_err("a non-zero verify must fail")
-            .to_string();
+        let err = verify(b"raw signed\n", &cfg, None).expect_err("a non-zero verify must fail");
 
         assert!(
-            err.contains("openssl"),
-            "error should name the program: {err}"
+            matches!(&err, VerifyError::InvalidSignature),
+            "a non-zero exit is an invalid signature: {err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("openssl"),
+            "error should name the program: {text}"
         );
         assert!(
-            err.contains("verify"),
-            "error should name the operation: {err}"
+            !text.contains("SECRET-STDERR"),
+            "error must not leak stderr: {text}"
         );
         assert!(
-            err.contains("status 1"),
-            "error should carry the status: {err}"
+            !text.contains("raw signed"),
+            "error must not leak the message: {text}"
+        );
+    }
+
+    #[test]
+    fn unspawnable_tool_is_typed_tool() {
+        let _lock = lock_fake_tools();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cfg = SmimeConfig {
+            openssl: dir
+                .path()
+                .join("missing-openssl")
+                .to_string_lossy()
+                .into_owned(),
+            ..base_cfg(dir.path())
+        };
+
+        let err = verify(b"raw signed\n", &cfg, None).expect_err("a missing tool must fail");
+
+        assert!(
+            matches!(&err, VerifyError::Tool(_)),
+            "a spawn failure means the result is undecided: {err:?}"
+        );
+    }
+
+    #[test]
+    fn signer_lives_under_temp_root_and_is_0600() {
+        let _lock = lock_fake_tools();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = tempfile::tempdir().expect("temp root");
+        let seen_dir = dir.path().join("seen-dir");
+        let seen_mode = dir.path().join("seen-mode");
+        let cfg = SmimeConfig {
+            openssl: script(
+                dir.path(),
+                "openssl",
+                &format!(
+                    r#"
+if [ "$1" = "smime" ]; then
+  signer=""
+  prev=""
+  for a in "$@"; do
+    case "$prev" in -signer) signer="$a" ;; esac
+    prev="$a"
+  done
+  cat > /dev/null
+  printf '%s' "$(dirname "$signer")" > '{seen_dir}'
+  printf '%s' "$(stat -c %a "$signer")" > '{seen_mode}'
+  printf 'verified-body\n'
+  exit 0
+fi
+exit 2
+"#,
+                    seen_dir = seen_dir.display(),
+                    seen_mode = seen_mode.display(),
+                ),
+            ),
+            ..base_cfg(dir.path())
+        };
+
+        let out =
+            verify_in(b"raw signed\n", &cfg, None, Some(root.path())).expect("verify succeeds");
+
+        assert_eq!(out.content, b"verified-body\n");
+        assert_eq!(
+            fs::read_to_string(&seen_mode).expect("fake tool recorded the mode"),
+            "600",
+            "signer.pem must be 0600"
+        );
+        let signer_dir = fs::read_to_string(&seen_dir).expect("fake tool recorded the dir");
+        assert!(
+            Path::new(signer_dir.trim()).starts_with(root.path()),
+            "signer.pem must live under the injected temp root, got {signer_dir}"
         );
         assert!(
-            !err.contains("SECRET-STDERR"),
-            "error must not leak stderr: {err}"
-        );
-        assert!(
-            !err.contains("raw signed"),
-            "error must not leak the message: {err}"
+            fs::read_dir(root.path())
+                .expect("read temp root")
+                .next()
+                .is_none(),
+            "the signer directory must be removed"
         );
     }
 

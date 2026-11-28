@@ -14,13 +14,14 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
+use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::bounded;
 use crate::child;
@@ -56,6 +57,44 @@ const P12_PASSWORD_FILE: &str = "p12.pass";
 pub struct NssIdentity {
     pub nickname: String,
     pub cert_pem: Vec<u8>,
+}
+
+/// Why exporting the identity key+cert failed.
+///
+/// The password variant carries no detail on purpose: `pk12util` stderr and the
+/// password itself must never reach a fact, an event, or a log line.
+#[derive(Debug)]
+pub enum NssExportError {
+    /// The NSS database rejected the password, or the password source failed.
+    BadPassword,
+    /// Any other export failure; the message is safe (no stderr or argv).
+    Other(anyhow::Error),
+}
+
+impl fmt::Display for NssExportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NssExportError::BadPassword => {
+                f.write_str("the NSS database rejected the S/MIME password")
+            }
+            NssExportError::Other(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for NssExportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            NssExportError::BadPassword => None,
+            NssExportError::Other(err) => Some(err.as_ref()),
+        }
+    }
+}
+
+impl From<anyhow::Error> for NssExportError {
+    fn from(err: anyhow::Error) -> Self {
+        NssExportError::Other(err)
+    }
 }
 
 /// One row of `certutil -L`: the raw nickname and the S/MIME trust column.
@@ -303,7 +342,11 @@ fn cert_email(cfg: &SmimeConfig, nickname: &str) -> Result<Option<String>> {
 /// `identity.p12` is an intermediate and is removed once `identity.pem`
 /// exists; the two password files never outlive the call. A failure removes
 /// every partial output as well.
-pub fn export_identity_pem(cfg: &SmimeConfig, id: &NssIdentity, dir: &Path) -> Result<PathBuf> {
+pub fn export_identity_pem(
+    cfg: &SmimeConfig,
+    id: &NssIdentity,
+    dir: &Path,
+) -> Result<PathBuf, NssExportError> {
     let p12_path = dir.join(P12_FILE);
     let pem_path = dir.join(PEM_FILE);
     let db_password_path = dir.join(DB_PASSWORD_FILE);
@@ -336,7 +379,7 @@ fn export_identity_inner(
     pem_path: &Path,
     db_password_path: &Path,
     p12_password_path: &Path,
-) -> Result<PathBuf> {
+) -> Result<PathBuf, NssExportError> {
     let mut pk12_args = vec![
         OsString::from("-o"),
         p12_path.as_os_str().to_os_string(),
@@ -345,7 +388,13 @@ fn export_identity_inner(
         OsString::from("-d"),
         db_arg(cfg),
     ];
-    if let Some(password) = resolve_db_password(cfg)? {
+    // A failing password command is the password source failing, so it is a
+    // password error even though pk12util never ran. Its message is safe.
+    let password = resolve_db_password(cfg).map_err(|err| {
+        log::debug!("the NSS password source failed: {err}");
+        NssExportError::BadPassword
+    })?;
+    if let Some(password) = password {
         create_private(db_password_path, password.as_bytes())?;
         pk12_args.push(OsString::from("-k"));
         pk12_args.push(db_password_path.as_os_str().to_os_string());
@@ -360,14 +409,7 @@ fn export_identity_inner(
     // Pre-create both tool outputs so they are 0600 from their first byte;
     // pk12util and openssl truncate an existing file in place.
     create_private(p12_path, b"")?;
-    run_tool(
-        &cfg.pk12util,
-        &pk12_args,
-        b"",
-        tool_timeout(cfg),
-        WRITE_CAP,
-        "export the S/MIME identity",
-    )?;
+    run_pk12util(cfg, &pk12_args)?;
     set_private(p12_path)?;
 
     let mut passin = OsString::from("file:");
@@ -632,6 +674,33 @@ fn db_arg(cfg: &SmimeConfig) -> OsString {
     let mut arg = OsString::from("sql:");
     arg.push(expand_path(&cfg.nss_db).as_os_str());
     arg
+}
+
+/// Run `pk12util` and classify a wrong database password from its stderr.
+///
+/// Only the capped stderr is inspected, and only to choose the typed error
+/// variant; the text never enters an error, a fact, or a log line. Stock NSS
+/// prints `SEC_ERROR_BAD_PASSWORD` (and a human sentence containing
+/// "password") when the database password is wrong.
+fn run_pk12util(cfg: &SmimeConfig, args: &[OsString]) -> Result<(), NssExportError> {
+    let program = &cfg.pk12util;
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    child::remove_sensitive_env(&mut cmd);
+    let output = bounded::run(&mut cmd, b"", tool_timeout(cfg), WRITE_CAP)
+        .with_context(|| format!("running {program} to export the S/MIME identity"))
+        .map_err(NssExportError::Other)?;
+    if output.status == Some(0) {
+        return Ok(());
+    }
+    let stderr = output.stderr.to_ascii_lowercase();
+    if stderr.contains("password") || stderr.contains("sec_error_bad_password") {
+        return Err(NssExportError::BadPassword);
+    }
+    Err(NssExportError::Other(anyhow!(
+        "{program} failed to export the S/MIME identity (exit status {})",
+        output.status.unwrap_or(-1)
+    )))
 }
 
 /// Run one external tool through [`bounded::run`] and return its stdout.
@@ -1341,6 +1410,96 @@ printf 'PKCS12-DATA' > "$out"
         );
         assert!(!out.path().join("db.pass").exists(), "db.pass leaked");
         assert!(!out.path().join("p12.pass").exists(), "p12.pass leaked");
+    }
+
+    #[test]
+    fn pk12util_password_failure_is_typed_bad_password() {
+        let _fake_tool_lock = fake_tool_lock();
+        let scripts = tempfile::tempdir().expect("script dir");
+        let out = tempfile::tempdir().expect("output dir");
+        let mut cfg = base_cfg(out.path());
+        cfg.pk12util = script(
+            scripts.path(),
+            "pk12util",
+            "printf 'pk12util: SEC_ERROR_BAD_PASSWORD: bad password\\n' >&2\nexit 1",
+        );
+        cfg.openssl = script(scripts.path(), "openssl", "exit 99");
+
+        let id = NssIdentity {
+            nickname: "Alice Smith".to_owned(),
+            cert_pem: b"cert".to_vec(),
+        };
+        let err = export_identity_pem(&cfg, &id, out.path()).expect_err("export must fail");
+
+        assert!(
+            matches!(&err, NssExportError::BadPassword),
+            "a password marker must be typed: {err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            !text.contains("SEC_ERROR"),
+            "stderr must not reach the error: {text}"
+        );
+        assert!(!out.path().join("identity.pem").exists());
+        assert!(!out.path().join("identity.p12").exists());
+        assert!(!out.path().join("db.pass").exists());
+        assert!(!out.path().join("p12.pass").exists());
+    }
+
+    #[test]
+    fn pk12util_generic_failure_is_typed_other() {
+        let _fake_tool_lock = fake_tool_lock();
+        let scripts = tempfile::tempdir().expect("script dir");
+        let out = tempfile::tempdir().expect("output dir");
+        let mut cfg = base_cfg(out.path());
+        cfg.pk12util = script(
+            scripts.path(),
+            "pk12util",
+            "printf 'pk12util: key export failed\\n' >&2\nexit 1",
+        );
+        cfg.openssl = script(scripts.path(), "openssl", "exit 99");
+
+        let id = NssIdentity {
+            nickname: "Alice Smith".to_owned(),
+            cert_pem: b"cert".to_vec(),
+        };
+        let err = export_identity_pem(&cfg, &id, out.path()).expect_err("export must fail");
+
+        assert!(
+            matches!(&err, NssExportError::Other(_)),
+            "a generic failure is not a password error: {err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("pk12util"),
+            "error should name the tool: {text}"
+        );
+        assert!(
+            !text.contains("key export failed"),
+            "stderr must not reach the error: {text}"
+        );
+    }
+
+    #[test]
+    fn password_source_failure_is_typed_bad_password() {
+        let _fake_tool_lock = fake_tool_lock();
+        let scripts = tempfile::tempdir().expect("script dir");
+        let out = tempfile::tempdir().expect("output dir");
+        let mut cfg = base_cfg(out.path());
+        cfg.password_cmd = vec![script(scripts.path(), "password", "exit 7")];
+        cfg.pk12util = script(scripts.path(), "pk12util", "exit 99");
+        cfg.openssl = script(scripts.path(), "openssl", "exit 99");
+
+        let id = NssIdentity {
+            nickname: "Alice Smith".to_owned(),
+            cert_pem: b"cert".to_vec(),
+        };
+        let err = export_identity_pem(&cfg, &id, out.path()).expect_err("export must fail");
+
+        assert!(
+            matches!(&err, NssExportError::BadPassword),
+            "a failing password source is a password error: {err:?}"
+        );
     }
 
     #[test]

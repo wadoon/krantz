@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Error;
@@ -22,10 +22,10 @@ mod openssl;
 
 pub use detect::{Envelope, detect};
 pub use nss::{
-    NssIdentity, clear_identity_cache, expand_path, export_identity_pem, resolve_identity,
-    tool_version, trusted_ca_bundle,
+    NssExportError, NssIdentity, clear_identity_cache, expand_path, export_identity_pem,
+    resolve_identity, tool_version, trusted_ca_bundle,
 };
-pub use openssl::{VerifyOutput, decrypt, verify};
+pub use openssl::{VerifyError, VerifyOutput, decrypt, verify};
 
 /// Bound for one S/MIME tool call, from the account's configuration.
 pub(crate) fn tool_timeout(cfg: &SmimeConfig) -> Duration {
@@ -49,6 +49,9 @@ pub struct Prepared {
 /// Never returns an error: every failure becomes an S/MIME fact, so one bad
 /// message cannot abort a poll.
 pub fn prepare(raw: &[u8], cfg: &SmimeConfig, account: &str) -> Prepared {
+    if !cfg.enabled {
+        return passthrough(raw);
+    }
     let envelope = detect::detect(raw);
     if envelope == Envelope::None {
         return passthrough(raw);
@@ -67,6 +70,7 @@ pub fn prepare(raw: &[u8], cfg: &SmimeConfig, account: &str) -> Prepared {
                 Envelope::Signed => SmimeFacts {
                     signed: true,
                     signature: SmimeSignature::Unknown,
+                    trust: SmimeTrust::Unknown,
                     error: Some("temp_dir".to_owned()),
                     ..SmimeFacts::default()
                 },
@@ -99,16 +103,12 @@ pub(crate) fn prepare_in(
     account: &str,
     temp_root: &Path,
 ) -> Prepared {
-    let outer_message_id = detect::message_id(raw);
     match detect::detect(raw) {
-        Envelope::None => Prepared {
-            content: raw.to_vec(),
-            outer_message_id,
-            facts: SmimeFacts::default(),
-            events: Vec::new(),
-        },
-        Envelope::Enveloped => prepare_enveloped(raw, cfg, account, temp_root, outer_message_id),
-        Envelope::Signed => prepare_signed(raw, cfg, account, temp_root, outer_message_id),
+        Envelope::None => passthrough(raw),
+        Envelope::Enveloped => {
+            prepare_enveloped(raw, cfg, account, temp_root, detect::message_id(raw))
+        }
+        Envelope::Signed => prepare_signed(raw, cfg, account, temp_root, detect::message_id(raw)),
     }
 }
 
@@ -155,30 +155,33 @@ fn prepare_enveloped(
 
     // The identity PEM lives only inside this directory; the directory is
     // dropped on every return path below (design §9).
-    let identity_pem =
-        match resolve_identity(cfg).and_then(|id| export_identity_pem(cfg, &id, dir.path())) {
-            Ok(path) => path,
-            Err(err) => {
-                let error = identity_error(&err);
-                log::warn!("S/MIME identity unavailable for account {account}: {err}");
-                facts.decryption = SmimeDecryption::Failed;
-                facts.error = Some(error.to_owned());
-                events.push(smime_event(
-                    "decrypt",
-                    "failed",
-                    None,
-                    None,
-                    Some(error),
-                    started,
-                ));
-                return Prepared {
-                    content: raw.to_vec(),
-                    outer_message_id,
-                    facts,
-                    events,
-                };
+    let identity_pem = match resolve_identity_pem(cfg, dir.path()) {
+        Ok(path) => path,
+        Err((error, detail)) => {
+            match detail {
+                Some(err) => {
+                    log::warn!("S/MIME identity unavailable for account {account}: {err}");
+                }
+                None => log::warn!("S/MIME identity password rejected for account {account}"),
             }
-        };
+            facts.decryption = SmimeDecryption::Failed;
+            facts.error = Some(error.to_owned());
+            events.push(smime_event(
+                "decrypt",
+                "failed",
+                None,
+                None,
+                Some(error),
+                started,
+            ));
+            return Prepared {
+                content: raw.to_vec(),
+                outer_message_id,
+                facts,
+                events,
+            };
+        }
+    };
 
     let plaintext = match decrypt(raw, cfg, &identity_pem) {
         Ok(bytes) => bytes,
@@ -222,7 +225,7 @@ fn prepare_enveloped(
             facts.error = Some("nested".to_owned());
             events.push(smime_event_with_duration(
                 "decrypt",
-                "ok",
+                "nested",
                 None,
                 None,
                 Some("nested"),
@@ -363,7 +366,7 @@ fn verify_message(raw: &[u8], cfg: &SmimeConfig, account: &str, temp_root: &Path
     let ca_path = ca_dir.as_ref().map(|dir| dir.path().join("ca.pem"));
     let has_ca = ca_path.is_some();
 
-    match verify(raw, cfg, ca_path.as_deref()) {
+    match openssl::verify_in(raw, cfg, ca_path.as_deref(), Some(temp_root)) {
         Ok(out) => {
             let signature = SmimeSignature::Valid;
             let trust = if has_ca {
@@ -388,61 +391,65 @@ fn verify_message(raw: &[u8], cfg: &SmimeConfig, account: &str, temp_root: &Path
                 event,
             }
         }
-        Err(err) => {
-            log::warn!("S/MIME verification failed for account {account}: {err}");
-            // A non-zero OpenSSL exit decides the signature is invalid; a
-            // spawn/timeout/output failure means we could not decide.
-            if is_verification_failure(&err) {
-                let trust = if has_ca {
-                    SmimeTrust::Untrusted
-                } else {
-                    SmimeTrust::Unknown
-                };
-                let event = smime_event(
-                    "verify",
-                    "invalid",
-                    None,
-                    Some(trust.clone()),
-                    error.as_deref(),
-                    started,
-                );
-                Verified {
-                    content: None,
-                    signer: None,
-                    signature: SmimeSignature::Invalid,
-                    trust,
-                    error,
-                    event,
-                }
+        Err(VerifyError::InvalidSignature) => {
+            log::warn!("S/MIME signature invalid for account {account}");
+            let trust = if has_ca {
+                SmimeTrust::Untrusted
             } else {
-                let event = smime_event(
-                    "verify",
-                    "unknown",
-                    None,
-                    Some(SmimeTrust::Unknown),
-                    Some("verify_failed"),
-                    started,
-                );
-                Verified {
-                    content: None,
-                    signer: None,
-                    signature: SmimeSignature::Unknown,
-                    trust: SmimeTrust::Unknown,
-                    error: Some("verify_failed".to_owned()),
-                    event,
-                }
+                SmimeTrust::Unknown
+            };
+            let event = smime_event(
+                "verify",
+                "invalid",
+                None,
+                Some(trust.clone()),
+                error.as_deref(),
+                started,
+            );
+            Verified {
+                content: None,
+                signer: None,
+                signature: SmimeSignature::Invalid,
+                trust,
+                error,
+                event,
+            }
+        }
+        Err(VerifyError::Tool(err)) => {
+            log::warn!("S/MIME verification could not run for account {account}: {err}");
+            let event = smime_event(
+                "verify",
+                "unknown",
+                None,
+                Some(SmimeTrust::Unknown),
+                Some("verify_failed"),
+                started,
+            );
+            Verified {
+                content: None,
+                signer: None,
+                signature: SmimeSignature::Unknown,
+                trust: SmimeTrust::Unknown,
+                error: Some("verify_failed".to_owned()),
+                event,
             }
         }
     }
 }
 
-/// A non-zero `openssl` exit means the signature did not verify; any other
-/// failure (spawn, timeout, output cap) means the result is undecided.
-fn is_verification_failure(err: &Error) -> bool {
-    err.to_string().contains("exit status")
+/// Resolve and export the account identity, naming the failure for facts.
+fn resolve_identity_pem(
+    cfg: &SmimeConfig,
+    dir: &Path,
+) -> Result<PathBuf, (&'static str, Option<Error>)> {
+    let id = resolve_identity(cfg).map_err(|err| (identity_error(&err), Some(err)))?;
+    export_identity_pem(cfg, &id, dir).map_err(|err| match err {
+        NssExportError::BadPassword => ("bad_password", None),
+        NssExportError::Other(inner) => ("identity_export", Some(inner)),
+    })
 }
 
-/// Map an identity-resolution/export failure onto the design §5 error names.
+/// Map an identity-resolution failure onto the design §5 error names.
 fn identity_error(err: &Error) -> &'static str {
     let text = err.to_string();
     if text.contains("no certificate in the NSS database matches") {
@@ -703,13 +710,22 @@ fi
 if [ "$1" = "smime" ] && [ "$2" = "-verify" ]; then
   cat > /dev/null
   signer=""
+  ca=""
   prev=""
   for a in "$@"; do
-    case "$prev" in -signer) signer="$a" ;; esac
+    case "$prev" in
+      -signer) signer="$a" ;;
+      -CAfile) ca="$a" ;;
+    esac
     prev="$a"
   done
   if [ -n "$signer" ]; then
     printf '%s\n' '-----BEGIN CERTIFICATE-----' 'SIGNER' '-----END CERTIFICATE-----' > "$signer"
+    printf '%s' "$(dirname "$signer")" > '{signer_dir}'
+    printf '%s' "$(stat -c %a "$signer")" > '{signer_mode}'
+  fi
+  if [ -n "$ca" ]; then
+    cat "$ca" > '{ca_seen}'
   fi
   [ {verify_exit} -eq 0 ] || exit {verify_exit}
   printf 'verified-body\n'
@@ -723,6 +739,9 @@ exit 2
 "#,
                 decrypted = decrypted.display(),
                 seen = seen.display(),
+                ca_seen = dir.join("ca-seen").display(),
+                signer_dir = dir.join("signer-dir").display(),
+                signer_mode = dir.join("signer-mode").display(),
             ),
         )
     }
@@ -812,6 +831,7 @@ exit 2
         assert_eq!(prepared.events[0].kind, "decrypt");
         assert_eq!(prepared.events[0].result, "failed");
         assert_eq!(prepared.events[0].error.as_deref(), Some("decrypt_failed"));
+        assert!(temp_root_is_empty(root.path()));
     }
 
     #[test]
@@ -855,6 +875,22 @@ exit 2
             Some("Alice Smith <alice@example.org>")
         );
         assert_eq!(calls_like(dir.path(), "smime", "-verify"), 1);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("ca-seen")).expect("the fake tool saw the CA file"),
+            "-----BEGIN CERTIFICATE-----\nCA-DATA\n-----END CERTIFICATE-----\n",
+            "-CAfile must reach openssl with the bundle contents"
+        );
+        let signer_dir =
+            fs::read_to_string(dir.path().join("signer-dir")).expect("signer dir recorded");
+        assert!(
+            Path::new(signer_dir.trim()).starts_with(root.path()),
+            "signer.pem must live under prepare_in's temp root, got {signer_dir}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("signer-mode")).expect("signer mode recorded"),
+            "600",
+            "signer.pem must be 0600"
+        );
         assert!(temp_root_is_empty(root.path()));
     }
 
@@ -891,6 +927,11 @@ exit 2
         assert_eq!(prepared.events[0].kind, "verify");
         assert_eq!(prepared.events[0].result, "invalid");
         assert_eq!(prepared.events[0].trust, Some(SmimeTrust::Untrusted));
+        assert!(
+            dir.path().join("ca-seen").exists(),
+            "-CAfile must reach the failing verify as well"
+        );
+        assert!(temp_root_is_empty(root.path()));
     }
 
     #[test]
@@ -937,7 +978,16 @@ exit 2
             "a nested envelope is not parsed as the body"
         );
         assert_eq!(prepared.facts.decryption, SmimeDecryption::Ok);
+        assert_eq!(
+            calls_like(dir.path(), "smime", "-decrypt"),
+            1,
+            "only the outer envelope is decrypted"
+        );
         assert_eq!(calls_like(dir.path(), "smime", "-verify"), 0);
+        assert_eq!(prepared.events.len(), 1);
+        assert_eq!(prepared.events[0].kind, "decrypt");
+        assert_eq!(prepared.events[0].result, "nested");
+        assert_eq!(prepared.events[0].error.as_deref(), Some("nested"));
         assert!(temp_root_is_empty(root.path()));
     }
 
@@ -964,6 +1014,103 @@ exit 2
         assert_eq!(prepared.events.len(), 2, "decrypt then verify");
         assert_eq!(prepared.events[0].kind, "decrypt");
         assert_eq!(prepared.events[1].kind, "verify");
+    }
+
+    #[test]
+    fn disabled_smime_never_invokes_tools() {
+        let _lock = lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sentinel = dir.path().join("tool-ran");
+        let touch = format!("touch '{}'", sentinel.display());
+        let mut cfg = base_cfg(dir.path());
+        cfg.enabled = false;
+        cfg.openssl = script(dir.path(), "openssl", &touch);
+        cfg.certutil = script(dir.path(), "certutil", &touch);
+        cfg.pk12util = script(dir.path(), "pk12util", &touch);
+
+        let prepared = prepare(ENVELOPED, &cfg, "work");
+
+        assert_eq!(prepared.content, ENVELOPED);
+        assert_eq!(prepared.facts, SmimeFacts::default());
+        assert!(prepared.events.is_empty());
+        assert!(!sentinel.exists(), "disabled S/MIME must not run a tool");
+    }
+
+    #[test]
+    fn bad_password_maps_to_bad_password() {
+        let _lock = lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = tempfile::tempdir().expect("temp root");
+        let decrypted = write_decrypted(dir.path(), INNER.as_bytes());
+        let mut cfg = encrypted_cfg(dir.path(), &decrypted, 0, &dir.path().join("identity-dir"));
+        cfg.pk12util = script(
+            dir.path(),
+            "pk12util",
+            "printf 'pk12util: SEC_ERROR_BAD_PASSWORD: bad password\\n' >&2\nexit 1",
+        );
+
+        let prepared = prepare_in(ENVELOPED, &cfg, "work", root.path());
+
+        assert_eq!(prepared.facts.error.as_deref(), Some("bad_password"));
+        assert_eq!(prepared.facts.decryption, SmimeDecryption::Failed);
+        assert_eq!(prepared.content, ENVELOPED);
+        assert_eq!(prepared.events.len(), 1);
+        assert_eq!(prepared.events[0].kind, "decrypt");
+        assert_eq!(prepared.events[0].result, "failed");
+        assert_eq!(prepared.events[0].error.as_deref(), Some("bad_password"));
+        assert!(temp_root_is_empty(root.path()));
+    }
+
+    #[test]
+    fn generic_export_failure_maps_to_identity_export() {
+        let _lock = lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = tempfile::tempdir().expect("temp root");
+        let decrypted = write_decrypted(dir.path(), INNER.as_bytes());
+        let mut cfg = encrypted_cfg(dir.path(), &decrypted, 0, &dir.path().join("identity-dir"));
+        cfg.pk12util = script(
+            dir.path(),
+            "pk12util",
+            "printf 'pk12util: export failed for another reason\\n' >&2\nexit 1",
+        );
+
+        let prepared = prepare_in(ENVELOPED, &cfg, "work", root.path());
+
+        assert_eq!(prepared.facts.error.as_deref(), Some("identity_export"));
+        assert_eq!(prepared.facts.decryption, SmimeDecryption::Failed);
+        assert_eq!(prepared.content, ENVELOPED);
+        assert_eq!(prepared.events[0].error.as_deref(), Some("identity_export"));
+        assert!(temp_root_is_empty(root.path()));
+    }
+
+    #[test]
+    fn verification_tool_failure_is_unknown_not_invalid() {
+        let _lock = lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = tempfile::tempdir().expect("temp root");
+        let ca = dir.path().join("trust.pem");
+        fs::write(
+            &ca,
+            "-----BEGIN CERTIFICATE-----\nCA-DATA\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write CA bundle");
+        let mut cfg = base_cfg(dir.path());
+        cfg.trusted_ca_file = ca.to_string_lossy().into_owned();
+        cfg.openssl = dir
+            .path()
+            .join("missing-openssl")
+            .to_string_lossy()
+            .into_owned();
+
+        let prepared = prepare_in(SIGNED, &cfg, "work", root.path());
+
+        assert_eq!(prepared.content, SIGNED);
+        assert_eq!(prepared.facts.signature, SmimeSignature::Unknown);
+        assert_eq!(prepared.facts.trust, SmimeTrust::Unknown);
+        assert_eq!(prepared.facts.error.as_deref(), Some("verify_failed"));
+        assert_eq!(prepared.events[0].kind, "verify");
+        assert_eq!(prepared.events[0].result, "unknown");
+        assert!(temp_root_is_empty(root.path()));
     }
 
     #[test]
