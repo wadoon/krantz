@@ -69,6 +69,14 @@ pub fn extract(raw: &[u8], max_body_chars: usize) -> anyhow::Result<Extracted> {
                 log::warn!("calendar part exceeds {MAX_ICS_BYTES} bytes and is skipped");
             } else if let Some(body) = part.text() {
                 ics = Some(body.into_owned());
+            } else {
+                // The part is within the cap but its body could not be
+                // decoded (e.g. an unreadable charset): name the part, not
+                // its content.
+                log::warn!(
+                    "calendar part {} could not be decoded and is skipped",
+                    attachment_name(&part)
+                );
             }
         }
         if part.is_attachment() {

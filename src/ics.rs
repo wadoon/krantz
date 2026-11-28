@@ -3,18 +3,19 @@
 //! A part is an *invitation* only when it carries a `VEVENT` and
 //! `METHOD:REQUEST`. A `DTSTART`/`DTEND` is accepted only when it is UTC
 //! (`...Z`) or carries a `TZID` that resolves to a `VTIMEZONE` in the same
-//! calendar; floating local times are rejected, never guessed (design spec
-//! §8: timezone-less values are rejected, not guessed).
+//! calendar with a single effective offset; floating local times are
+//! rejected, never guessed (design spec §8: timezone-less values are
+//! rejected, not guessed).
 //!
-//! DST boundaries are resolved from the `VTIMEZONE`'s `STANDARD`/`DAYLIGHT`
-//! anchor dates (their `DTSTART` values); for zones whose yearly rule
-//! (e.g. `BYDAY`) shifts the actual transition day by a few days, events
-//! scheduled within those days of a transition may be off by an hour.
+//! DST zones — a `VTIMEZONE` with both `STANDARD` and `DAYLIGHT` parts at
+//! different offsets — are rejected rather than resolved: choosing the
+//! right part requires evaluating the recurrence rules, which this build
+//! deliberately does not do.
 #![allow(dead_code)]
 
 use std::str::FromStr;
 
-use chrono::{FixedOffset, NaiveDateTime, SecondsFormat};
+use chrono::{FixedOffset, SecondsFormat};
 use icalendar::{
     Calendar, CalendarComponent, CalendarDateTime, Component, DatePerhapsTime, EventLike, Property,
 };
@@ -57,7 +58,7 @@ pub fn parse_invite(ics: &str) -> anyhow::Result<Option<EventFacts>> {
 
     if calendar
         .property_value("METHOD")
-        .is_none_or(|method| method != "REQUEST")
+        .is_none_or(|method| !method.eq_ignore_ascii_case("REQUEST"))
     {
         return Ok(None);
     }
@@ -94,42 +95,49 @@ struct TzZone {
 struct TzPart {
     /// The `TZOFFSETTO` of the part, in seconds.
     offset_to: Option<i32>,
-    /// The local anchor date-time of the part's rule.
-    anchor: Option<NaiveDateTime>,
+}
+
+/// The outcome of looking up a `TZID` in the calendar's `VTIMEZONE`s.
+enum TzLookup {
+    /// The zone has a single effective offset, in seconds.
+    Offset(i32),
+    /// No usable `VTIMEZONE` declares the referenced `TZID`.
+    NotDeclared,
+    /// The zone has both `STANDARD` and `DAYLIGHT` parts at different
+    /// offsets: DST, which this build refuses to evaluate.
+    DstUnsupported,
+}
+
+fn single_offset(offset_to: Option<i32>) -> TzLookup {
+    match offset_to {
+        Some(offset) => TzLookup::Offset(offset),
+        None => TzLookup::NotDeclared,
+    }
 }
 
 impl TzZone {
-    /// The UTC offset in seconds in effect at `at`, or `None` when this zone
-    /// does not declare the referenced `tzid` or its definition is unusable.
-    fn offset_for(&self, tzid: &str, at: &NaiveDateTime) -> Option<i32> {
-        let zone_tzid = self.tzid.as_deref()?;
+    /// Look up `tzid` in this zone. A zone is accepted only when it has one
+    /// effective offset: DST zones (differing `STANDARD`/`DAYLIGHT`
+    /// offsets) are [`TzLookup::DstUnsupported`], because picking the right
+    /// part would require evaluating recurrence rules — a guess, and
+    /// guesses are exactly what this module never makes.
+    fn offset_for(&self, tzid: &str) -> TzLookup {
+        let Some(zone_tzid) = self.tzid.as_deref() else {
+            return TzLookup::NotDeclared;
+        };
         if !zone_tzid.eq_ignore_ascii_case(tzid) {
-            return None;
+            return TzLookup::NotDeclared;
         }
         match (self.standard.as_ref(), self.daylight.as_ref()) {
             // Single-offset zone (no DST).
-            (Some(std_part), None) => std_part.offset_to,
-            (None, Some(day_part)) => day_part.offset_to,
-            // DST declared but both offsets equal: no transition to evaluate.
+            (Some(std_part), None) => single_offset(std_part.offset_to),
+            (None, Some(day_part)) => single_offset(day_part.offset_to),
+            // Both parts present with equal offsets: no transition exists.
             (Some(std_part), Some(day_part)) if std_part.offset_to == day_part.offset_to => {
-                std_part.offset_to
+                single_offset(std_part.offset_to)
             }
-            (Some(std_part), Some(day_part)) => {
-                let (daylight_anchor, standard_anchor) = (day_part.anchor?, std_part.anchor?);
-                let in_dst = if daylight_anchor <= standard_anchor {
-                    // No wrap over the year (e.g. Europe/Berlin: March..October).
-                    *at >= daylight_anchor && *at < standard_anchor
-                } else {
-                    // Wraps over the year (e.g. Australia/Sydney: October..April).
-                    *at >= daylight_anchor || *at < standard_anchor
-                };
-                if in_dst {
-                    day_part.offset_to
-                } else {
-                    std_part.offset_to
-                }
-            }
-            (None, None) => None,
+            (Some(_), Some(_)) => TzLookup::DstUnsupported,
+            (None, None) => TzLookup::NotDeclared,
         }
     }
 }
@@ -150,9 +158,6 @@ fn collect_timezones(calendar: &Calendar) -> Vec<TzZone> {
             for child in other.components() {
                 let part = TzPart {
                     offset_to: child.property_value("TZOFFSETTO").and_then(parse_tz_offset),
-                    anchor: child
-                        .property_value("DTSTART")
-                        .and_then(parse_ics_date_time),
                 };
                 match child.component_kind().as_str() {
                     "STANDARD" => standard = Some(part),
@@ -181,14 +186,23 @@ fn render_date_time(prop: &Property, field: &str, zones: &[TzZone]) -> anyhow::R
             "{field}: floating local time {naive} has no offset or TZID; refusing to guess"
         )),
         Some(DatePerhapsTime::DateTime(CalendarDateTime::WithTimezone { date_time, tzid })) => {
-            let offset = zones
+            let lookup = zones
                 .iter()
-                .find_map(|zone| zone.offset_for(&tzid, &date_time))
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
+                .map(|zone| zone.offset_for(&tzid))
+                .find(|lookup| !matches!(lookup, TzLookup::NotDeclared));
+            let offset = match lookup {
+                Some(TzLookup::Offset(offset)) => offset,
+                Some(TzLookup::DstUnsupported) => {
+                    return Err(anyhow::anyhow!(
+                        "{field}: TZID {tzid:?} is a DST zone (VTIMEZONE with differing STANDARD and DAYLIGHT offsets); DST zones are not supported in this build"
+                    ));
+                }
+                _ => {
+                    return Err(anyhow::anyhow!(
                         "{field}: TZID {tzid:?} does not resolve to a VTIMEZONE in the calendar"
-                    )
-                })?;
+                    ));
+                }
+            };
             let fixed = FixedOffset::east_opt(offset)
                 .ok_or_else(|| anyhow::anyhow!("{field}: offset {offset}s is out of bounds"))?;
             let dt = date_time
@@ -237,16 +251,15 @@ fn parse_tz_offset(value: &str) -> Option<i32> {
     Some(sign * ((hour * 60 + minute) as i32 * 60))
 }
 
-/// Parse an iCalendar `DATE-TIME` value (`20261202T100000`) with no zone.
-fn parse_ics_date_time(value: &str) -> Option<NaiveDateTime> {
-    NaiveDateTime::parse_from_str(value.trim(), "%Y%m%dT%H%M%S").ok()
-}
-
 /// Drop a `mailto:` prefix from an `ORGANIZER` value.
+///
+/// The check is on the ASCII-lowered copy, so no byte slice of `value` is
+/// ever formed: a non-ASCII value can only fail the `starts_with` test,
+/// never panic.
 fn strip_mailto(value: &str) -> String {
     let value = value.trim();
-    if value.len() > 7 && value[..7].eq_ignore_ascii_case("mailto:") {
-        value[7..].trim().to_string()
+    if value.to_ascii_lowercase().starts_with("mailto:") {
+        value["mailto:".len()..].trim().to_string()
     } else {
         value.to_string()
     }
@@ -291,16 +304,34 @@ mod tests {
 
     #[test]
     fn tzid_resolving_to_vtimezone_is_accepted() {
+        // Single-offset VTIMEZONE (no DST): one effective offset.
+        let ics = "BEGIN:VCALENDAR\nVERSION:2.0\nMETHOD:REQUEST\nBEGIN:VTIMEZONE\n\
+                   TZID:Africa/Algiers\nBEGIN:STANDARD\nDTSTART:19700101T000000\n\
+                   TZOFFSETFROM:+0100\nTZOFFSETTO:+0100\nTZNAME:CET\nEND:STANDARD\n\
+                   END:VTIMEZONE\n\
+                   BEGIN:VEVENT\nUID:t-2@example.org\nDTSTAMP:20261201T100000Z\n\
+                   DTSTART;TZID=Africa/Algiers:20261202T100000\n\
+                   SUMMARY:Winter meeting\nEND:VEVENT\nEND:VCALENDAR\n";
+        let ev = parse_invite(ics).unwrap().unwrap();
+        assert_eq!(ev.start, "2026-12-02T10:00:00+01:00");
+    }
+
+    #[test]
+    fn dst_zone_tzid_is_rejected() {
+        // Europe/Berlin with differing STANDARD (+01:00) and DAYLIGHT
+        // (+02:00) offsets: the whole DST period used to mis-resolve; now
+        // the TZID must be rejected, with the field named.
         let ics = "BEGIN:VCALENDAR\nVERSION:2.0\nMETHOD:REQUEST\nBEGIN:VTIMEZONE\n\
                    TZID:Europe/Berlin\nBEGIN:STANDARD\nDTSTART:19701025T030000\n\
                    TZOFFSETFROM:+0200\nTZOFFSETTO:+0100\nTZNAME:CET\nEND:STANDARD\n\
                    BEGIN:DAYLIGHT\nDTSTART:19700329T020000\nTZOFFSETFROM:+0100\n\
                    TZOFFSETTO:+0200\nTZNAME:CEST\nEND:DAYLIGHT\nEND:VTIMEZONE\n\
-                   BEGIN:VEVENT\nUID:t-2@example.org\nDTSTAMP:20261201T100000Z\n\
-                   DTSTART;TZID=Europe/Berlin:20261202T100000\n\
-                   SUMMARY:Winter meeting\nEND:VEVENT\nEND:VCALENDAR\n";
-        let ev = parse_invite(ics).unwrap().unwrap();
-        assert_eq!(ev.start, "2026-12-02T10:00:00+01:00");
+                   BEGIN:VEVENT\nUID:t-3@example.org\nDTSTAMP:20261201T100000Z\n\
+                   DTSTART;TZID=Europe/Berlin:20260715T100000\n\
+                   SUMMARY:Summer meeting\nEND:VEVENT\nEND:VCALENDAR\n";
+        let err = parse_invite(ics).unwrap_err();
+        assert!(err.to_string().contains("DTSTART"), "{err}");
+        assert!(err.to_string().contains("DST"), "{err}");
     }
 
     #[test]
@@ -331,6 +362,29 @@ mod tests {
     fn missing_method_is_not_an_invite() {
         let ics = ics_with("20261202T100000Z", None, None);
         assert_eq!(parse_invite(&ics).unwrap(), None);
+    }
+
+    #[test]
+    fn request_method_is_case_insensitive() {
+        let ics = ics_with("20261202T100000Z", None, Some("request"));
+        let ev = parse_invite(&ics).unwrap().unwrap();
+        assert_eq!(ev.start, "2026-12-02T10:00:00Z");
+    }
+
+    #[test]
+    fn non_ascii_organizer_does_not_panic() {
+        // Regression: `strip_mailto` used to byte-slice `value[..7]`, which
+        // panics on a non-char-boundary for non-ASCII ORGANIZER values.
+        let base = "BEGIN:VCALENDAR\nVERSION:2.0\nMETHOD:REQUEST\nBEGIN:VEVENT\n\
+                    UID:t-4@example.org\nDTSTAMP:20261201T100000Z\n\
+                    DTSTART:20261202T100000Z\nSUMMARY:x\n";
+        let ics = format!("{base}ORGANIZER:ÄÖÜ-ÄÖÜ-ÄÖÜ\nEND:VEVENT\nEND:VCALENDAR\n");
+        let ev = parse_invite(&ics).unwrap().unwrap();
+        assert_eq!(ev.organizer.as_deref(), Some("ÄÖÜ-ÄÖÜ-ÄÖÜ"));
+
+        let ics = format!("{base}ORGANIZER:mailto:äö@example.org\nEND:VEVENT\nEND:VCALENDAR\n");
+        let ev = parse_invite(&ics).unwrap().unwrap();
+        assert_eq!(ev.organizer.as_deref(), Some("äö@example.org"));
     }
 
     #[test]
