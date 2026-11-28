@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="krantz logo">
+  <title>krantz</title>
+  <rect width="512" height="512" rx="112" fill="#0f172a"/>
+  <!-- envelope -->
+  <rect x="96" y="224" width="320" height="192" rx="28" fill="#f8fafc"/>
+  <path d="M112 252 L256 352 L400 252" fill="none" stroke="#0f172a"
+        stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- crown -->
+  <path d="M170 194 L170 132 L213 164 L256 112 L299 164 L342 132 L342 194 Z"
+        fill="#f59e0b" stroke="#f59e0b" stroke-width="14"
+        stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="170" cy="132" r="13" fill="#fbbf24"/>
+  <circle cx="256" cy="112" r="13" fill="#fbbf24"/>
+  <circle cx="342" cy="132" r="13" fill="#fbbf24"/>
+</svg>

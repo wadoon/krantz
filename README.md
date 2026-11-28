@@ -1,119 +1,104 @@
-# krantz
+<p align="center">
+  <img src="assets/logo.svg" width="128" alt="krantz logo">
+</p>
 
-A local, single-user mail triage daemon. krantz polls IMAP folders, asks an
-OpenAI-compatible LLM to classify each new message against a Markdown category
-file, and then performs **deterministic** actions declared in that file: IMAP
-move/copy/flag, CalDAV event search and creation, desktop notifications, and
-external commands. One binary, one process, one thread, no async runtime, no
-database.
+<h1 align="center">krantz</h1>
 
-The model only labels a message (category, confidence, reason, a few facts).
-It never chooses or invokes an action — you do, in `categories.md`.
+<p align="center"><em>Your inbox, triaged by a deterministic agent.</em></p>
 
-## Build and install
+<p align="center">
+  <img alt="Rust 1.99+" src="https://img.shields.io/badge/rust-1.99%2B-orange">
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue">
+  <img alt="async: none" src="https://img.shields.io/badge/async-none-success">
+  <img alt="database: none" src="https://img.shields.io/badge/database-none-success">
+</p>
+
+---
+
+`krantz` is a local, single-user mail triage daemon. It polls IMAP folders,
+asks an OpenAI-compatible model to classify each new message against a
+Markdown category file, and then performs **deterministic** actions declared in
+that file: IMAP move/copy/flag, CalDAV conflict checks and event creation,
+desktop notifications, and external commands.
+
+One binary. One process. One thread. No async runtime. No database.
+
+> The model only labels a message — category, confidence, reason, a few facts.
+> It never chooses or invokes an action. You do, in `categories.md`.
+
+## Why
+
+Mail rules are rigid; LLM agents are unpredictable. krantz splits the problem:
+
+- **The model labels, the policy acts.** A classification can be wrong, but it
+  cannot escalate into an action you did not declare. Prompt injection in an
+  email can at worst pick the wrong category.
+- **Dangerous actions need consent.** Trashing, marking read, and creating
+  confirmed calendar events are queued for review unless a category opts in.
+- **Everything is inspectable.** Plain JSON state, JSONL audit, and a queue of
+  files. `krantz why <id>` tells you exactly what happened and why.
+- **It is small on purpose.** Blocking I/O, a 1-second tick, no runtime to
+  babysit. The release binary is ~12 MB.
+
+## Features
+
+- Poll multiple IMAP accounts and folders over implicit TLS or STARTTLS.
+- Classify with any OpenAI-compatible endpoint (local llama.cpp/Ollama/vLLM or
+  a hosted API), with strict JSON validation and a deterministic fallback.
+- Act: move, copy, flag, unflag, mark seen, trash; create tentative holds or
+  confirmed events; send desktop notifications; run your own commands.
+- CalDAV conflict detection and duplicate suppression before anything is
+  written.
+- File-backed review queue: `krantz review`, `approve`, `reject`, `undo`,
+  `why`.
+- JSONL audit log, atomic state with `.bak` recovery, crash reconciliation.
+- `krantz check` verifies accounts, folders, calendar, notifications, and the
+  LLM before you enable the service.
+- Stateless `krantz classify --eml` for tuning categories offline.
+
+## How it works
+
+```mermaid
+flowchart LR
+  IMAP[(IMAP)] -->|poll| X[extract]
+  X --> LLM[classify]
+  LLM --> P{policy}
+  P -->|auto| A[actions]
+  P -->|queue| Q[(pending/)]
+  Q -->|approve| A
+  A --> IMAP
+  A --> CAL[(CalDAV)]
+  A --> N[desktop]
+  A --> C[commands]
+  X --> S[(state.json)]
+  A --> S
+  A --> AUD[(audit.jsonl)]
+```
+
+The daemon walks accounts and folders sequentially, extracts headers plus a
+bounded text body (and any `text/calendar` part), checks a Message-ID dedupe
+index, classifies, and resolves the category's `auto`/`queue`/`never` actions.
+Auto actions execute immediately; queued actions become one file each under
+`pending/`. A second, human-driven path (`approve`) executes the same plan
+through the same idempotent executor.
+
+A real `text/calendar` invitation, when present, overrides the model's event
+facts — a hallucinated date cannot create a calendar event.
+
+## Quick start
 
 ```sh
 cargo build --release
 install -m0755 target/release/krantz ~/.local/bin/krantz
-```
 
-## First run
-
-```sh
-krantz init      # writes ~/.config/krantz/{config.toml,categories.md}
+krantz init
 $EDITOR ~/.config/krantz/config.toml      # accounts, calendar, LLM endpoint
-$EDITOR ~/.config/krantz/categories.md    # your categories and actions
-krantz check     # verify config, IMAP, CalDAV, notify-send, and the LLM
+$EDITOR ~/.config/krantz/categories.md    # categories and actions
+krantz check                              # verify everything before running
+krantz run                                # foreground daemon
 ```
 
-`krantz check` prints one `ok: …` or `fail: …` line per step and exits
-non-zero on the first failure. It checks, in order: configuration validity,
-category-file validity, state-directory read/write, the notification backend,
-every IMAP account (password resolution, login, `LIST`, watched folders and
-action/trash destinations), every CalDAV calendar (a search for today), and
-one full classification request (the same request path real mail uses).
-Passwords and API keys are never printed: configuration errors report only a
-line/column and message, never the offending source line.
-
-`examples/config.toml` and `examples/categories.md` are complete, valid
-starting points. The example folders (`INBOX/Newsletters`, `Receipts`,
-`Archive`, `Trash`, ...) must exist on your server or be created first;
-`krantz check` names any that are missing, and `krantz run` warns about
-missing action destinations at startup.
-
-### Paths
-
-| Purpose | Path |
-|---|---|
-| Config | `$XDG_CONFIG_HOME/krantz/config.toml` (default `~/.config/...`) |
-| Categories | `$XDG_CONFIG_HOME/krantz/categories.md` |
-| State, audit, queue | `$XDG_STATE_HOME/krantz/` (default `~/.local/state/...`) |
-
-State directories are `0700`; every file krantz writes is `0600`.
-
-## Configuration
-
-`config.toml` declares accounts, one calendar collection, the LLM endpoint,
-notifications, and limits. Secrets are never stored in the file: `password_cmd`
-is an argv array (run without a shell) whose trimmed stdout is the password,
-so `secret-tool`, `pass`, or any script works. A literal `password` key is
-rejected unless `general.allow_plaintext = true`.
-
-`categories.md` starts with `+++` TOML front matter (`version`,
-`default_category`, `confidence_threshold`), followed by `## Category`
-headings with prose for the model and an optional fenced `krantz-actions`
-TOML block:
-
-```krantz-actions
-[[auto]]
-action = "imap.move"
-params = { folder = "Receipts" }
-
-[[queue]]
-action = "calendar.create_event"
-params = {}
-```
-
-- `auto` runs immediately after classification.
-- `queue` waits in `pending/` for `krantz approve`.
-- `never` is dropped (and audited).
-- No block means `auto = [{ action = "notify" }]`.
-
-## IMAP connection bounds
-
-Both TLS modes resolve the host, bound the total TCP connect to 30 s, and
-set 30 s read/write timeouts, so a black-holed server cannot stall the
-single-threaded daemon or `krantz check`. STARTTLS uses the same bounded
-plain connection, reads the greeting, and upgrades in place. DNS resolution
-(`to_socket_addrs`) happens before the deadline and is outside it.
-
-## Run, review, approve, undo
-
-```sh
-krantz run                          # foreground daemon (the systemd unit runs this)
-krantz status                       # paused?, queue sizes, seen/undo counts
-krantz review                       # pending items: id, category, confidence, subject
-krantz why <id>                     # classification, facts, plan, and hold reason
-krantz approve <id>                 # write decisions/<id>.json; the daemon applies it
-krantz reject <id>
-krantz undo <undo-id>               # reverse one recorded move/flag
-krantz pause                        # hold all non-notify auto actions
-krantz resume
-krantz clean --older-than 30d       # delete stale failed/ items
-krantz classify --eml msg.eml       # classify one file; print category, facts, plan
-krantz classify --eml msg.eml --json
-```
-
-`classify --eml` is stateless: it loads the normal config and categories,
-extracts the file, asks the configured classifier, and prints the category,
-confidence, reason, facts, and the resolved plan (action + mode). It executes
-nothing and writes no state.
-
-`approve` and `reject` only write decision files; the running daemon consumes
-them within a second. The CLI never executes mail actions and never edits
-`state.json`.
-
-### systemd
+Install the user service:
 
 ```sh
 mkdir -p ~/.config/systemd/user
@@ -123,70 +108,208 @@ systemctl --user enable --now krantz
 journalctl --user -u krantz -f
 ```
 
-The unit runs in the user manager, with `ProtectSystem=strict`,
-`ProtectHome=read-only`, and only `~/.local/state/krantz` writable;
-`MemoryMax=512M`. `PrivateTmp=true` gives the service a private, writable
-`/tmp`. Logs go to the journal (stderr), not to a file; `general.log_level`
-in `config.toml` controls the daemon's default filter, and setting
-`RUST_LOG` in the environment (or a systemd drop-in) overrides it manually.
-`systemctl --user reload krantz`
-sends `SIGHUP`; the daemon re-reads `config.toml` and `categories.md`
-atomically and keeps the previous version if either fails to load. The
-configuration, categories, LLM client, and notification backend are
-refreshed. IMAP sessions for accounts that still exist are kept; sessions for
-accounts removed by the reload are dropped. The CalDAV client stays until
-restart.
+`examples/config.toml` and `examples/categories.md` are valid starting points.
+The folders they reference (`INBOX/Newsletters`, `Receipts`, `Archive`,
+`Trash`, …) must exist on your server; `krantz check` names any that are
+missing.
+
+## Configuration
+
+`config.toml` declares accounts, one calendar collection, the LLM endpoint,
+notifications, and limits. Secrets are never stored in the file: `password_cmd`
+is an argv array run without a shell, whose trimmed stdout is the password, so
+`secret-tool`, `pass`, or a script works. A literal `password` key is rejected
+unless `general.allow_plaintext = true`.
+
+```toml
+[llm]
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen2.5:7b-instruct"
+api_key_env = "KRANTZ_API_KEY"   # optional for local endpoints
+
+[account.work]
+host = "imap.example.org"
+username = "me@example.org"
+password_cmd = ["secret-tool", "lookup", "service", "krantz", "account", "work"]
+watch = ["INBOX", "INBOX/Newsletters"]
+
+[calendar.personal]
+url = "https://cloud.example.org/remote.php/dav/calendars/me/personal/"
+username = "me@example.org"
+password_cmd = ["secret-tool", "lookup", "service", "krantz", "calendar", "personal"]
+```
+
+`categories.md` starts with `+++` TOML front matter, followed by `## Category`
+headings. Prose is what the model sees; the fenced `krantz-actions` block is
+stripped before the prompt:
+
+````md
++++
+version = 1
+default_category = "needs-review"
+confidence_threshold = 0.75
++++
+
+## Invoice
+A bill, receipt, payment request, or tax document from a vendor.
+
+```krantz-actions
+[[auto]]
+action = "imap.move"
+params = { folder = "Receipts" }
+
+[[auto]]
+action = "notify"
+params = { urgency = "normal" }
+```
+````
+
+- `auto` runs after classification.
+- `queue` waits for `krantz approve`.
+- `never` is dropped and audited.
+- An unknown category or low confidence routes to the default category.
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `krantz run` | Foreground daemon; the systemd unit runs this |
+| `krantz status` | Paused?, queue sizes, counters |
+| `krantz review` | Pending items: id, category, confidence, subject |
+| `krantz why <id>` | Classification, facts, plan, and hold reason |
+| `krantz approve <id>` | Approve one queued plan |
+| `krantz reject <id>` | Discard one queued plan |
+| `krantz undo <id>` | Reverse a recorded move or flag |
+| `krantz pause` / `resume` | Hold or resume non-notify auto actions |
+| `krantz classify --eml msg.eml [--json]` | Classify one file, print the plan, execute nothing |
+| `krantz check` | Verify config, folders, CalDAV, notifications, LLM |
+| `krantz clean --older-than 30d` | Delete stale failed items |
+| `krantz init` | Write starter config and categories |
+
+`approve` and `reject` only write decision files; the daemon consumes them
+within a second. The CLI never executes mail actions and never edits
+`state.json`.
 
 ## Safety model
 
-- **The LLM never picks actions.** It returns a category, a confidence, a
-  short reason, and optional structured facts. Actions come only from your
-  category file and are validated before use.
+- **The LLM never picks actions.** It returns a category, confidence, reason,
+  and optional typed facts. Actions come only from your category file.
 - **Dangerous actions are queued.** `imap.trash`, `imap.seen`, and
   `calendar.create_event` under `auto` are downgraded to `queue` at load time;
-  a category must opt in explicitly with `allow_dangerous_auto = true`. The
-  hard floor is re-checked in the policy engine, so a hand-edited file cannot
-  silently enable them.
-- **Nothing is permanently deleted.** `imap.trash` moves a message to the
-  account's trash folder. No message is hard-deleted, and no global `EXPUNGE`
-  is ever issued: every IMAP operation is UID-scoped, and the copy/store/
-  expunge move fallback is refused up front unless the server advertises
-  `UIDPLUS` (or native `MOVE`).
-- **No ATTENDEE, no RSVP.** krantz creates tentative holds or confirmed
-  events in your own calendar. It never writes an `ATTENDEE` line, never sends
-  iTIP invitations, and never updates or deletes events.
-- **Bounded execution.** Only commands declared in
-  `[actions.command.<name>]` can run, with a timeout, no shell, and a strict
-  environment allowlist (`PATH`, `HOME`, `LANG`, and only
-  `KRANTZ_ACCOUNT`/`KRANTZ_FOLDER`/`KRANTZ_CATEGORY`; every other `KRANTZ_*`
-  variable is dropped). `notify-send` and `password_cmd` keep the session
-  environment they need (D-Bus, keyring) but secret-looking `KRANTZ_*` names
-  containing KEY/TOKEN/SECRET/PASSWORD are removed. A timeout kills the whole
-  process group. Hourly and burst limits send excess actions to review
-  instead of executing them.
-- **Crash safety.** Actions are written to `pending/`, renamed to
-  `.inflight` before execution, and reconciled at startup; an approved action
-  cannot execute twice. `dry_run = true` audits the plan and executes
-  nothing.
+  a category must opt in with `allow_dangerous_auto = true`. The floor is
+  re-checked in the policy engine.
+- **Nothing is permanently deleted.** `imap.trash` moves to the account's trash
+  folder. No global `EXPUNGE` is ever issued; every operation is UID-scoped,
+  and the copy/store/expunge fallback is refused unless the server advertises
+  `UIDPLUS`.
+- **No attendees, no RSVP.** krantz writes events only in your own calendar.
+  It never adds `ATTENDEE`, never sends iTIP, and never updates or deletes an
+  event.
+- **Bounded execution.** Commands must be declared in
+  `[actions.command.<name>]`; they get JSON on stdin, no shell, a strict
+  environment allowlist, a timeout, and a process-group kill. `notify-send`
+  and `password_cmd` keep the session environment they need, with
+  secret-looking `KRANTZ_*` names removed.
+- **Crash safety.** Queued actions are renamed to `.inflight` before execution
+  and reconciled on startup; a command is never re-run. Moves and flags record
+  UIDVALIDITY so a rebuilt mailbox cannot make them touch the wrong message.
+- **`dry_run = true`** audits every resolved plan and executes nothing
+  automatic.
 
 ## Privacy
 
-- Message bodies and the category prose are sent to the **configured LLM
-  endpoint** when `send_body = true`, so classification sees the body. Point
-  `llm.base_url` at a local endpoint (the default is `127.0.0.1`), set
-  `send_body = false` to send headers only, or choose a category set whose
-  prose is enough. Nothing else leaves the machine except IMAP and CalDAV
-  traffic to the hosts you configured.
-- The audit log (`audit.jsonl`) records classification and action metadata
-  with a hashed Message-ID, never message bodies. Bodies are written to a
-  separate `0600` file only when `log_message_bodies = true`.
-- Queued items keep the subject and sender (for `review`) but never the body.
-- API keys are read from the environment variable named by
-  `llm.api_key_env` and sent only as a `Bearer` header; they are never logged
-  or printed by `check`. Command and notification-command children receive
-  only the strict allowlist, so they inherit no API-key variable.
-  `notify-send` and `password_cmd` keep the session environment they need
-  (D-Bus, keyring) and strip only `KRANTZ_*` names containing
-  KEY/TOKEN/SECRET/PASSWORD. A non-`KRANTZ_*` key name such as
-  `OPENAI_API_KEY` is therefore inherited by those two children; prefer a
-  `KRANTZ_*` name (as the example does) when that matters.
+- Message bodies and category prose go to the configured LLM endpoint when
+  `send_body = true`. Point `base_url` at a local endpoint, set
+  `send_body = false` for headers only, or choose categories whose prose is
+  enough.
+- `audit.jsonl` records classification and action metadata with a hashed
+  Message-ID, never bodies. Bodies are written to a separate `0600` file only
+  when `log_message_bodies = true`.
+- Queued items keep subject and sender for `review`, never the body.
+- API keys are read from the environment variable named by `llm.api_key_env`
+  and sent only as a `Bearer` header. `check` never prints them. Command and
+  notification-command children receive only
+  `PATH`/`HOME`/`LANG`/`KRANTZ_ACCOUNT`/`KRANTZ_FOLDER`/`KRANTZ_CATEGORY`.
+  `notify-send` and `password_cmd` inherit the session environment but strip
+  `KRANTZ_*` names containing KEY/TOKEN/SECRET/PASSWORD; a non-`KRANTZ_*` key
+  name such as `OPENAI_API_KEY` is inherited by those two children, so prefer
+  a `KRANTZ_*` name when that matters.
+
+## Paths and operations
+
+| Purpose | Path |
+|---|---|
+| Config | `$XDG_CONFIG_HOME/krantz/config.toml` |
+| Categories | `$XDG_CONFIG_HOME/krantz/categories.md` |
+| State, audit, queue | `$XDG_STATE_HOME/krantz/` |
+
+State directories are `0700`; every file krantz writes is `0600`. State is one
+JSON snapshot written temp → fsync → rename → directory fsync, with a `.bak`
+fallback.
+
+`systemctl --user reload krantz` sends `SIGHUP`: config and categories are
+re-read atomically and the previous version is kept if either fails. The LLM
+client and notifier are rebuilt; existing IMAP sessions for remaining accounts
+are kept, sessions for removed accounts are dropped. The CalDAV client stays
+until restart.
+
+Both IMAP TLS modes bound the total TCP connect to 30 s and set 30 s
+read/write timeouts. STARTTLS uses the same bounded plain connection, reads the
+greeting, and upgrades in place. DNS resolution happens before the deadline and
+is outside it.
+
+## Testing
+
+```sh
+cargo test --all
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+The suite covers config/category parsing, MIME and ICS extraction, the policy
+gate matrix, the file queue, atomic state recovery, IMAP command construction,
+CalDAV XML/similarity, notification limits, command I/O, the daemon tick, the
+CLI, and an end-to-end poll → classify → queue → approve → act → audit loop.
+386 tests run by default; two are `#[ignore]`.
+
+Live tests are opt-in:
+
+```sh
+# read-only: LIST/SELECT/SEARCH/FETCH with BODY.PEEK
+KRANTZ_IMAP_HOST=... KRANTZ_IMAP_USER=... KRANTZ_IMAP_PASS=... \
+  cargo test --test imap_integration -- --ignored --nocapture
+
+# destructive: copy, \Deleted, targeted EXPUNGE, move back — disposable mailbox only
+KRANTZ_IMAP_HOST=... KRANTZ_IMAP_USER=... KRANTZ_IMAP_PASS=... \
+KRANTZ_IMAP_SOURCE_FOLDER=INBOX KRANTZ_IMAP_DEST_FOLDER=KrantzTest \
+KRANTZ_IMAP_DESTRUCTIVE=1 \
+  cargo test --test imap_mutation_integration -- --ignored --nocapture
+```
+
+## Limitations
+
+- **Polling, not IDLE.** New mail is seen within `poll_interval_seconds`
+  (default 60). `imap` 2.4 exposes `wait_with_timeout`, so IDLE is a planned
+  single-thread upgrade.
+- **One calendar collection per daemon.** No free/busy across calendars.
+- **No RSVP / iTIP.** Invitations stay in your mail client for a human answer.
+- **No OAuth2.** App passwords only (Gmail/M365 via app password or an
+  app-password-capable provider).
+- **No Gmail label APIs, attachment processing, or reply drafting.**
+- **STARTTLS session reads are not bounded** by the `imap` 2.4 API; implicit
+  TLS (993) is fully bounded. Prefer 993.
+- **Single user, Linux desktop.** The socket-less design and notification
+  backend assume a user session.
+
+## Roadmap
+
+- IDLE with `imap::extensions::idle::Handle::wait_with_timeout`.
+- CalDAV RSVP and iTIP when the server supports scheduling.
+- OAuth2/XOAUTH2 for Gmail and M365.
+- Gmail labels (`X-GM-LABELS`) and CONDSTORE.
+- A category-tuning eval harness and a prompt-injection corpus.
+- Optional tray/UI over the existing file queue.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
