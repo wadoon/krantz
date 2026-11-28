@@ -7,10 +7,12 @@
 //!
 //! `imap.move` and `imap.trash` are undoable: the outcome carries an
 //! [`UndoEntry`] whose reverse move targets the message's source folder
-//! (`Undo::Move { to: source }`). `imap.copy` has no undo. `imap.flag`,
-//! `imap.unflag` and `imap.seen` run a `store_flag` and are not recorded as
-//! undo entries (the `Undo` store type models moves only). Non-IMAP
-//! actions are skipped with a reason, for the dispatcher to route.
+//! (`Undo::Move { to: source }`). `imap.flag`/`imap.unflag` are recorded as
+//! `Undo::Flag` with the inverse `add` value (spec §10). `imap.copy` has no
+//! undo, and `imap.seen` is not undone automatically. `undo` selects the
+//! entry's folder before the inverse operation, since the session's current
+//! selection is unknown. Non-IMAP actions are skipped with a reason, for
+//! the dispatcher to route.
 //!
 //! Produced interface for the later tasks (daemon): not read by the binary
 //! yet.
@@ -58,8 +60,8 @@ pub fn execute_imap(
                 undo: None,
                 detail: json!({ "uid": msg.uid, "folder": folder }),
             }),
-        Action::ImapFlag { flag } => store_flag(mail, msg, flag, true),
-        Action::ImapUnflag { flag } => store_flag(mail, msg, flag, false),
+        Action::ImapFlag { flag } => store_flag_undo(mail, msg, flag, true, action.name()),
+        Action::ImapUnflag { flag } => store_flag_undo(mail, msg, flag, false, action.name()),
         Action::ImapSeen { value } => store_flag(mail, msg, "\\Seen", *value),
         // Calendar, notify and command actions are executed by their own
         // executors (integration batch); this one declines them. The arm
@@ -80,8 +82,9 @@ fn move_msg(mail: &mut dyn MailSource, msg: &MessageRef, dest: &str) -> Result<(
         .with_context(|| format!("moving uid {} of {} to {dest:?}", msg.uid, msg.message_id))
 }
 
-/// Store (or clear) `flag` on `msg`'s UID; no undo entry (the `Undo` store
-/// type models moves only).
+/// Store (or clear) `flag` on `msg`'s UID without an undo entry.
+///
+/// Used only by `imap.seen`, which is not undone automatically (spec §10).
 fn store_flag(
     mail: &mut dyn MailSource,
     msg: &MessageRef,
@@ -96,6 +99,35 @@ fn store_flag(
         })
 }
 
+/// Store (or clear) `flag` on `msg`'s UID and record its inverse as an undo
+/// entry: `Undo::Flag { add: !add }` (spec §10: flag/unflag are reversible
+/// by the inverse operation).
+fn store_flag_undo(
+    mail: &mut dyn MailSource,
+    msg: &MessageRef,
+    flag: &str,
+    add: bool,
+    action_name: &str,
+) -> Result<Outcome> {
+    mail.store_flag(msg.uid, flag, add)
+        .with_context(|| format!("storing flag {flag:?} on uid {} (add = {add})", msg.uid))?;
+    let undo = undo_entry(
+        msg,
+        action_name,
+        Undo::Flag {
+            account: msg.account.clone(),
+            folder: msg.folder.clone(),
+            uid: msg.uid,
+            flag: flag.to_string(),
+            add: !add,
+        },
+    );
+    Ok(Outcome::Done {
+        undo: Some(undo),
+        detail: json!({ "uid": msg.uid, "flag": flag, "add": add }),
+    })
+}
+
 /// The account's configured trash folder (spec §10: trash moves, never
 /// hard-deletes).
 fn trash_folder(cfg: &Config, account: &str) -> Result<String> {
@@ -105,21 +137,31 @@ fn trash_folder(cfg: &Config, account: &str) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("no [account.{account}] table configured"))
 }
 
-/// The undo entry for a move: the reverse move targets the message's source
-/// folder (`Undo::Move { to: source }`, spec §10/§12).
-fn move_undo(msg: &MessageRef, dest: &str, action_name: &str) -> UndoEntry {
+/// The undo entry for one executed action: a fresh entry id, the stable
+/// per-(message, action) action id, and the given reverse operation.
+fn undo_entry(msg: &MessageRef, action_name: &str, reverse: Undo) -> UndoEntry {
     UndoEntry {
         id: new_id(),
         action_id: action_id(msg, action_name),
         action: action_name.to_string(),
-        reverse: Undo::Move {
+        reverse,
+        at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+    }
+}
+
+/// The undo entry for a move: the reverse move targets the message's source
+/// folder (`Undo::Move { to: source }`, spec §10/§12).
+fn move_undo(msg: &MessageRef, dest: &str, action_name: &str) -> UndoEntry {
+    undo_entry(
+        msg,
+        action_name,
+        Undo::Move {
             account: msg.account.clone(),
             folder: dest.to_string(),
             uid: msg.uid,
             to: msg.folder.clone(),
         },
-        at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
-    }
+    )
 }
 
 /// A stable id for one action on one message: the first 16 hex chars of
@@ -133,9 +175,10 @@ fn action_id(msg: &MessageRef, action_name: &str) -> String {
     hex::encode(&digest[..8])
 }
 
-/// Reverse one recorded undo entry on `mail`: move the UID back from the
-/// entry's folder to its source folder.
+/// Reverse one recorded undo entry on `mail`.
 ///
+/// The session may have any folder selected, so the entry's folder — where
+/// the message currently lives — is selected before the inverse operation.
 /// A "UID not found" from the server (the message was deleted, or the
 /// folder was reset) becomes a clear error naming the uid and folder;
 /// every other error passes through.
@@ -146,26 +189,61 @@ pub fn undo(entry: &UndoEntry, mail: &mut dyn MailSource) -> Result<()> {
             folder,
             uid,
             to,
-        } => mail
-            .move_uid(*uid, to)
-            .map_err(|err| {
-                if is_uid_not_found(&err) {
-                    anyhow::anyhow!(
-                        "cannot undo {} of uid {uid} in {folder:?}: the uid no longer \
-                         exists there (the message was deleted, or the folder was reset)",
-                        entry.action
+        } => {
+            select_for_undo(mail, entry, folder, *uid)?;
+            mail.move_uid(*uid, to)
+                .map_err(|err| {
+                    if is_uid_not_found(&err) {
+                        anyhow::anyhow!(
+                            "cannot undo {} of uid {uid} in {folder:?}: the uid no longer \
+                             exists there (the message was deleted, or the folder was reset)",
+                            entry.action
+                        )
+                    } else {
+                        err
+                    }
+                })
+                .with_context(|| {
+                    format!(
+                        "undoing {} for uid {} in {} -> {}",
+                        entry.action, uid, folder, to
                     )
-                } else {
-                    err
-                }
-            })
-            .with_context(|| {
+                })
+        }
+        Undo::Flag {
+            account: _,
+            folder,
+            uid,
+            flag,
+            add,
+        } => {
+            select_for_undo(mail, entry, folder, *uid)?;
+            mail.store_flag(*uid, flag, *add).with_context(|| {
                 format!(
-                    "undoing {} for uid {} in {} -> {}",
-                    entry.action, uid, folder, to
+                    "undoing {} for uid {} in {folder:?}: storing flag {flag:?} (add = {add})",
+                    entry.action, uid
                 )
-            }),
+            })
+        }
     }
+}
+
+/// The inverse operation must run on the folder where the message currently
+/// lives (`entry.reverse.folder`): the session's current selection is
+/// unknown here, so select it first. The returned UIDVALIDITY is discarded:
+/// undo does not record a cursor.
+fn select_for_undo(
+    mail: &mut dyn MailSource,
+    entry: &UndoEntry,
+    folder: &str,
+    uid: u32,
+) -> Result<()> {
+    mail.select(folder).map(|_| ()).with_context(|| {
+        format!(
+            "selecting {folder:?} to undo {} for uid {uid}",
+            entry.action
+        )
+    })
 }
 
 /// Whether the error or its source chain reports a missing UID (a server
@@ -341,6 +419,22 @@ backend = "none"
                 to: "INBOX".into(),
             },
             at: "2026-11-28T09:00:01Z".into(),
+        }
+    }
+
+    fn flag_undo_entry(add: bool) -> UndoEntry {
+        UndoEntry {
+            id: "u2".into(),
+            action_id: "a2".into(),
+            action: "imap.flag".into(),
+            reverse: Undo::Flag {
+                account: "work".into(),
+                folder: "INBOX".into(),
+                uid: 4711,
+                flag: r"\Flagged".into(),
+                add,
+            },
+            at: "2026-11-28T09:00:02Z".into(),
         }
     }
 
@@ -524,11 +618,17 @@ backend = "none"
     }
 
     #[test]
-    fn seen_action_stores_the_seen_flag() {
+    fn seen_action_stores_the_seen_flag_without_undo() {
         let mut mail = FakeMail::new();
-        let _ = execute_imap(&Action::ImapSeen { value: true }, &msg(), &mut mail, &cfg()).unwrap();
+        let outcome =
+            execute_imap(&Action::ImapSeen { value: true }, &msg(), &mut mail, &cfg()).unwrap();
         assert_eq!(mail.calls, vec![r"store 4711 +\Seen"]);
-        let _ = execute_imap(
+        // imap.seen is never undone automatically (spec §10).
+        assert!(
+            matches!(outcome, Outcome::Done { undo: None, .. }),
+            "{outcome:?}"
+        );
+        let outcome = execute_imap(
             &Action::ImapSeen { value: false },
             &msg(),
             &mut mail,
@@ -536,6 +636,10 @@ backend = "none"
         )
         .unwrap();
         assert_eq!(mail.calls, vec![r"store 4711 +\Seen", r"store 4711 -\Seen"]);
+        assert!(
+            matches!(outcome, Outcome::Done { undo: None, .. }),
+            "{outcome:?}"
+        );
     }
 
     #[test]
@@ -569,12 +673,98 @@ backend = "none"
     fn undo_moves_the_message_back_to_the_source_folder() {
         let mut mail = FakeMail::new();
         undo(&move_undo_entry(), &mut mail).unwrap();
+        // The folder the message lives in is selected before the move: a
+        // real session may have any other folder selected.
         assert_eq!(
             mail.calls,
             vec![
+                "select Receipts",
                 "copy 4711 -> INBOX",
                 "store 4711 +\\Deleted",
                 "expunge 4711"
+            ]
+        );
+    }
+
+    #[test]
+    fn flag_produces_inverse_undo() {
+        let mut mail = FakeMail::new();
+        let outcome = execute_imap(
+            &Action::ImapFlag {
+                flag: r"\Flagged".into(),
+            },
+            &msg(),
+            &mut mail,
+            &cfg(),
+        )
+        .unwrap();
+        match outcome {
+            Outcome::Done {
+                undo: Some(entry), ..
+            } => {
+                // Adding the flag is reversed by removing it.
+                assert_eq!(
+                    entry.reverse,
+                    Undo::Flag {
+                        account: "work".into(),
+                        folder: "INBOX".into(),
+                        uid: 4711,
+                        flag: r"\Flagged".into(),
+                        add: false,
+                    }
+                );
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unflag_produces_inverse_undo() {
+        let mut mail = FakeMail::new();
+        let outcome = execute_imap(
+            &Action::ImapUnflag {
+                flag: r"\Flagged".into(),
+            },
+            &msg(),
+            &mut mail,
+            &cfg(),
+        )
+        .unwrap();
+        match outcome {
+            Outcome::Done {
+                undo: Some(entry), ..
+            } => {
+                // Removing the flag is reversed by adding it back.
+                assert_eq!(
+                    entry.reverse,
+                    Undo::Flag {
+                        account: "work".into(),
+                        folder: "INBOX".into(),
+                        uid: 4711,
+                        flag: r"\Flagged".into(),
+                        add: true,
+                    }
+                );
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn undo_of_flag_is_select_then_store_flag() {
+        let mut mail = FakeMail::new();
+        // The inverse of adding the flag: select the folder, remove it.
+        undo(&flag_undo_entry(false), &mut mail).unwrap();
+        assert_eq!(mail.calls, vec!["select INBOX", r"store 4711 -\Flagged"]);
+        // The inverse of removing the flag: select the folder, add it back.
+        undo(&flag_undo_entry(true), &mut mail).unwrap();
+        assert_eq!(
+            mail.calls,
+            vec![
+                "select INBOX",
+                r"store 4711 -\Flagged",
+                "select INBOX",
+                r"store 4711 +\Flagged"
             ]
         );
     }
