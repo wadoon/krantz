@@ -20,6 +20,10 @@ use anyhow::{Context, Result, bail};
 const MIN_POLL_INTERVAL_SECONDS: u64 = 10;
 const MAX_POLL_INTERVAL_SECONDS: u64 = 3600;
 
+/// `smime.openssl_timeout_seconds` is validated in `[1, 300]` (spec §2).
+const MIN_SMIME_TIMEOUT_SECONDS: u64 = 1;
+const MAX_SMIME_TIMEOUT_SECONDS: u64 = 300;
+
 /// The TLS mode of an IMAP connection (spec §6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -91,6 +95,41 @@ pub struct AccountConfig {
     pub trash_folder: String,
     #[serde(default = "default_max_message_bytes")]
     pub max_message_bytes: usize,
+    /// S/MIME decrypt/verify settings; absent means plain-mail handling.
+    #[serde(default)]
+    pub smime: Option<SmimeConfig>,
+}
+
+/// `[account.NAME.smime]` settings (spec §2).
+///
+/// The config holds commands, never the NSS password itself: `password_cmd`
+/// is an argv array whose stdout supplies the password.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SmimeConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_nss_db")]
+    pub nss_db: String,
+    #[serde(default)]
+    pub identity: String,
+    /// Program + argv whose stdout is the NSS DB password; empty means none.
+    #[serde(default)]
+    pub password_cmd: Vec<String>,
+    #[serde(default = "default_openssl")]
+    pub openssl: String,
+    #[serde(default = "default_certutil")]
+    pub certutil: String,
+    #[serde(default = "default_pk12util")]
+    pub pk12util: String,
+    #[serde(default = "default_openssl_timeout_seconds")]
+    pub openssl_timeout_seconds: u64,
+    /// Optional PEM trust bundle; empty means derive trust from NSS.
+    #[serde(default)]
+    pub trusted_ca_file: String,
+    /// A failed or unverifiable signature must route to review, not action.
+    #[serde(default = "default_true")]
+    pub queue_dangerous_on_bad_signature: bool,
 }
 
 /// Debug without the plaintext password: the field prints `Some("<redacted>")`
@@ -107,6 +146,7 @@ impl fmt::Debug for AccountConfig {
             .field("watch", &self.watch)
             .field("trash_folder", &self.trash_folder)
             .field("max_message_bytes", &self.max_message_bytes)
+            .field("smime", &self.smime)
             .finish()
     }
 }
@@ -309,6 +349,41 @@ impl Config {
                  build; use tls = \"implicit\" or tls = \"starttls\""
             );
         }
+        if let Some(smime) = &account.smime {
+            self.validate_smime(name, smime)?;
+        }
+        Ok(())
+    }
+
+    /// Check the `[account.NAME.smime]` rules that need no filesystem access.
+    ///
+    /// Whether `nss_db` exists and holds a matching identity is checked at
+    /// startup by the NSS bridge, never from config validation.
+    fn validate_smime(&self, name: &str, smime: &SmimeConfig) -> Result<()> {
+        if !smime.enabled {
+            return Ok(());
+        }
+        for (field, value) in [
+            ("identity", &smime.identity),
+            ("nss_db", &smime.nss_db),
+            ("openssl", &smime.openssl),
+            ("certutil", &smime.certutil),
+            ("pk12util", &smime.pk12util),
+        ] {
+            if value.trim().is_empty() {
+                bail!("account {name}: smime.{field} must not be empty when smime.enabled");
+            }
+        }
+        if !(MIN_SMIME_TIMEOUT_SECONDS..=MAX_SMIME_TIMEOUT_SECONDS)
+            .contains(&smime.openssl_timeout_seconds)
+        {
+            bail!(
+                "account {name}: smime.openssl_timeout_seconds {} is outside [{}; {}]",
+                smime.openssl_timeout_seconds,
+                MIN_SMIME_TIMEOUT_SECONDS,
+                MAX_SMIME_TIMEOUT_SECONDS
+            );
+        }
         Ok(())
     }
 
@@ -397,6 +472,30 @@ fn default_max_message_bytes() -> usize {
 
 fn default_search_pad_days() -> i64 {
     1
+}
+
+fn default_nss_db() -> String {
+    "~/.pki/nssdb".into()
+}
+
+fn default_openssl() -> String {
+    "openssl".into()
+}
+
+fn default_certutil() -> String {
+    "certutil".into()
+}
+
+fn default_pk12util() -> String {
+    "pk12util".into()
+}
+
+fn default_openssl_timeout_seconds() -> u64 {
+    30
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_llm_timeout_seconds() -> u64 {
@@ -599,5 +698,91 @@ mod tests {
         let c = Config::load(&path).unwrap();
         assert_eq!(c.accounts["work"].port, 993);
         assert!(Config::load(&tmp.path().join("missing.toml")).is_err());
+    }
+
+    // --- S/MIME configuration (spec §2) ---
+
+    /// `full_toml()` with its `[account.work.smime]` table replaced by
+    /// `block` (a leading `[account.work.smime]` line included).
+    fn with_smime(block: &str) -> String {
+        let full = full_toml();
+        let start = full.find("[account.work.smime]").unwrap();
+        let end = full[start..]
+            .find("\n\n")
+            .map(|i| start + i + 1)
+            .unwrap_or(full.len());
+        format!("{}{}\n{}", &full[..start], block.trim_end(), &full[end..])
+    }
+
+    /// `full_toml()` without its `[account.work.smime]` table.
+    fn without_smime() -> String {
+        let full = full_toml();
+        let start = full.find("[account.work.smime]").unwrap();
+        let end = full[start..]
+            .find("\n\n")
+            .map(|i| start + i + 2)
+            .unwrap_or(full.len());
+        format!("{}{}", &full[..start], &full[end..])
+    }
+
+    #[test]
+    fn parses_smime_block() {
+        let c = Config::parse(full_toml()).unwrap();
+        let smime = c.accounts["work"].smime.as_ref().expect("smime block");
+        assert!(smime.enabled);
+        assert_eq!(smime.identity, "me@example.org");
+        assert_eq!(smime.nss_db, "~/.pki/nssdb");
+    }
+
+    #[test]
+    fn smime_defaults_are_safe() {
+        let toml =
+            with_smime("[account.work.smime]\nenabled = true\nidentity = \"me@example.org\"\n");
+        let c = Config::parse(&toml).unwrap();
+        let smime = c.accounts["work"].smime.as_ref().unwrap();
+        assert!(smime.queue_dangerous_on_bad_signature);
+        assert_eq!(smime.openssl_timeout_seconds, 30);
+        assert_eq!(smime.openssl, "openssl");
+        assert_eq!(smime.certutil, "certutil");
+        assert_eq!(smime.pk12util, "pk12util");
+        assert_eq!(smime.nss_db, "~/.pki/nssdb");
+        assert!(smime.password_cmd.is_empty());
+        assert_eq!(smime.trusted_ca_file, "");
+    }
+
+    #[test]
+    fn rejects_smime_without_identity() {
+        let toml = full_toml().replace("identity = \"me@example.org\"", "identity = \"\"");
+        let err = parse_error(&toml);
+        assert!(err.contains("identity"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_smime_timeout_out_of_range() {
+        for timeout in ["0", "301"] {
+            let toml = full_toml().replace(
+                "openssl_timeout_seconds = 30",
+                &format!("openssl_timeout_seconds = {timeout}"),
+            );
+            let err = parse_error(&toml);
+            assert!(
+                err.contains("openssl_timeout_seconds"),
+                "unexpected error for {timeout}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn smime_is_optional() {
+        let c = Config::parse(&without_smime()).unwrap();
+        assert!(c.accounts["work"].smime.is_none());
+    }
+
+    #[test]
+    fn disabled_smime_skips_enabled_rules() {
+        let toml =
+            with_smime("[account.work.smime]\nenabled = false\nidentity = \"\"\nopenssl = \"\"\n");
+        let c = Config::parse(&toml).unwrap();
+        assert!(!c.accounts["work"].smime.as_ref().unwrap().enabled);
     }
 }

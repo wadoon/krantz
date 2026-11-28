@@ -419,6 +419,7 @@ mod tests {
             watch: vec!["INBOX".into()],
             trash_folder: "Trash".into(),
             max_message_bytes: 1024 * 1024,
+            smime: None,
         }
     }
 

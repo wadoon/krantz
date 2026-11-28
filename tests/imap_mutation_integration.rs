@@ -55,6 +55,7 @@ fn account() -> AccountConfig {
         watch: vec![],
         trash_folder: "Trash".into(),
         max_message_bytes: 4 * 1024 * 1024,
+        smime: None,
     }
 }
 

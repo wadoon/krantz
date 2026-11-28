@@ -26,6 +26,18 @@ watch = ["INBOX", "INBOX/Newsletters"]
 trash_folder = "Trash"
 max_message_bytes = 1048576
 
+[account.work.smime]
+enabled = true
+nss_db = "~/.pki/nssdb"            # NSS shared DB used by Evolution/GNOME
+identity = "me@example.org"        # exact nickname, or the email in the cert
+password_cmd = ["secret-tool", "lookup", "service", "krantz", "nss", "work"]
+openssl = "openssl"
+certutil = "certutil"
+pk12util = "pk12util"
+openssl_timeout_seconds = 30
+trusted_ca_file = ""
+queue_dangerous_on_bad_signature = true
+
 [calendar.personal]
 url = "https://cloud.example.org/remote.php/dav/calendars/me/personal/"
 username = "me@example.org"
