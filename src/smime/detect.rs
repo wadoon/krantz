@@ -57,6 +57,59 @@ pub fn detect(raw: &[u8]) -> Envelope {
     Envelope::None
 }
 
+/// The top-level `Message-ID` value without its angle brackets, matching the
+/// shape `mail_parser` gives [`crate::extract`] (`plain-001@example.org`).
+///
+/// The outer message keeps its identity for dedupe even when decryption
+/// replaces the content (design §5).
+pub(crate) fn message_id(raw: &[u8]) -> Option<String> {
+    let value = top_level_header(raw, "Message-ID")?;
+    let value = value.trim();
+    let value = value
+        .strip_prefix('<')
+        .and_then(|inner| inner.strip_suffix('>'))
+        .unwrap_or(value)
+        .trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_owned())
+    }
+}
+
+/// One unfolded, trimmed top-level header, or `None`.
+///
+/// Reads only the bounded header region, so a huge body is never scanned.
+fn top_level_header(raw: &[u8], name: &str) -> Option<String> {
+    let headers = header_region(raw);
+    let mut pos = 0;
+    while pos < headers.len() {
+        let (line, next) = next_line(headers, pos);
+        pos = next;
+        if line.first().is_some_and(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        if !line[..colon].eq_ignore_ascii_case(name.as_bytes()) {
+            continue;
+        }
+        let mut value = trim_ascii(&line[colon + 1..]).to_vec();
+        while pos < headers.len() {
+            let (continuation, after) = next_line(headers, pos);
+            if !continuation.first().is_some_and(u8::is_ascii_whitespace) {
+                break;
+            }
+            value.push(b' ');
+            value.extend_from_slice(trim_ascii(continuation));
+            pos = after;
+        }
+        return Some(String::from_utf8_lossy(&value).trim().to_owned());
+    }
+    None
+}
+
 /// The header block, capped at [`MAX_HEADER_SCAN`] bytes. When no separator is
 /// present (truncated input) the whole bounded window is treated as headers:
 /// tolerant, still bounded, and unable to panic.
@@ -260,6 +313,25 @@ mod tests {
     fn pkcs7_mime_without_smime_type_is_enveloped() {
         let raw = b"Content-Type: application/pkcs7-mime\r\n\r\n";
         assert_eq!(detect(raw), Envelope::Enveloped);
+    }
+
+    #[test]
+    fn message_id_is_unfolded_and_stripped() {
+        assert_eq!(
+            message_id(b"Message-ID: <outer@example.org>\r\n\r\n"),
+            Some("outer@example.org".to_owned())
+        );
+        assert_eq!(
+            message_id(b"message-id:\r\n <folded@example.org>\r\n\r\n"),
+            Some("folded@example.org".to_owned()),
+            "a folded header is unfolded before the brackets are stripped"
+        );
+        assert_eq!(message_id(b"Subject: no id\r\n\r\n"), None);
+        assert_eq!(
+            message_id(b"\r\n\r\nMessage-ID: <body@example.org>"),
+            None,
+            "a body line is not a header"
+        );
     }
 
     #[test]
