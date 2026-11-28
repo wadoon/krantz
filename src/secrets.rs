@@ -1,6 +1,6 @@
 //! Secret resolution utilities.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use std::process::Command;
 
 /// Runs the given command (without a shell) and returns its trimmed stdout.
@@ -17,7 +17,9 @@ pub fn resolve(cmd: &[String]) -> Result<String> {
     if cmd.len() > 1 {
         command.args(&cmd[1..]);
     }
-    let output = command.output()?;
+    let output = command
+        .output()
+        .map_err(|e| anyhow!("failed to run {}: {}", cmd[0], e))?;
     if !output.status.success() {
         bail!("command exited with non‑zero status");
     }
@@ -52,5 +54,17 @@ mod tests {
     fn no_shell_interpretation() {
         let cmd = vec!["echo hi; id".to_string()];
         assert!(resolve(&cmd).is_err());
+    }
+
+    #[test]
+    fn missing_program_error_contains_program_not_args() {
+        let cmd = vec![
+            "nonexistent_program".to_string(),
+            "super-secret-arg".to_string(),
+        ];
+        let err = resolve(&cmd).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("nonexistent_program"));
+        assert!(!msg.contains("super-secret-arg"));
     }
 }
