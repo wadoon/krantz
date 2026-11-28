@@ -53,8 +53,10 @@ Mail rules are rigid; LLM agents are unpredictable. krantz splits the problem:
 - File-backed review queue: `krantz review`, `approve`, `reject`, `undo`,
   `why`.
 - JSONL audit log, atomic state with `.bak` recovery, crash reconciliation.
-- `krantz check` verifies accounts, folders, calendar, notifications, and the
-  LLM before you enable the service.
+- Decrypt S/MIME encrypted mail and verify signed mail through your existing
+  NSS identity; a bad or untrusted signature queues dangerous actions.
+- `krantz check` verifies accounts, folders, S/MIME tools and identity,
+  calendar, notifications, and the LLM before you enable the service.
 - Stateless `krantz classify --eml` for tuning categories offline.
 
 ## How it works
@@ -79,9 +81,10 @@ flowchart LR
 The daemon walks accounts and folders sequentially, extracts headers plus a
 bounded text body (and any `text/calendar` part), checks a Message-ID dedupe
 index, classifies, and resolves the category's `auto`/`queue`/`never` actions.
-Auto actions execute immediately; queued actions become one file each under
-`pending/`. A second, human-driven path (`approve`) executes the same plan
-through the same idempotent executor.
+S/MIME envelopes are decrypted or verified before that extraction, so the
+model sees the real body and invites. Auto actions execute immediately; queued
+actions become one file each under `pending/`. A second, human-driven path
+(`approve`) executes the same plan through the same idempotent executor.
 
 A real `text/calendar` invitation, when present, overrides the model's event
 facts — a hallucinated date cannot create a calendar event.
@@ -170,6 +173,104 @@ params = { urgency = "normal" }
 - `never` is dropped and audited.
 - An unknown category or low confidence routes to the default category.
 
+## S/MIME
+
+S/MIME is optional and configured per account, because an identity belongs to
+a mailbox. krantz decrypts encrypted mail and verifies signatures on ingest.
+It never signs or encrypts outgoing mail: it never sends mail.
+
+```toml
+[account.work.smime]
+enabled = true
+nss_db = "~/.pki/nssdb"           # shared NSS DB, as used by Evolution/GNOME
+identity = "me@example.org"       # exact nickname or the email in the cert
+password_cmd = ["secret-tool", "lookup", "service", "krantz", "nss", "work"]
+openssl = "openssl"               # absolute path or PATH-resolved
+certutil = "certutil"             # NSS tools from nss-tools
+pk12util = "pk12util"
+openssl_timeout_seconds = 30      # [1; 300]
+queue_dangerous_on_bad_signature = true
+trusted_ca_file = ""              # optional PEM bundle; empty = derive from NSS
+```
+
+Requirements:
+
+- `openssl` for `smime -decrypt` and `smime -verify`.
+- `nss-tools` for `certutil` and `pk12util`, and an NSS database that already
+  holds the identity (`~/.pki/nssdb` is where the desktop keeps it). Exactly
+  one certificate must match `identity` by nickname or email; zero or several
+  matches is a configuration error.
+- `password_cmd` supplies the NSS DB password, run without a shell and never
+  written to argv or logs; an empty argv means no password.
+
+`krantz check` probes every enabled account: `openssl version`, `certutil -H`
+and `pk12util -H`, the DB path and identity, the private key (with an explicit
+warning when the NSS tools cannot list keys), and the trust bundle. It never
+decrypts a message and never prints a password or key.
+
+Detection happens on the raw RFC 822 bytes before extraction, over a bounded
+header scan:
+
+- **Encrypted** (`application/pkcs7-mime`, `smime-type=enveloped-data`) is
+  decrypted; the inner headers, body, attachments, `text/calendar` invites, and
+  links are then extracted and classified. The IMAP location
+  (folder/UID/UIDVALIDITY) and outer `Message-ID` are kept.
+- **Signed** (`multipart/signed` with a PKCS#7 signature, or
+  `application/pkcs7-mime` with `smime-type=signed-data`) is verified and the
+  signer subject/email is recorded. A failed verification still extracts the
+  body from the original message, but marks the signature `invalid`; no
+  content is trusted for policy purposes.
+- Anything else is plain mail. A malformed or unrecognized top-level
+  `Content-Type` is not a crash and not S/MIME: the normal extractor runs on
+  the raw bytes.
+
+The resulting facts (`encrypted`, `decryption`, `signed`, `signer`,
+`signature`, `trust`, `error`) are read-only inputs to the prompt, are shown by
+`krantz why`, and can be inspected offline with
+`krantz classify --eml msg.eml --account work`. The model never emits them.
+Each operation is audited as `smime.decrypt` / `smime.verify` with the result,
+signer, trust, and duration — never content or key material.
+
+**Trust.** A signature is trusted when it chains to a trust anchor. If
+`trusted_ca_file` is set, that PEM bundle is used; otherwise krantz exports the
+NSS certificates whose trust column marks them trusted for S/MIME (`C`/`c`)
+into a transient bundle. With no trusted certificates, verification is
+cryptographic only and `trust = "unknown"`. The resolved identity and bundle
+are cached per process and invalidated on `SIGHUP` (config reload).
+
+**Bad signatures queue dangerous actions.** A signature is bad when
+verification failed, or when the message is signed but the signer is not
+trusted. With `queue_dangerous_on_bad_signature = true` (the default)
+`imap.trash`, `imap.seen`, and `calendar.create_event` are queued even if the
+category opts in with `allow_dangerous_auto = true`. Ordinary notify, move, and
+copy actions still run. Setting it to `false` restores the normal gate; the
+facts are still audited and shown in `why`.
+
+**Decryption failure** (wrong identity, missing key, bad NSS password) leaves
+the body unknowable: the message falls back to the default category at
+confidence 0 with the reason `encrypted mail could not be decrypted`, and every
+non-notify action is queued. A `notify` in the default category still fires.
+
+**One layer only.** A signature inside an encrypted envelope is verified once.
+A second encrypted envelope is not unwrapped: it yields
+`smime.error = "nested"`, falls back to the default category, and is queued for
+review.
+
+**Transient key export.** OpenSSL cannot read NSS directly, so each decryption
+goes through a bounded bridge: `certutil` lists and exports the certificate,
+`pk12util` writes a PKCS#12 protected by a fresh random password, and
+`openssl pkcs12` produces a combined key+cert PEM. That PEM lives in a `0700`
+temporary directory with `0600` files for the duration of one `openssl smime`
+call and is removed afterwards on every path, including errors. The NSS
+password travels through a `0600` password file, never argv. All external
+calls use argv plus stdin/stdout, the configured timeout (30 s default), and a
+killed process group; no network access is added and certificate chains are not
+fetched.
+
+Out of scope: signing or encrypting outgoing mail, in-process PKCS#11, PGP,
+multiple identities per account, nesting deeper than one layer, and
+certificate management.
+
 ## Commands
 
 | Command | Purpose |
@@ -182,8 +283,8 @@ params = { urgency = "normal" }
 | `krantz reject <id>` | Discard one queued plan |
 | `krantz undo <id>` | Reverse a recorded move or flag |
 | `krantz pause` / `resume` | Hold or resume non-notify auto actions |
-| `krantz classify --eml msg.eml [--json]` | Classify one file, print the plan, execute nothing |
-| `krantz check` | Verify config, folders, CalDAV, notifications, LLM |
+| `krantz classify --eml msg.eml [--account work] [--json]` | Classify one file, print the plan, execute nothing; `--account` applies that account's S/MIME setup |
+| `krantz check` | Verify config, folders, S/MIME tools and identity, CalDAV, notifications, LLM |
 | `krantz clean --older-than 30d` | Delete stale failed items |
 | `krantz init` | Write starter config and categories |
 
@@ -267,11 +368,14 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-The suite covers config/category parsing, MIME and ICS extraction, the policy
-gate matrix, the file queue, atomic state recovery, IMAP command construction,
+The suite covers config/category parsing, MIME and ICS extraction, S/MIME
+detection, facts mapping, the policy gate matrix, fake NSS/OpenSSL tool
+construction, the file queue, atomic state recovery, IMAP command construction,
 CalDAV XML/similarity, notification limits, command I/O, the daemon tick, the
 CLI, and an end-to-end poll → classify → queue → approve → act → audit loop.
-386 tests run by default; two are `#[ignore]`.
+Real `openssl smime` sign/encrypt/decrypt round trips run when `openssl` is
+installed and skip with a note otherwise. 521 tests run by default; two are
+`#[ignore]`.
 
 Live tests are opt-in:
 
@@ -294,6 +398,10 @@ KRANTZ_IMAP_DESTRUCTIVE=1 \
   single-thread upgrade.
 - **One calendar collection per daemon.** No free/busy across calendars.
 - **No RSVP / iTIP.** Invitations stay in your mail client for a human answer.
+- **S/MIME is one layer, incoming only.** krantz decrypts one encrypted
+  envelope and verifies one signature; deeper nesting routes to review. It
+  never signs or encrypts outgoing mail, and it reads NSS through external
+  tools rather than PKCS#11, so the key is exported transiently per decryption.
 - **No OAuth2.** App passwords only (Gmail/M365 via app password or an
   app-password-capable provider).
 - **No Gmail label APIs, attachment processing, or reply drafting.**

@@ -33,6 +33,22 @@ watch = ["INBOX", "INBOX/Newsletters"]
 trash_folder = "Trash"
 max_message_bytes = 1048576
 
+# Optional S/MIME ingest (design §2). krantz decrypts encrypted mail and
+# verifies signatures on the way in; it never signs or encrypts outgoing mail.
+# Requires `openssl` and `nss-tools` (certutil, pk12util). Run `krantz check`
+# to probe tools, DB, identity, private key, and trust bundle.
+# [account.work.smime]
+# enabled = true
+# nss_db = "~/.pki/nssdb"          # shared NSS DB used by Evolution/GNOME
+# identity = "me@example.org"      # exact nickname or the email in the cert
+# password_cmd = ["secret-tool", "lookup", "service", "krantz", "nss", "work"]
+# openssl = "openssl"              # absolute path or PATH-resolved
+# certutil = "certutil"
+# pk12util = "pk12util"
+# openssl_timeout_seconds = 30     # range [1; 300]
+# trusted_ca_file = ""             # optional PEM bundle; empty = derive from NSS
+# queue_dangerous_on_bad_signature = true
+
 [calendar.personal]
 url = "https://cloud.example.org/remote.php/dav/calendars/me/personal/"
 username = "me@example.org"
