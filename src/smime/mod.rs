@@ -10,6 +10,6 @@ mod nss;
 
 pub use detect::{Envelope, detect};
 pub use nss::{
-    NssIdentity, expand_path, export_identity_pem, resolve_identity, tool_version,
-    trusted_ca_bundle,
+    NssIdentity, clear_identity_cache, expand_path, export_identity_pem, resolve_identity,
+    tool_version, trusted_ca_bundle,
 };

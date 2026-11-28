@@ -11,7 +11,8 @@
 //! shell, capped output, and a timeout. Errors name the tool and the operation
 //! but never argv, passwords, or tool stderr.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
@@ -69,6 +70,53 @@ impl CertEntry {
             .bytes()
             .any(|byte| byte == b'C' || byte == b'c')
     }
+
+    /// The S/MIME trust column carries `u`/`U`: a personal certificate whose
+    /// private key is present. These are the only certificates that can be an
+    /// account's S/MIME identity, so email matching scans them first.
+    fn smime_user(&self) -> bool {
+        self.smime_trust
+            .bytes()
+            .any(|byte| byte == b'u' || byte == b'U')
+    }
+}
+
+/// Identity/bundle cache key: everything that changes the answers.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CacheKey {
+    nss_db: String,
+    identity: String,
+    certutil: String,
+    pk12util: String,
+    trusted_ca_file: String,
+}
+
+thread_local! {
+    /// Successful resolutions only; a transient tool failure must be retried.
+    static IDENTITY_CACHE: RefCell<HashMap<CacheKey, NssIdentity>> =
+        RefCell::new(HashMap::new());
+    /// Successful trust-bundle results, including "no trusted certs".
+    static BUNDLE_CACHE: RefCell<HashMap<CacheKey, Option<Vec<u8>>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Drop every cached identity and trusted-CA result.
+///
+/// Call on SIGHUP/reload after the NSS store or `trusted_ca_file` changes.
+/// Tests also use it to observe tool invocations from a clean slate.
+pub fn clear_identity_cache() {
+    IDENTITY_CACHE.with(|cache| cache.borrow_mut().clear());
+    BUNDLE_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+fn cache_key(cfg: &SmimeConfig) -> CacheKey {
+    CacheKey {
+        nss_db: cfg.nss_db.clone(),
+        identity: cfg.identity.clone(),
+        certutil: cfg.certutil.clone(),
+        pk12util: cfg.pk12util.clone(),
+        trusted_ca_file: cfg.trusted_ca_file.clone(),
+    }
 }
 
 /// Probe that `certutil` and `pk12util` are installed and runnable.
@@ -97,32 +145,70 @@ fn probe_tool(program: &str) -> Result<String> {
 
 /// Resolve the configured identity to exactly one certificate in `nss_db`.
 ///
+/// Results are cached per process; call [`clear_identity_cache`] on reload.
 /// `certutil -L` lists nicknames only, so matching by email requires a detail
-/// call per candidate nickname. Nicknames are kept byte-for-byte as listed and
-/// are the only value passed to `-n`.
+/// call per candidate nickname. Personal (`u`/`U`) certificates are tried
+/// first because only they can carry the private key; the full list is only a
+/// fallback when nothing matched. Nicknames are kept byte-for-byte as listed
+/// and are the only value passed to `-n`.
 pub fn resolve_identity(cfg: &SmimeConfig) -> Result<NssIdentity> {
     if cfg.identity.trim().is_empty() {
         bail!("the configured S/MIME identity is empty");
     }
+    let key = cache_key(cfg);
+    if let Some(cached) = IDENTITY_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return Ok(cached);
+    }
+    let identity = resolve_identity_uncached(cfg)?;
+    IDENTITY_CACHE.with(|cache| {
+        cache.borrow_mut().insert(key, identity.clone());
+    });
+    Ok(identity)
+}
+
+fn resolve_identity_uncached(cfg: &SmimeConfig) -> Result<NssIdentity> {
     let entries = list_certs(cfg)?;
-    let mut matches: Vec<&CertEntry> = Vec::new();
-    for entry in &entries {
-        if entry.nickname == cfg.identity {
-            matches.push(entry);
-        } else if matches.len() < 2 {
-            let email = cert_email(cfg, &entry.nickname)?;
-            if email
-                .as_deref()
-                .is_some_and(|email| email.eq_ignore_ascii_case(&cfg.identity))
-            {
+
+    // An exact nickname match is authoritative and needs no detail call.
+    let mut matches: Vec<&CertEntry> = entries
+        .iter()
+        .filter(|entry| entry.nickname == cfg.identity)
+        .collect();
+
+    if matches.len() < 2 {
+        // Email matching prefers personal certificates (`u`/`U`).
+        let mut preferred_hit = false;
+        for entry in entries.iter().filter(|entry| entry.smime_user()) {
+            if entry.nickname == cfg.identity {
+                continue;
+            }
+            if cert_email_matches(cfg, entry, &cfg.identity)? {
                 matches.push(entry);
+                preferred_hit = true;
+                if matches.len() >= 2 {
+                    break;
+                }
             }
         }
-        // Two matches are already ambiguous; no need to inspect the rest.
-        if matches.len() >= 2 {
-            break;
+
+        // Only scan CA/peer certificates when neither a nickname nor a
+        // personal certificate matched; otherwise this costs one detail call
+        // per certificate in a large shared DB.
+        if matches.is_empty() && !preferred_hit {
+            for entry in entries
+                .iter()
+                .filter(|entry| !entry.smime_user() && entry.nickname != cfg.identity)
+            {
+                if cert_email_matches(cfg, entry, &cfg.identity)? {
+                    matches.push(entry);
+                    if matches.len() >= 2 {
+                        break;
+                    }
+                }
+            }
         }
     }
+
     match matches.as_slice() {
         [] => bail!(
             "no certificate in the NSS database matches the configured S/MIME identity {:?}",
@@ -141,6 +227,12 @@ pub fn resolve_identity(cfg: &SmimeConfig) -> Result<NssIdentity> {
             many.len()
         ),
     }
+}
+
+fn cert_email_matches(cfg: &SmimeConfig, entry: &CertEntry, identity: &str) -> Result<bool> {
+    Ok(cert_email(cfg, &entry.nickname)?
+        .as_deref()
+        .is_some_and(|email| email.eq_ignore_ascii_case(identity)))
 }
 
 fn cert_email(cfg: &SmimeConfig, nickname: &str) -> Result<Option<String>> {
@@ -262,10 +354,24 @@ fn export_identity_inner(
 
 /// Return a PEM bundle of trusted signer certificates, or `None` if none.
 ///
-/// `trusted_ca_file` wins when set; an empty (whitespace-only) file means no
-/// bundle. Otherwise the S/MIME trust column of `certutil -L` decides which
-/// certificates to export, bounded by count and total size.
+/// Results are cached per process; call [`clear_identity_cache`] after the
+/// NSS store or CA file changes. `trusted_ca_file` wins when set; an empty
+/// (whitespace-only) file means no bundle. Otherwise the S/MIME trust column
+/// of `certutil -L` decides which certificates to export, bounded by count
+/// and total size.
 pub fn trusted_ca_bundle(cfg: &SmimeConfig) -> Result<Option<Vec<u8>>> {
+    let key = cache_key(cfg);
+    if let Some(cached) = BUNDLE_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return Ok(cached);
+    }
+    let bundle = trusted_ca_bundle_uncached(cfg)?;
+    BUNDLE_CACHE.with(|cache| {
+        cache.borrow_mut().insert(key, bundle.clone());
+    });
+    Ok(bundle)
+}
+
+fn trusted_ca_bundle_uncached(cfg: &SmimeConfig) -> Result<Option<Vec<u8>>> {
     if !cfg.trusted_ca_file.trim().is_empty() {
         let path = expand_path(&cfg.trusted_ca_file);
         let bytes = read_capped(&path, CA_FILE_CAP, "S/MIME trusted CA file")?;
@@ -605,6 +711,13 @@ mod tests {
         fs::metadata(path).expect("metadata").permissions().mode() & 0o777
     }
 
+    /// Count lines a fake tool appended to its invocation log.
+    fn call_count(path: &Path) -> usize {
+        fs::read_to_string(path)
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
     const NICK_WITH_EMAIL_SUFFIX: &str = "Alice Smith (alice@example.org)";
 
     /// Models stock NSS: `-H` exits 1 with usage on stderr, `-L` lists
@@ -753,6 +866,250 @@ LIST
             .to_string();
         assert!(err.contains("identity"), "error: {err}");
         assert!(err.contains("no"), "error: {err}");
+    }
+
+    #[test]
+    fn repeated_resolve_identity_uses_the_cache_until_cleared() {
+        let _fake_tool_lock = fake_tool_lock();
+        clear_identity_cache();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let count = dir.path().join("detail-calls");
+        let mut cfg = base_cfg(dir.path());
+        cfg.certutil = script(
+            dir.path(),
+            "certutil",
+            &format!(
+                r#"
+if [ "$1" = "-H" ]; then exit 1; fi
+has_a=0
+has_n=0
+nick=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -a) has_a=1 ;;
+    -n) shift; nick="$1"; has_n=1 ;;
+  esac
+  shift
+done
+if [ "$has_a" -eq 1 ]; then
+  printf '%s\n' '-----BEGIN CERTIFICATE-----' 'CERT' '-----END CERTIFICATE-----'
+  exit 0
+fi
+if [ "$has_n" -eq 1 ]; then
+  printf '%s\n' "$nick" >> '{count}'
+  printf '%s\n' '    Subject: "CN=Alice,E=alice@example.org"'
+  exit 0
+fi
+cat <<'LIST'
+Certificate Nickname                                         Trust Attributes
+                                                             SSL,S/MIME,JAR/XPI
+
+Alice                                                        u,u,u
+LIST
+"#,
+                count = count.display()
+            ),
+        );
+
+        assert_eq!(
+            resolve_identity(&cfg).expect("first resolution").nickname,
+            "Alice"
+        );
+        assert_eq!(
+            resolve_identity(&cfg).expect("cached resolution").nickname,
+            "Alice"
+        );
+        assert_eq!(call_count(&count), 1, "detail call was repeated");
+
+        clear_identity_cache();
+        assert_eq!(
+            resolve_identity(&cfg)
+                .expect("post-clear resolution")
+                .nickname,
+            "Alice"
+        );
+        assert_eq!(
+            call_count(&count),
+            2,
+            "clear_identity_cache did not invalidate"
+        );
+    }
+
+    #[test]
+    fn cache_is_keyed_by_identity() {
+        let _fake_tool_lock = fake_tool_lock();
+        clear_identity_cache();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let count = dir.path().join("detail-calls");
+        let mut cfg = base_cfg(dir.path());
+        cfg.certutil = script(
+            dir.path(),
+            "certutil",
+            &format!(
+                r#"
+if [ "$1" = "-H" ]; then exit 1; fi
+has_a=0
+has_n=0
+nick=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -a) has_a=1 ;;
+    -n) shift; nick="$1"; has_n=1 ;;
+  esac
+  shift
+done
+if [ "$has_a" -eq 1 ]; then
+  printf '%s\n' '-----BEGIN CERTIFICATE-----' 'CERT' '-----END CERTIFICATE-----'
+  exit 0
+fi
+if [ "$has_n" -eq 1 ]; then
+  printf '%s\n' "$nick" >> '{count}'
+  case "$nick" in
+    Alice) printf '%s\n' '    Subject: "CN=Alice,E=alice@example.org"' ;;
+    Bob) printf '%s\n' '    Subject: "CN=Bob,E=bob@example.org"' ;;
+  esac
+  exit 0
+fi
+cat <<'LIST'
+Certificate Nickname                                         Trust Attributes
+                                                             SSL,S/MIME,JAR/XPI
+
+Alice                                                        u,u,u
+Bob                                                          u,u,u
+LIST
+"#,
+                count = count.display()
+            ),
+        );
+
+        let mut alice = cfg.clone();
+        alice.identity = "alice@example.org".to_owned();
+        let mut bob = cfg.clone();
+        bob.identity = "bob@example.org".to_owned();
+
+        assert_eq!(resolve_identity(&alice).expect("alice").nickname, "Alice");
+        assert_eq!(
+            resolve_identity(&alice).expect("alice cached").nickname,
+            "Alice"
+        );
+        assert_eq!(resolve_identity(&bob).expect("bob").nickname, "Bob");
+        assert_eq!(resolve_identity(&bob).expect("bob cached").nickname, "Bob");
+        // Two personal certs are scanned per identity (ambiguity check), and
+        // the repeated calls add nothing.
+        assert_eq!(call_count(&count), 4, "each identity must be resolved once");
+    }
+
+    #[test]
+    fn email_matching_prefers_user_certs_and_skips_cas() {
+        let _fake_tool_lock = fake_tool_lock();
+        clear_identity_cache();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let count = dir.path().join("detail-calls");
+        let mut cfg = base_cfg(dir.path());
+        cfg.certutil = script(
+            dir.path(),
+            "certutil",
+            &format!(
+                r#"
+if [ "$1" = "-H" ]; then exit 1; fi
+has_a=0
+has_n=0
+nick=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -a) has_a=1 ;;
+    -n) shift; nick="$1"; has_n=1 ;;
+  esac
+  shift
+done
+if [ "$has_a" -eq 1 ]; then
+  printf '%s\n' '-----BEGIN CERTIFICATE-----' 'CERT' '-----END CERTIFICATE-----'
+  exit 0
+fi
+if [ "$has_n" -eq 1 ]; then
+  printf '%s\n' "$nick" >> '{count}'
+  case "$nick" in
+    Personal) printf '%s\n' '    Subject: "CN=Personal,E=alice@example.org"' ;;
+    *) printf '%s\n' '    Subject: "CN=CA,E=ca@example.org"' ;;
+  esac
+  exit 0
+fi
+cat <<'LIST'
+Certificate Nickname                                         Trust Attributes
+                                                             SSL,S/MIME,JAR/XPI
+
+Personal                                                     u,u,u
+CA One                                                       C,C,C
+CA Two                                                       C,C,C
+LIST
+"#,
+                count = count.display()
+            ),
+        );
+
+        assert_eq!(
+            resolve_identity(&cfg).expect("personal cert wins").nickname,
+            "Personal"
+        );
+        assert_eq!(
+            call_count(&count),
+            1,
+            "CA certificates must not get a detail call when a user cert matched"
+        );
+    }
+
+    #[test]
+    fn email_matching_falls_back_to_cas_when_no_user_cert_matches() {
+        let _fake_tool_lock = fake_tool_lock();
+        clear_identity_cache();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let count = dir.path().join("detail-calls");
+        let mut cfg = base_cfg(dir.path());
+        cfg.certutil = script(
+            dir.path(),
+            "certutil",
+            &format!(
+                r#"
+if [ "$1" = "-H" ]; then exit 1; fi
+has_a=0
+has_n=0
+nick=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -a) has_a=1 ;;
+    -n) shift; nick="$1"; has_n=1 ;;
+  esac
+  shift
+done
+if [ "$has_a" -eq 1 ]; then
+  printf '%s\n' '-----BEGIN CERTIFICATE-----' 'CERT' '-----END CERTIFICATE-----'
+  exit 0
+fi
+if [ "$has_n" -eq 1 ]; then
+  printf '%s\n' "$nick" >> '{count}'
+  case "$nick" in
+    Peer) printf '%s\n' '    Subject: "CN=Peer,E=alice@example.org"' ;;
+    *) printf '%s\n' '    Subject: "CN=Bob,E=bob@example.org"' ;;
+  esac
+  exit 0
+fi
+cat <<'LIST'
+Certificate Nickname                                         Trust Attributes
+                                                             SSL,S/MIME,JAR/XPI
+
+Bob                                                          u,u,u
+Peer                                                         ,,
+LIST
+"#,
+                count = count.display()
+            ),
+        );
+
+        assert_eq!(
+            resolve_identity(&cfg).expect("fallback match").nickname,
+            "Peer"
+        );
+        assert_eq!(call_count(&count), 2, "user scan plus one fallback scan");
     }
 
     #[test]
@@ -1019,6 +1376,62 @@ LIST
         assert_eq!(
             trusted_ca_bundle(&cfg).expect("listing should succeed"),
             None
+        );
+    }
+
+    #[test]
+    fn trusted_ca_bundle_is_cached_until_cleared() {
+        let _fake_tool_lock = fake_tool_lock();
+        clear_identity_cache();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let count = dir.path().join("export-calls");
+        let mut cfg = base_cfg(dir.path());
+        cfg.certutil = script(
+            dir.path(),
+            "certutil",
+            &format!(
+                r#"
+if [ "$1" = "-H" ]; then exit 1; fi
+has_a=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -a) has_a=1 ;;
+  esac
+  shift
+done
+if [ "$has_a" -eq 1 ]; then
+  printf '%s\n' 'x' >> '{count}'
+  printf '%s\n' '-----BEGIN CERTIFICATE-----' 'ROOT' '-----END CERTIFICATE-----'
+  exit 0
+fi
+cat <<'LIST'
+Certificate Nickname                                         Trust Attributes
+                                                             SSL,S/MIME,JAR/XPI
+
+Root CA                                                      C,C,C
+LIST
+"#,
+                count = count.display()
+            ),
+        );
+
+        let first = trusted_ca_bundle(&cfg)
+            .expect("first bundle")
+            .expect("trusted cert");
+        let second = trusted_ca_bundle(&cfg)
+            .expect("cached bundle")
+            .expect("trusted cert");
+        assert_eq!(first, second);
+        assert_eq!(call_count(&count), 1, "bundle export was repeated");
+
+        clear_identity_cache();
+        trusted_ca_bundle(&cfg)
+            .expect("post-clear bundle")
+            .expect("trusted cert");
+        assert_eq!(
+            call_count(&count),
+            2,
+            "clear_identity_cache did not invalidate the bundle"
         );
     }
 
