@@ -1,8 +1,10 @@
 //! Secret resolution utilities.
 
-use anyhow::{Result, anyhow, bail};
+use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow, bail};
 
 use crate::child;
 
@@ -10,6 +12,8 @@ use crate::child;
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `try_wait` polling interval while a password command runs.
 const RESOLVE_POLL: Duration = Duration::from_millis(25);
+/// Grace for the stdout drain after the direct child exits.
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// Runs the given command (without a shell) and returns its trimmed stdout.
 ///
@@ -46,9 +50,9 @@ fn resolve_with_timeout(cmd: &[String], timeout: Duration) -> Result<String> {
         .spawn()
         .map_err(|e| anyhow!("failed to run {}: {}", cmd[0], e))?;
     let started = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() >= timeout => {
                 child::kill_process_group(&mut child);
                 let _ = child.wait();
@@ -57,14 +61,36 @@ fn resolve_with_timeout(cmd: &[String], timeout: Duration) -> Result<String> {
             Ok(None) => std::thread::sleep(RESOLVE_POLL),
             Err(err) => return Err(anyhow!("failed to wait for {}: {}", cmd[0], err)),
         }
+    };
+    // The direct child is reaped, but a background grandchild may still hold
+    // stdout open. Give the drain a short grace, then kill only the process
+    // group (never the possibly-reused leader pid).
+    let reader = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes).map(|_| bytes)
+        })
+    });
+    if let Some(reader) = &reader {
+        let deadline = Instant::now() + DRAIN_GRACE;
+        while !reader.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(RESOLVE_POLL);
+        }
+        if !reader.is_finished() {
+            child::kill_process_group_only(&child);
+        }
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| anyhow!("failed to read output of {}: {}", cmd[0], e))?;
-    if !output.status.success() {
+    let stdout = match reader {
+        Some(reader) => reader
+            .join()
+            .map_err(|_| anyhow!("the stdout reader thread panicked"))?
+            .map_err(|e| anyhow!("failed to read output of {}: {}", cmd[0], e))?,
+        None => Vec::new(),
+    };
+    if !status.success() {
         bail!("command exited with non‑zero status");
     }
-    let stdout = String::from_utf8(output.stdout)?;
+    let stdout = String::from_utf8(stdout)?;
     // Trim trailing CR/LF (both Windows and Unix line endings).
     let trimmed = stdout.trim_end_matches(&['\r', '\n'][..]).to_string();
     if trimmed.is_empty() {
@@ -132,6 +158,23 @@ mod tests {
         let out = resolve(&cmd).unwrap();
         unsafe { std::env::remove_var("KRANTZ_TEST_PASSWORD_SECRET") };
         assert_eq!(out, "UNSET", "the password command inherited a secret");
+    }
+
+    #[test]
+    fn password_command_exit_does_not_wait_for_a_pipe_holding_grandchild() {
+        let cmd = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "printf 'pw\\n'; ( sleep 30 ) & exit 0".to_string(),
+        ];
+        let started = std::time::Instant::now();
+        let out = resolve_with_timeout(&cmd, std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(out, "pw");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the grandchild held stdout: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! Logging initialization.
 //!
-//! `general.log_level` (validated by [`crate::config`]) is the fallback
-//! filter; `RUST_LOG` still overrides it, so the systemd unit's
-//! `Environment=RUST_LOG=info` is a working fallback.
+//! `general.log_level` (validated by [`crate::config`]) is the default
+//! filter. `RUST_LOG` overrides it only when set explicitly (the shipped
+//! systemd unit does not set it, so the config level governs).
 
 /// Initialize `env_logger` once with `level` as the default filter.
 ///

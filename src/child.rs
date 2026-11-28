@@ -43,6 +43,23 @@ pub fn remove_sensitive_env(cmd: &mut Command) {
     }
 }
 
+/// SIGKILL only the process group; never signal the (possibly reaped and
+/// reused) leader pid individually.
+#[cfg(unix)]
+pub fn kill_process_group_only(child: &Child) {
+    let pid = child.id();
+    if pid > 0 {
+        // SAFETY: `pid` is the group id of the spawned child; no memory is
+        // touched and no pid is signalled directly.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn kill_process_group_only(_child: &Child) {}
+
 /// SIGKILL the child's whole process group.
 ///
 /// The child is spawned with `process_group(0)`, so its pid is the group id.

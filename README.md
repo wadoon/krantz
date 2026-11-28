@@ -134,7 +134,9 @@ in `config.toml` controls the daemon's default filter, and setting
 sends `SIGHUP`; the daemon re-reads `config.toml` and `categories.md`
 atomically and keeps the previous version if either fails to load. The
 configuration, categories, LLM client, and notification backend are
-refreshed; existing IMAP sessions and the CalDAV client stay until restart.
+refreshed. IMAP sessions for accounts that still exist are kept; sessions for
+accounts removed by the reload are dropped. The CalDAV client stays until
+restart.
 
 ## Safety model
 
@@ -181,5 +183,11 @@ refreshed; existing IMAP sessions and the CalDAV client stay until restart.
   separate `0600` file only when `log_message_bodies = true`.
 - Queued items keep the subject and sender (for `review`) but never the body.
 - API keys are read from the environment variable named by
-  `llm.api_key_env` and sent only as a `Bearer` header; they are never logged,
-  printed by `check`, or inherited by command/notification children.
+  `llm.api_key_env` and sent only as a `Bearer` header; they are never logged
+  or printed by `check`. Command and notification-command children receive
+  only the strict allowlist, so they inherit no API-key variable.
+  `notify-send` and `password_cmd` keep the session environment they need
+  (D-Bus, keyring) and strip only `KRANTZ_*` names containing
+  KEY/TOKEN/SECRET/PASSWORD. A non-`KRANTZ_*` key name such as
+  `OPENAI_API_KEY` is therefore inherited by those two children; prefer a
+  `KRANTZ_*` name (as the example does) when that matters.

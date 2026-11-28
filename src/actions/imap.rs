@@ -286,7 +286,7 @@ pub fn undo(entry: &UndoEntry, mail: &mut dyn MailSource) -> Result<()> {
             uidvalidity,
             to,
         } => {
-            select_for_undo(mail, entry, folder, *uidvalidity, *uid)?;
+            select_for_undo(mail, entry, folder, *uidvalidity)?;
             mail.move_uid(*dest_uid, to)
                 .map_err(|err| {
                     if is_uid_not_found(&err) {
@@ -314,7 +314,7 @@ pub fn undo(entry: &UndoEntry, mail: &mut dyn MailSource) -> Result<()> {
             flag,
             add,
         } => {
-            select_for_undo(mail, entry, folder, *uidvalidity, *uid)?;
+            select_for_undo(mail, entry, folder, *uidvalidity)?;
             mail.store_flag(*uid, flag, *add).with_context(|| {
                 format!(
                     "undoing {} for uid {} in {folder:?}: storing flag {flag:?} (add = {add})",
@@ -333,7 +333,6 @@ fn select_for_undo(
     entry: &UndoEntry,
     folder: &str,
     expected_uidvalidity: u32,
-    uid: u32,
 ) -> Result<()> {
     let actual = mail
         .select(folder)
@@ -341,7 +340,7 @@ fn select_for_undo(
     if actual != expected_uidvalidity {
         anyhow::bail!(
             "mailbox was reset: {folder:?} UIDVALIDITY changed from {expected_uidvalidity} to \
-             {actual}; refusing to undo {} for uid {uid}",
+             {actual}; refusing to undo {}",
             entry.action
         );
     }

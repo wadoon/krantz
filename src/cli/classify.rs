@@ -8,6 +8,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 
 use crate::actions;
 use crate::categories::CategorySet;
@@ -65,9 +66,26 @@ fn load_inputs(paths: &Paths) -> Result<(Config, CategorySet)> {
 fn policy_ctx(cfg: &Config, state: Option<&State>) -> PolicyCtx {
     PolicyCtx {
         paused: state.is_some_and(|state| state.paused),
-        actions_this_hour: state.map_or(0, |state| state.counters.actions_this_hour),
+        actions_this_hour: rolled_actions_this_hour(state, Utc::now()),
         max_actions_per_hour: cfg.limits.max_actions_per_hour,
         burst_tripped: false,
+    }
+}
+
+/// The daemon's hourly-counter roll, applied before `classify` reads the
+/// count: a stale hour means the budget is already fresh.
+fn rolled_actions_this_hour(state: Option<&State>, now: DateTime<Utc>) -> u32 {
+    let Some(state) = state else {
+        return 0;
+    };
+    let hour = |t: DateTime<Utc>| t.format("%Y%m%d%H").to_string();
+    let started = DateTime::parse_from_rfc3339(&state.counters.hour_started)
+        .ok()
+        .map(|t| t.with_timezone(&Utc));
+    if started.is_none_or(|t| hour(t) != hour(now)) {
+        0
+    } else {
+        state.counters.actions_this_hour
     }
 }
 
@@ -438,6 +456,25 @@ Fallback.
                 mode: Mode::Queue,
             }],
             "the shared force-queue helper must apply to classify"
+        );
+    }
+
+    #[test]
+    fn stale_hourly_counter_is_rolled_before_the_plan() {
+        use crate::store::state::Counters;
+
+        let state = State {
+            counters: Counters {
+                hour_started: "2020-01-01T00:00:00Z".into(),
+                actions_this_hour: 99,
+                paused_until: None,
+            },
+            ..State::default()
+        };
+        assert_eq!(
+            policy_ctx(&cfg(), Some(&state)).actions_this_hour,
+            0,
+            "a stale hour must not make classify stricter than the daemon"
         );
     }
 

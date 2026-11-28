@@ -27,7 +27,7 @@ use crate::imapx::caps::Capabilities;
 /// stream over the same TCP type.
 type TlsSession = imap::Session<TlsStream<TcpStream>>;
 
-/// Bound on one TCP address attempt (implicit TLS).
+/// Total bound across every resolved address for the implicit-TLS connect.
 const IMAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound on every read/write on the IMAP stream.
 const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(60);

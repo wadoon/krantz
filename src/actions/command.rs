@@ -154,7 +154,8 @@ pub fn run(cfg: &CommandConfig, payload: &Payload) -> Result<CommandOutput> {
         std::thread::sleep(POLL_INTERVAL);
     }
     if !(stdout_reader.is_finished() && stderr_reader.is_finished()) {
-        child::kill_process_group(&mut child);
+        // The direct child was reaped already: signal only its process group.
+        child::kill_process_group_only(&child);
     }
     let stdout = read_output(stdout_reader, "stdout")?;
     let stderr = read_output(stderr_reader, "stderr")?;
