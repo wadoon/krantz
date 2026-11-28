@@ -14,7 +14,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -33,17 +33,20 @@ const PASSWORD_TIMEOUT: Duration = Duration::from_secs(10);
 const VERSION_CAP: usize = 64 * 1024;
 const LIST_CAP: usize = 4 * 1024 * 1024;
 const CERT_CAP: usize = 4 * 1024 * 1024;
+const DETAIL_CAP: usize = 1024 * 1024;
 const PASSWORD_CAP: usize = 64 * 1024;
 /// OpenSSL writes to `-out`, so its stdout is normally empty.
 const WRITE_CAP: usize = 64 * 1024;
+/// An explicit CA file is read into memory; refuse anything larger.
+const CA_FILE_CAP: usize = 1024 * 1024;
+/// Limit the signer bundle derived from NSS trust flags.
+const MAX_TRUSTED_CERTS: usize = 64;
+const MAX_BUNDLE_BYTES: usize = 1024 * 1024;
 
 const P12_FILE: &str = "identity.p12";
 const PEM_FILE: &str = "identity.pem";
 const DB_PASSWORD_FILE: &str = "db.pass";
 const P12_PASSWORD_FILE: &str = "p12.pass";
-
-/// The trust-flag alphabet accepted in a `certutil -L` trust column.
-const TRUST_FLAGS: &[u8] = b"pPcCTuAw";
 
 /// One resolved S/MIME identity: the NSS nickname and its PEM certificate.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,25 +55,14 @@ pub struct NssIdentity {
     pub cert_pem: Vec<u8>,
 }
 
-/// One row of `certutil -L`: nickname, optional subject email, S/MIME trust.
+/// One row of `certutil -L`: the raw nickname and the S/MIME trust column.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CertEntry {
     nickname: String,
-    email: Option<String>,
     smime_trust: String,
 }
 
 impl CertEntry {
-    /// The configured identity matches the exact nickname or the certificate
-    /// email (email comparison is ASCII-case-insensitive).
-    fn matches(&self, identity: &str) -> bool {
-        self.nickname == identity
-            || self
-                .email
-                .as_deref()
-                .is_some_and(|email| email.eq_ignore_ascii_case(identity))
-    }
-
     /// The S/MIME trust column carries `C` (trusted CA) or `c` (valid CA).
     fn smime_trusted(&self) -> bool {
         self.smime_trust
@@ -79,41 +71,58 @@ impl CertEntry {
     }
 }
 
-/// Check that `certutil` and `pk12util` are installed and runnable.
+/// Probe that `certutil` and `pk12util` are installed and runnable.
+///
+/// `certutil -H` exits 1 and `pk12util -H` exits 2 on a healthy install, and
+/// both print their usage to stderr, so any exit status counts as "present".
+/// Only a spawn failure (or a signal/timeout) is an error. The returned
+/// summary carries each tool's first usage line, which is what `-H` prints.
 pub fn tool_version(cfg: &SmimeConfig) -> Result<String> {
-    let certutil = run_tool(
-        &cfg.certutil,
-        &[OsString::from("-H")],
-        b"",
-        VERSION_TIMEOUT,
-        VERSION_CAP,
-        "report its version",
-    )?;
-    let pk12util = run_tool(
-        &cfg.pk12util,
-        &[OsString::from("-H")],
-        b"",
-        VERSION_TIMEOUT,
-        VERSION_CAP,
-        "report its version",
-    )?;
-    Ok(format!(
-        "certutil: {}\npk12util: {}",
-        first_line(&certutil),
-        first_line(&pk12util)
-    ))
+    let certutil = probe_tool(&cfg.certutil)?;
+    let pk12util = probe_tool(&cfg.pk12util)?;
+    Ok(format!("certutil: {certutil}\npk12util: {pk12util}"))
+}
+
+fn probe_tool(program: &str) -> Result<String> {
+    let mut cmd = Command::new(program);
+    cmd.arg("-H");
+    child::remove_sensitive_env(&mut cmd);
+    let output = bounded::run(&mut cmd, b"", VERSION_TIMEOUT, VERSION_CAP)
+        .with_context(|| format!("running {program} to probe NSS tool availability"))?;
+    // `-H` is a usage dump, not a success/failure command.
+    Ok(first_non_empty_line(&output.stdout)
+        .or_else(|| first_non_empty_line(output.stderr.as_bytes()))
+        .unwrap_or_else(|| format!("probe exited with status {}", output.status.unwrap_or(-1))))
 }
 
 /// Resolve the configured identity to exactly one certificate in `nss_db`.
+///
+/// `certutil -L` lists nicknames only, so matching by email requires a detail
+/// call per candidate nickname. Nicknames are kept byte-for-byte as listed and
+/// are the only value passed to `-n`.
 pub fn resolve_identity(cfg: &SmimeConfig) -> Result<NssIdentity> {
     if cfg.identity.trim().is_empty() {
         bail!("the configured S/MIME identity is empty");
     }
     let entries = list_certs(cfg)?;
-    let matches: Vec<&CertEntry> = entries
-        .iter()
-        .filter(|entry| entry.matches(&cfg.identity))
-        .collect();
+    let mut matches: Vec<&CertEntry> = Vec::new();
+    for entry in &entries {
+        if entry.nickname == cfg.identity {
+            matches.push(entry);
+        } else if matches.len() < 2 {
+            let email = cert_email(cfg, &entry.nickname)?;
+            if email
+                .as_deref()
+                .is_some_and(|email| email.eq_ignore_ascii_case(&cfg.identity))
+            {
+                matches.push(entry);
+            }
+        }
+        // Two matches are already ambiguous; no need to inspect the rest.
+        if matches.len() >= 2 {
+            break;
+        }
+    }
     match matches.as_slice() {
         [] => bail!(
             "no certificate in the NSS database matches the configured S/MIME identity {:?}",
@@ -134,10 +143,29 @@ pub fn resolve_identity(cfg: &SmimeConfig) -> Result<NssIdentity> {
     }
 }
 
+fn cert_email(cfg: &SmimeConfig, nickname: &str) -> Result<Option<String>> {
+    let detail = run_tool(
+        &cfg.certutil,
+        &[
+            OsString::from("-L"),
+            OsString::from("-d"),
+            db_arg(cfg),
+            OsString::from("-n"),
+            OsString::from(nickname),
+        ],
+        b"",
+        tool_timeout(cfg),
+        DETAIL_CAP,
+        "read an S/MIME certificate subject",
+    )?;
+    Ok(subject_email(&String::from_utf8_lossy(&detail)))
+}
+
 /// Export the identity's key and certificate as a combined PEM file in `dir`.
 ///
 /// The caller owns `dir` (a `TempDir`) and drops it after the OpenSSL call.
-/// The two password files are removed before returning; a failure removes
+/// `identity.p12` is an intermediate and is removed once `identity.pem`
+/// exists; the two password files never outlive the call. A failure removes
 /// every partial output as well.
 pub fn export_identity_pem(cfg: &SmimeConfig, id: &NssIdentity, dir: &Path) -> Result<PathBuf> {
     let p12_path = dir.join(P12_FILE);
@@ -154,11 +182,12 @@ pub fn export_identity_pem(cfg: &SmimeConfig, id: &NssIdentity, dir: &Path) -> R
         &p12_password_path,
     );
 
-    // Never leave a password file behind, even on the success path.
+    // The PEM has everything OpenSSL needs; remove the intermediate PKCS#12
+    // on success as well. Password files never outlive the call.
+    let _ = fs::remove_file(&p12_path);
     let _ = fs::remove_file(&db_password_path);
     let _ = fs::remove_file(&p12_password_path);
     if result.is_err() {
-        let _ = fs::remove_file(&p12_path);
         let _ = fs::remove_file(&pem_path);
     }
     result
@@ -181,17 +210,20 @@ fn export_identity_inner(
         db_arg(cfg),
     ];
     if let Some(password) = resolve_db_password(cfg)? {
-        write_private(db_password_path, password.as_bytes())?;
+        create_private(db_password_path, password.as_bytes())?;
         pk12_args.push(OsString::from("-k"));
         pk12_args.push(db_password_path.as_os_str().to_os_string());
     }
 
     // A fresh password for the transient PKCS#12, never reused.
     let p12_password = hex::encode(rand::random::<[u8; 16]>());
-    write_private(p12_password_path, p12_password.as_bytes())?;
+    create_private(p12_password_path, p12_password.as_bytes())?;
     pk12_args.push(OsString::from("-w"));
     pk12_args.push(p12_password_path.as_os_str().to_os_string());
 
+    // Pre-create both tool outputs so they are 0600 from their first byte;
+    // pk12util and openssl truncate an existing file in place.
+    create_private(p12_path, b"")?;
     run_tool(
         &cfg.pk12util,
         &pk12_args,
@@ -214,6 +246,7 @@ fn export_identity_inner(
         OsString::from("-out"),
         pem_path.as_os_str().to_os_string(),
     ];
+    create_private(pem_path, b"")?;
     run_tool(
         &cfg.openssl,
         &openssl_args,
@@ -229,24 +262,40 @@ fn export_identity_inner(
 
 /// Return a PEM bundle of trusted signer certificates, or `None` if none.
 ///
-/// `trusted_ca_file` wins when set; otherwise the S/MIME trust column of
-/// `certutil -L` decides which certificates to export.
+/// `trusted_ca_file` wins when set; an empty (whitespace-only) file means no
+/// bundle. Otherwise the S/MIME trust column of `certutil -L` decides which
+/// certificates to export, bounded by count and total size.
 pub fn trusted_ca_bundle(cfg: &SmimeConfig) -> Result<Option<Vec<u8>>> {
     if !cfg.trusted_ca_file.trim().is_empty() {
         let path = expand_path(&cfg.trusted_ca_file);
-        let bytes = fs::read(&path)
-            .with_context(|| format!("reading the S/MIME trusted CA file {}", path.display()))?;
+        let bytes = read_capped(&path, CA_FILE_CAP, "S/MIME trusted CA file")?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(None);
+        }
         return Ok(Some(bytes));
     }
 
     let entries = list_certs(cfg)?;
     let mut seen = BTreeSet::new();
-    let mut bundle = Vec::new();
+    let mut trusted: Vec<&CertEntry> = Vec::new();
     for entry in entries.iter().filter(|entry| entry.smime_trusted()) {
-        if !seen.insert(entry.nickname.clone()) {
-            continue;
+        if seen.insert(entry.nickname.clone()) {
+            trusted.push(entry);
         }
+    }
+    if trusted.len() > MAX_TRUSTED_CERTS {
+        bail!(
+            "refusing to export {} trusted S/MIME certificates; the limit is {MAX_TRUSTED_CERTS}",
+            trusted.len()
+        );
+    }
+
+    let mut bundle = Vec::new();
+    for entry in trusted {
         let pem = export_cert_pem(cfg, &entry.nickname)?;
+        if bundle.len() + pem.len() > MAX_BUNDLE_BYTES {
+            bail!("the trusted S/MIME CA bundle exceeds {MAX_BUNDLE_BYTES} bytes");
+        }
         bundle.extend_from_slice(&pem);
         if !pem.ends_with(b"\n") {
             bundle.push(b'\n');
@@ -257,6 +306,20 @@ pub fn trusted_ca_bundle(cfg: &SmimeConfig) -> Result<Option<Vec<u8>>> {
     } else {
         Ok(Some(bundle))
     }
+}
+
+/// Read at most `cap` bytes; a larger file is an error, not a truncation.
+fn read_capped(path: &Path, cap: usize, what: &str) -> Result<Vec<u8>> {
+    let file =
+        fs::File::open(path).with_context(|| format!("reading the {what} {}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(cap as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading the {what} {}", path.display()))?;
+    if bytes.len() > cap {
+        bail!("the {what} {} exceeds the {cap}-byte limit", path.display());
+    }
+    Ok(bytes)
 }
 
 /// Expand a leading `~/` (or a bare `~`) against `HOME`; other paths pass
@@ -337,8 +400,8 @@ fn export_cert_pem(cfg: &SmimeConfig, nickname: &str) -> Result<Vec<u8>> {
 /// Parse a `certutil -L` listing.
 ///
 /// Real output is a header followed by `nickname <spaces> ssl,smime,jar`
-/// rows; some NSS wrappers append a parenthesised or angle-bracketed subject
-/// email. That email is stripped from the nickname so both can be matched.
+/// rows. The nickname is kept exactly as listed (including spaces and any
+/// email-like suffix) because it is the `-n` argument.
 fn parse_cert_listing(text: &str) -> Vec<CertEntry> {
     let mut entries = Vec::new();
     for line in text.lines() {
@@ -349,57 +412,67 @@ fn parse_cert_listing(text: &str) -> Vec<CertEntry> {
         let Some(trust_start) = line.rfind(char::is_whitespace) else {
             continue;
         };
-        let Ok(smime_trust) = parse_trust(line[trust_start..].trim()) else {
+        let Some(smime_trust) = parse_trust(line[trust_start..].trim()) else {
             continue;
         };
-        let nickname_field = line[..trust_start].trim_end();
-        if nickname_field.is_empty() || nickname_field.starts_with("Certificate Nickname") {
-            continue;
-        }
-        let (nickname, email) = split_nickname_and_email(nickname_field);
-        if nickname.is_empty() {
+        let nickname = line[..trust_start].trim_end();
+        if nickname.is_empty() || nickname.starts_with("Certificate Nickname") {
             continue;
         }
         entries.push(CertEntry {
-            nickname,
-            email,
+            nickname: nickname.to_owned(),
             smime_trust,
         });
     }
     entries
 }
 
-/// Accept `ssl,smime,jar`; return the S/MIME column. The header's
-/// `SSL,S/MIME,JAR/XPI` is rejected by the flag alphabet.
-fn parse_trust(field: &str) -> std::result::Result<String, ()> {
+/// Accept `ssl,smime,jar`; return the S/MIME column.
+///
+/// Any ASCII letters are accepted per column so an unusual but structurally
+/// valid trust flag is not silently dropped; only the header and malformed
+/// tokens (wrong comma count, non-letters, e.g. `JAR/XPI`) fail.
+fn parse_trust(field: &str) -> Option<String> {
     let columns: Vec<&str> = field.split(',').collect();
-    if columns.len() != 3 {
-        return Err(());
+    if columns.len() != 3
+        || !columns
+            .iter()
+            .all(|column| column.bytes().all(|byte| byte.is_ascii_alphabetic()))
+    {
+        return None;
     }
-    for column in &columns {
-        if column.len() > 4 || !column.bytes().all(|byte| TRUST_FLAGS.contains(&byte)) {
-            return Err(());
-        }
-    }
-    Ok(columns[1].to_owned())
+    Some(columns[1].to_owned())
 }
 
-fn split_nickname_and_email(field: &str) -> (String, Option<String>) {
-    let field = field.trim();
-    for (open, close) in [('(', ')'), ('<', '>')] {
-        if !field.ends_with(close) {
-            continue;
-        }
-        let Some(start) = field.rfind(open) else {
-            continue;
-        };
-        let inner = &field[start + 1..field.len() - 1];
-        let before = field[..start].trim_end();
-        if !before.is_empty() && inner.contains('@') && !inner.chars().any(char::is_whitespace) {
-            return (before.to_owned(), Some(inner.to_owned()));
+/// Extract the email from a `certutil -L -n <nick>` detail dump.
+///
+/// NSS prints `Subject: "CN=...,E=user@example.org,..."` and folds long
+/// subjects with an indented continuation line. A subject without an email
+/// attribute yields `None`.
+fn subject_email(detail: &str) -> Option<String> {
+    let start = detail.find("Subject:")?;
+    let rest = detail[start + "Subject:".len()..].trim_start();
+    let rest = rest.strip_prefix('"').unwrap_or(rest);
+    let end = rest
+        .find('"')
+        .or_else(|| rest.find('\n'))
+        .unwrap_or(rest.len());
+    let subject = &rest[..end];
+    // Unfold NSS continuation lines: indentation is not part of the value.
+    let flattened: String = subject.lines().map(str::trim).collect();
+    for key in ["E=", "emailAddress=", "EMAIL="] {
+        if let Some(position) = flattened.find(key) {
+            let value = &flattened[position + key.len()..];
+            let email = value
+                .split(|c: char| c == ',' || c == '"' || c.is_whitespace())
+                .next()
+                .unwrap_or_default();
+            if email.contains('@') {
+                return Some(email.to_owned());
+            }
         }
     }
-    (field.to_owned(), None)
+    None
 }
 
 fn db_arg(cfg: &SmimeConfig) -> OsString {
@@ -438,19 +511,18 @@ fn run_tool(
     Ok(output.stdout)
 }
 
-fn first_line(bytes: &[u8]) -> String {
+fn first_non_empty_line(bytes: &[u8]) -> Option<String> {
     String::from_utf8_lossy(bytes)
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .unwrap_or("ok")
-        .to_owned()
+        .map(str::to_owned)
 }
 
-/// Create or truncate a transient file with mode `0600`.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Create a new transient file with mode `0600`; refuses to overwrite.
+fn create_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -482,10 +554,23 @@ fn set_private(path: &Path) -> Result<()> {
 mod tests {
     use std::fs;
     use std::path::Path;
+    use std::sync::{Mutex, MutexGuard};
 
     use crate::config::SmimeConfig;
 
     use super::*;
+
+    /// Serializes tests that write executable fake tools: a `fork` in a
+    /// parallel test can inherit a writable script descriptor and make the
+    /// next `exec` fail with `ETXTBSY`. Holding this lock across each test
+    /// keeps script creation and tool spawning from overlapping.
+    static FAKE_TOOL_LOCK: Mutex<()> = Mutex::new(());
+
+    fn fake_tool_lock() -> MutexGuard<'static, ()> {
+        FAKE_TOOL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     fn script(dir: &Path, name: &str, body: &str) -> String {
         let path = dir.join(name);
@@ -520,13 +605,38 @@ mod tests {
         fs::metadata(path).expect("metadata").permissions().mode() & 0o777
     }
 
+    const NICK_WITH_EMAIL_SUFFIX: &str = "Alice Smith (alice@example.org)";
+
+    /// Models stock NSS: `-H` exits 1 with usage on stderr, `-L` lists
+    /// nicknames only, `-L -n` prints a subject, and `-a -n` honors `-n`.
     const CERTUTIL_WITH_EMAIL: &str = r#"
-for arg in "$@"; do
-  if [ "$arg" = "-a" ]; then
-    printf '%s\n' '-----BEGIN CERTIFICATE-----' 'ALICE-CERT' '-----END CERTIFICATE-----'
-    exit 0
-  fi
+if [ "$1" = "-H" ]; then
+  printf '%s\n' 'Usage: certutil [options]' >&2
+  exit 1
+fi
+has_a=0
+has_n=0
+nick=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -a) has_a=1 ;;
+    -n) shift; nick="$1"; has_n=1 ;;
+  esac
+  shift
 done
+if [ "$has_a" -eq 1 ]; then
+  [ "$nick" = "Alice Smith (alice@example.org)" ] || exit 5
+  printf '%s\n' '-----BEGIN CERTIFICATE-----' 'ALICE-CERT' '-----END CERTIFICATE-----'
+  exit 0
+fi
+if [ "$has_n" -eq 1 ]; then
+  [ "$nick" = "Alice Smith (alice@example.org)" ] || exit 6
+  printf '%s\n' \
+    'Certificate:' \
+    '    Subject: "CN=Alice Smith,SN=Smith,E=alice@example' \
+    '        .org,O=Example"'
+  exit 0
+fi
 cat <<'LIST'
 Certificate Nickname                                         Trust Attributes
                                                              SSL,S/MIME,JAR/XPI
@@ -537,12 +647,13 @@ LIST
 
     #[test]
     fn identity_resolves_by_email() {
+        let _fake_tool_lock = fake_tool_lock();
         let dir = tempfile::tempdir().expect("temp dir");
         let mut cfg = base_cfg(dir.path());
         cfg.certutil = script(dir.path(), "certutil", CERTUTIL_WITH_EMAIL);
 
         let id = resolve_identity(&cfg).expect("identity should resolve");
-        assert_eq!(id.nickname, "Alice Smith");
+        assert_eq!(id.nickname, NICK_WITH_EMAIL_SUFFIX);
         assert!(
             String::from_utf8_lossy(&id.cert_pem).contains("ALICE-CERT"),
             "certificate PEM was not exported: {:?}",
@@ -551,19 +662,45 @@ LIST
     }
 
     #[test]
+    fn nickname_email_suffix_is_passed_to_n_unchanged() {
+        let _fake_tool_lock = fake_tool_lock();
+        // The fake certutil exits non-zero for any `-n` value other than the
+        // raw listed nickname, including a stripped `Alice Smith`.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut cfg = base_cfg(dir.path());
+        cfg.certutil = script(dir.path(), "certutil", CERTUTIL_WITH_EMAIL);
+
+        let id = resolve_identity(&cfg).expect("the raw nickname must reach -n");
+        assert_eq!(id.nickname, NICK_WITH_EMAIL_SUFFIX);
+    }
+
+    #[test]
     fn ambiguous_identity_is_an_error() {
+        let _fake_tool_lock = fake_tool_lock();
         let dir = tempfile::tempdir().expect("temp dir");
         let mut cfg = base_cfg(dir.path());
         cfg.certutil = script(
             dir.path(),
             "certutil",
             r#"
-for arg in "$@"; do
-  if [ "$arg" = "-a" ]; then
-    printf '%s\n' '-----BEGIN CERTIFICATE-----' 'NOPE' '-----END CERTIFICATE-----'
-    exit 0
-  fi
+if [ "$1" = "-H" ]; then exit 1; fi
+has_a=0
+has_n=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -a) has_a=1 ;;
+    -n) shift; has_n=1 ;;
+  esac
+  shift
 done
+if [ "$has_a" -eq 1 ]; then
+  printf '%s\n' '-----BEGIN CERTIFICATE-----' 'NOPE' '-----END CERTIFICATE-----'
+  exit 0
+fi
+if [ "$has_n" -eq 1 ]; then
+  printf '%s\n' '    Subject: "CN=Someone,E=alice@example.org"'
+  exit 0
+fi
 cat <<'LIST'
 Certificate Nickname                                         Trust Attributes
                                                              SSL,S/MIME,JAR/XPI
@@ -583,12 +720,25 @@ LIST
 
     #[test]
     fn missing_identity_is_an_error() {
+        let _fake_tool_lock = fake_tool_lock();
         let dir = tempfile::tempdir().expect("temp dir");
         let mut cfg = base_cfg(dir.path());
         cfg.certutil = script(
             dir.path(),
             "certutil",
             r#"
+if [ "$1" = "-H" ]; then exit 1; fi
+has_n=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -n) shift; has_n=1 ;;
+  esac
+  shift
+done
+if [ "$has_n" -eq 1 ]; then
+  printf '%s\n' '    Subject: "CN=Bob Jones,E=bob@example.org"'
+  exit 0
+fi
 cat <<'LIST'
 Certificate Nickname                                         Trust Attributes
                                                              SSL,S/MIME,JAR/XPI
@@ -607,6 +757,7 @@ LIST
 
     #[test]
     fn export_writes_0600_and_cleans_up() {
+        let _fake_tool_lock = fake_tool_lock();
         let scripts = tempfile::tempdir().expect("script dir");
         let out = tempfile::tempdir().expect("output dir");
 
@@ -680,10 +831,9 @@ printf '%s\n' '-----BEGIN PRIVATE KEY-----' 'KEY-DATA' '-----END PRIVATE KEY----
 
         assert_eq!(pem, out.path().join("identity.pem"));
         assert_eq!(mode_of(&pem), 0o600, "identity.pem must be 0600");
-        assert_eq!(
-            mode_of(&out.path().join("identity.p12")),
-            0o600,
-            "identity.p12 must be 0600"
+        assert!(
+            !out.path().join("identity.p12").exists(),
+            "the intermediate PKCS#12 must be removed"
         );
         assert!(!out.path().join("db.pass").exists(), "db.pass leaked");
         assert!(!out.path().join("p12.pass").exists(), "p12.pass leaked");
@@ -699,6 +849,7 @@ printf '%s\n' '-----BEGIN PRIVATE KEY-----' 'KEY-DATA' '-----END PRIVATE KEY----
 
     #[test]
     fn export_without_db_password_omits_password_file() {
+        let _fake_tool_lock = fake_tool_lock();
         let scripts = tempfile::tempdir().expect("script dir");
         let out = tempfile::tempdir().expect("output dir");
         let pk12util = script(
@@ -747,6 +898,7 @@ printf 'PEM' > "$out"
 
     #[test]
     fn export_failure_removes_partial_files_and_never_prints_the_password() {
+        let _fake_tool_lock = fake_tool_lock();
         let scripts = tempfile::tempdir().expect("script dir");
         let out = tempfile::tempdir().expect("output dir");
         let password = script(scripts.path(), "password", "printf 'dbsecret\\n'");
@@ -798,6 +950,7 @@ printf 'PKCS12-DATA' > "$out"
 
     #[test]
     fn trusted_bundle_exports_c_and_c_certs() {
+        let _fake_tool_lock = fake_tool_lock();
         let dir = tempfile::tempdir().expect("temp dir");
         let mut cfg = base_cfg(dir.path());
         cfg.certutil = script(
@@ -846,6 +999,7 @@ LIST
 
     #[test]
     fn no_trusted_certs_returns_none() {
+        let _fake_tool_lock = fake_tool_lock();
         let dir = tempfile::tempdir().expect("temp dir");
         let mut cfg = base_cfg(dir.path());
         cfg.certutil = script(
@@ -870,6 +1024,7 @@ LIST
 
     #[test]
     fn trusted_ca_file_overrides_nss() {
+        let _fake_tool_lock = fake_tool_lock();
         let dir = tempfile::tempdir().expect("temp dir");
         let bundle_path = dir.path().join("ca.pem");
         fs::write(&bundle_path, "-----BEGIN CERTIFICATE-----\nFILE-CA\n").expect("write bundle");
@@ -884,38 +1039,48 @@ LIST
     }
 
     #[test]
-    fn tool_version_reports_both_tools() {
+    fn tool_version_accepts_the_real_nonzero_help_exits() {
+        let _fake_tool_lock = fake_tool_lock();
+        // Stock NSS: certutil -H exits 1, pk12util -H exits 2, usage on stderr.
         let dir = tempfile::tempdir().expect("temp dir");
         let mut cfg = base_cfg(dir.path());
         cfg.certutil = script(
             dir.path(),
             "certutil",
             r#"
-case "$1" in
-  -H) printf 'certutil 3.98\n'; exit 0 ;;
-esac
-exit 1
+if [ "$1" = "-H" ]; then
+  printf '%s\n' 'certutil usage line' >&2
+  exit 1
+fi
+exit 9
 "#,
         );
         cfg.pk12util = script(
             dir.path(),
             "pk12util",
             r#"
-case "$1" in
-  -H) printf 'pk12util 3.98\n'; exit 0 ;;
-esac
-exit 1
+if [ "$1" = "-H" ]; then
+  printf '%s\n' 'pk12util usage line' >&2
+  exit 2
+fi
+exit 9
 "#,
         );
 
-        let version = tool_version(&cfg).expect("both fake tools answer");
-        assert!(version.contains("certutil"), "{version}");
-        assert!(version.contains("pk12util"), "{version}");
-        assert!(version.contains("3.98"), "{version}");
+        let version = tool_version(&cfg).expect("nonzero -H exits mean the tools are present");
+        assert!(
+            version.contains("certutil: certutil usage line"),
+            "{version}"
+        );
+        assert!(
+            version.contains("pk12util: pk12util usage line"),
+            "{version}"
+        );
     }
 
     #[test]
     fn tool_version_names_a_missing_tool() {
+        let _fake_tool_lock = fake_tool_lock();
         let dir = tempfile::tempdir().expect("temp dir");
         let mut cfg = base_cfg(dir.path());
         cfg.certutil = dir
@@ -933,7 +1098,152 @@ exit 1
     }
 
     #[test]
+    fn listing_keeps_raw_nicknames_and_accepts_unusual_trust_flags() {
+        let _fake_tool_lock = fake_tool_lock();
+        let entries = parse_cert_listing(
+            "Certificate Nickname                                         Trust Attributes\n\
+             \x20                                                            SSL,S/MIME,JAR/XPI\n\
+             \n\
+             Odd (odd@example.org)                                        Z,Z,Z\n\
+             Banjo                                                        Aa,Bb,Cc\n\
+             Broken                                                       A/B,C,D\n\
+             NoTrustToken\n",
+        );
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].nickname, "Odd (odd@example.org)");
+        assert_eq!(entries[0].smime_trust, "Z");
+        // Parsing accepts the flag; only C/c grants trust.
+        assert!(!entries[0].smime_trusted());
+        assert_eq!(entries[1].nickname, "Banjo");
+        assert_eq!(entries[1].smime_trust, "Bb");
+    }
+
+    #[test]
+    fn subject_email_unfolds_the_nss_subject() {
+        let _fake_tool_lock = fake_tool_lock();
+        let detail = "Certificate:\n\
+                      \x20   Subject: \"CN=Alice Smith,SN=Smith,E=alice@example\n\
+                      \x20       .org,O=Example\"\n\
+                      \x20   Subject Public Key Info:\n";
+        assert_eq!(subject_email(detail).as_deref(), Some("alice@example.org"));
+
+        // Verbatim shape of an NSS detail dump for a real KIT certificate:
+        // the subject wraps mid-address and even contains escaped quotes.
+        let real = "Certificate:\n\
+                    \x20   Subject: \"CN=Alexander Weigl,givenName=Alexander,SN=Weigl,E=alexander\n\
+                    \x20       .weigl@kit.edu,OID.2.5.4.97=\"GOVDE+BW\",O=Karlsruher Institut f..r\n\
+                    \x20        Technologie,ST=Baden-W..rttemberg,C=DE\"\n\
+                    \x20   Subject Public Key Info:\n";
+        assert_eq!(
+            subject_email(real).as_deref(),
+            Some("alexander.weigl@kit.edu")
+        );
+
+        assert_eq!(subject_email("    Subject: \"CN=No Email\""), None);
+        assert_eq!(subject_email("no subject here"), None);
+    }
+
+    #[test]
+    fn empty_trusted_ca_file_returns_none() {
+        let _fake_tool_lock = fake_tool_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("ca.pem");
+        fs::write(&path, "  \n\t\n").expect("write empty bundle");
+        let mut cfg = base_cfg(dir.path());
+        cfg.trusted_ca_file = path.to_string_lossy().into_owned();
+        cfg.certutil = "/nonexistent/certutil".to_owned();
+
+        assert_eq!(
+            trusted_ca_bundle(&cfg).expect("empty file is not an error"),
+            None
+        );
+    }
+
+    #[test]
+    fn oversized_trusted_ca_file_is_an_error() {
+        let _fake_tool_lock = fake_tool_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("ca.pem");
+        fs::write(&path, vec![b'x'; CA_FILE_CAP + 1]).expect("write oversized bundle");
+        let mut cfg = base_cfg(dir.path());
+        cfg.trusted_ca_file = path.to_string_lossy().into_owned();
+        cfg.certutil = "/nonexistent/certutil".to_owned();
+
+        let err = trusted_ca_bundle(&cfg)
+            .expect_err("an oversized CA file must be refused")
+            .to_string();
+        assert!(err.contains("exceeds"), "error: {err}");
+    }
+
+    #[test]
+    fn trusted_bundle_caps_the_certificate_count() {
+        let _fake_tool_lock = fake_tool_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut cfg = base_cfg(dir.path());
+        cfg.certutil = script(
+            dir.path(),
+            "certutil",
+            r#"
+if [ "$1" = "-H" ]; then exit 1; fi
+has_a=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -a) has_a=1 ;;
+  esac
+  shift
+done
+if [ "$has_a" -eq 1 ]; then
+  printf '%s\n' '-----BEGIN CERTIFICATE-----' 'CA' '-----END CERTIFICATE-----'
+  exit 0
+fi
+i=0
+while [ "$i" -lt 65 ]; do
+  printf 'CA %s   C,C,C\n' "$i"
+  i=$((i + 1))
+done
+"#,
+        );
+
+        let err = trusted_ca_bundle(&cfg)
+            .expect_err("65 trusted certificates exceed the cap")
+            .to_string();
+        assert!(err.contains("64"), "error: {err}");
+    }
+
+    #[test]
+    fn trusted_bundle_caps_the_total_size() {
+        let _fake_tool_lock = fake_tool_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut cfg = base_cfg(dir.path());
+        cfg.certutil = script(
+            dir.path(),
+            "certutil",
+            r#"
+if [ "$1" = "-H" ]; then exit 1; fi
+has_a=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -a) has_a=1 ;;
+  esac
+  shift
+done
+if [ "$has_a" -eq 1 ]; then
+  /usr/bin/head -c 1048577 /dev/zero
+  exit 0
+fi
+printf 'Big CA   C,C,C\n'
+"#,
+        );
+
+        let err = trusted_ca_bundle(&cfg)
+            .expect_err("a bundle over 1 MiB must be refused")
+            .to_string();
+        assert!(err.contains("exceeds"), "error: {err}");
+    }
+
+    #[test]
     fn expand_path_expands_home_and_passes_absolute_paths_through() {
+        let _fake_tool_lock = fake_tool_lock();
         let Some(home) = std::env::var_os("HOME") else {
             return;
         };
