@@ -1,0 +1,57 @@
+# Krantz example configuration (spec §6).
+#
+# Copy to $XDG_CONFIG_HOME/krantz/config.toml, replace the placeholder hosts
+# and secret-tool lookups, then run `krantz check`. Passwords are never
+# stored here: `password_cmd` is an argv array (no shell) whose trimmed
+# stdout is the secret.
+
+[general]
+timezone = "Europe/Berlin"
+dry_run = false
+log_level = "info"                 # debug | info | warn | error
+log_message_bodies = false         # opt-in, separate 0600 file
+poll_interval_seconds = 60
+
+[llm]
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen2.5:7b-instruct"
+api_key_env = "KRANTZ_API_KEY"     # empty allowed for local endpoints
+timeout_seconds = 60
+max_input_chars = 6000
+max_response_bytes = 65536
+temperature = 0.0
+fallback_models = []
+send_body = true
+
+[account.work]
+host = "imap.example.org"
+port = 993
+tls = "implicit"                   # implicit | starttls
+username = "me@example.org"
+password_cmd = ["secret-tool", "lookup", "service", "krantz", "account", "work"]
+watch = ["INBOX", "INBOX/Newsletters"]
+trash_folder = "Trash"
+max_message_bytes = 1048576
+
+[calendar.personal]
+url = "https://cloud.example.org/remote.php/dav/calendars/me/personal/"
+username = "me@example.org"
+password_cmd = ["secret-tool", "lookup", "service", "krantz", "calendar", "personal"]
+display_name = "Personal"
+search_pad_days = 1
+
+[notify]
+backend = "desktop"                # desktop | command | none
+max_per_minute = 6
+command_path = "/usr/local/bin/krantz-notify"
+
+[limits]
+max_actions_per_hour = 60
+burst_threshold = 20
+burst_window_seconds = 60
+
+[actions.command.cleanup]
+path = "/usr/local/bin/krantz-cleanup"
+args = []
+timeout_seconds = 20
+send_body = false

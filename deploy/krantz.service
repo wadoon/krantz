@@ -1,0 +1,17 @@
+[Unit]
+Description=krantz mail agent
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/krantz run
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/state/krantz
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target

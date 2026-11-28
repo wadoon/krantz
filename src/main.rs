@@ -3,7 +3,7 @@
 use anyhow::{Result, bail};
 use clap::Parser;
 use krantz::cli::{
-    Cli, Cmd, approve, clean, init, pause, reject, resume, review, status, undo, why,
+    Cli, Cmd, approve, check, clean, init, pause, reject, resume, review, status, undo, why,
 };
 
 fn main() -> Result<()> {
@@ -26,7 +26,7 @@ fn dispatch(cmd: Cmd) -> Result<()> {
         Cmd::Reject(args) => reject(&paths, &args.id),
         Cmd::Undo(args) => undo(&paths, &args.id),
         Cmd::Classify => not_implemented("classify"),
-        Cmd::Check => not_implemented("check"),
+        Cmd::Check => check(&paths),
         Cmd::Clean(args) => clean(&paths, &args.older_than),
     }
 }
