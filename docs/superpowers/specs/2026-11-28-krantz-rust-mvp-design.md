@@ -309,7 +309,7 @@ params = { urgency = "normal" }
 
 ### Parsing rules
 
-- The file may start with `+++` delimited TOML front matter containing
+- The file must start with `+++` delimited TOML front matter containing
   `version`, `default_category`, `confidence_threshold`, and optional `model`.
   Unknown keys are errors. `version` must be `1`.
 - `## <Name>` starts a category. Slug: lowercase, spaces → `-`, other
