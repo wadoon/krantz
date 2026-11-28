@@ -8,6 +8,7 @@ pub mod cli;
 pub mod config;
 pub mod extract;
 pub mod ics;
+pub mod imapx;
 pub mod llm;
 pub mod model;
 pub mod paths;
