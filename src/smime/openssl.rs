@@ -100,7 +100,10 @@ fn first_line(bytes: &[u8]) -> Option<String> {
 /// Decrypt one enveloped S/MIME message with the identity PEM.
 ///
 /// `identity_pem` is the combined key+cert PEM from the NSS bridge; the raw
-/// message goes to stdin and the decrypted MIME comes back on stdout.
+/// message goes to stdin and the decrypted MIME comes back on stdout. The same
+/// file supplies `-recip` because it carries the recipient certificate next to
+/// its key (design §5 selects the recipient explicitly rather than relying on
+/// OpenSSL trying every `RecipientInfo`).
 pub fn decrypt(raw: &[u8], cfg: &SmimeConfig, identity_pem: &Path) -> Result<Vec<u8>> {
     let args = [
         OsString::from("smime"),
@@ -110,6 +113,8 @@ pub fn decrypt(raw: &[u8], cfg: &SmimeConfig, identity_pem: &Path) -> Result<Vec
         OsString::from("-in"),
         OsString::from("-"),
         OsString::from("-inkey"),
+        identity_pem.as_os_str().to_os_string(),
+        OsString::from("-recip"),
         identity_pem.as_os_str().to_os_string(),
     ];
     run_openssl(cfg, &args, raw, OUTPUT_CAP, "decrypt the S/MIME message")
@@ -508,6 +513,11 @@ exit 2
             arg_after(argv, "-inkey"),
             Some(identity.to_str().unwrap()),
             "argv: {argv:?}"
+        );
+        assert_eq!(
+            arg_after(argv, "-recip"),
+            Some(identity.to_str().unwrap()),
+            "the combined identity PEM also supplies the recipient certificate: {argv:?}"
         );
     }
 
