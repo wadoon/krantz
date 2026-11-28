@@ -154,7 +154,7 @@ mod tests {
         // SAFETY: unique variable name, restored right away; no other test
         // reads or writes it.
         unsafe { std::env::set_var("KRANTZ_TEST_PASSWORD_SECRET", "hunter2") };
-        let cmd = vec![script.to_string_lossy().into_owned()];
+        let cmd = vec!["/bin/sh".to_string(), script.to_string_lossy().into_owned()];
         let out = resolve(&cmd).unwrap();
         unsafe { std::env::remove_var("KRANTZ_TEST_PASSWORD_SECRET") };
         assert_eq!(out, "UNSET", "the password command inherited a secret");

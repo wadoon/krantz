@@ -141,8 +141,17 @@ pub fn run(cfg: &CommandConfig, payload: &Payload) -> Result<CommandOutput> {
             None => std::thread::sleep(POLL_INTERVAL),
         }
     }
-    if let Some(t) = writer {
-        let _ = t.join();
+    // Bound the stdin writer too: a grandchild can keep the read end open
+    // without consuming a large payload. Kill the group before joining.
+    if let Some(writer) = writer {
+        let writer_deadline = Instant::now() + DRAIN_GRACE;
+        while !writer.is_finished() && Instant::now() < writer_deadline {
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        if !writer.is_finished() {
+            child::kill_process_group_only(&child);
+        }
+        let _ = writer.join();
     }
     // The direct child is gone, but a background grandchild may still hold
     // stdout/stderr open. Give the drain threads a short grace period, then
@@ -471,6 +480,27 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "a grandchild held the pipes: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn large_stdin_payload_does_not_wait_for_a_stdin_holding_grandchild() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = write_script(
+            tmp.path(),
+            "stdin-grandchild.sh",
+            "#!/bin/sh\n( sleep 30 ) &\nexit 0\n",
+        );
+        let body = "x".repeat(200 * 1024);
+        let (msg, facts, params) = fixture();
+        let p = make_payload(&msg, &facts, &params, Some(&body));
+        let started = std::time::Instant::now();
+        let output = run(&command_cfg(&script, &[], true), &p).unwrap();
+        assert_eq!(output.status, Some(0));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "a stdin-holding grandchild blocked the writer: {:?}",
             started.elapsed()
         );
     }
