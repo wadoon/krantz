@@ -24,6 +24,8 @@ pub enum Envelope {
 /// Classify the S/MIME envelope of a raw RFC 822 message.
 pub fn detect(raw: &[u8]) -> Envelope {
     let headers = header_region(raw);
+    // If several top-level Content-Type headers are present (invalid per
+    // RFC 5322), the first one wins.
     let mut pos = 0;
     while pos < headers.len() {
         let (line, next) = next_line(headers, pos);
@@ -68,6 +70,9 @@ fn header_region(raw: &[u8]) -> &[u8] {
     };
     match end {
         Some(end) => &window[..end],
+        // No separator: truncated or malformed input. Scan the whole bounded
+        // window so a Content-Type in a truncated header block is still
+        // found; the 64 KiB cap keeps this cheap and panic-free.
         None => window,
     }
 }
@@ -97,8 +102,34 @@ fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
 fn classify(value: &str) -> Envelope {
     let mut params = value.split(';');
     let media_type = params.next().unwrap_or_default().trim();
+
+    let mut smime_type = None;
+    let mut protocol = None;
+    for param in params {
+        let Some((key, value)) = param.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = unquote(value.trim());
+        if key.eq_ignore_ascii_case("smime-type") {
+            smime_type = Some(value);
+        } else if key.eq_ignore_ascii_case("protocol") {
+            protocol = Some(value);
+        }
+    }
+
     if media_type.eq_ignore_ascii_case("multipart/signed") {
-        return Envelope::Signed;
+        // Only S/MIME signatures belong on the verify path. PGP/MIME-signed
+        // mail is out of scope and must not reach the S/MIME verifier.
+        let smime_protocol = protocol.is_some_and(|protocol| {
+            protocol.eq_ignore_ascii_case("application/pkcs7-signature")
+                || protocol.eq_ignore_ascii_case("application/x-pkcs7-signature")
+        });
+        return if smime_protocol {
+            Envelope::Signed
+        } else {
+            Envelope::None
+        };
     }
     if !(media_type.eq_ignore_ascii_case("application/pkcs7-mime")
         || media_type.eq_ignore_ascii_case("application/x-pkcs7-mime"))
@@ -107,15 +138,6 @@ fn classify(value: &str) -> Envelope {
         return Envelope::None;
     }
 
-    let mut smime_type = None;
-    for param in params {
-        let Some((key, value)) = param.split_once('=') else {
-            continue;
-        };
-        if key.trim().eq_ignore_ascii_case("smime-type") {
-            smime_type = Some(unquote(value.trim()));
-        }
-    }
     match smime_type {
         // RFC 8551 allows omitting smime-type; enveloped-data is the default.
         None => Envelope::Enveloped,
@@ -139,6 +161,7 @@ mod tests {
     const PLAIN: &[u8] = include_bytes!("../../testdata/smime/plain.eml");
     const ENVELOPED: &[u8] = include_bytes!("../../testdata/smime/enveloped.eml");
     const OPAQUE_SIGNED: &[u8] = include_bytes!("../../testdata/smime/opaque-signed.eml");
+    const PGP_SIGNED: &[u8] = include_bytes!("../../testdata/smime/pgp-signed.eml");
     const SIGNED: &[u8] = include_bytes!("../../testdata/smime/signed.eml");
 
     #[test]
@@ -154,6 +177,26 @@ mod tests {
     #[test]
     fn multipart_signed_is_detected() {
         assert_eq!(detect(SIGNED), Envelope::Signed);
+    }
+
+    #[test]
+    fn pgp_multipart_signed_is_none() {
+        // PGP/MIME signatures are out of scope: never route them to the
+        // S/MIME verifier, which would report a bogus invalid signature.
+        assert_eq!(detect(PGP_SIGNED), Envelope::None);
+    }
+
+    #[test]
+    fn multipart_signed_protocol_is_case_insensitive() {
+        let raw =
+            b"Content-Type: MULTIPART/SIGNED; PROTOCOL=\"APPLICATION/PKCS7-SIGNATURE\"\r\n\r\n";
+        assert_eq!(detect(raw), Envelope::Signed);
+    }
+
+    #[test]
+    fn multipart_signed_without_pkcs7_protocol_is_none() {
+        let raw = b"Content-Type: multipart/signed; micalg=sha-256\r\n\r\n";
+        assert_eq!(detect(raw), Envelope::None);
     }
 
     #[test]
@@ -190,6 +233,16 @@ mod tests {
     }
 
     #[test]
+    fn folded_multipart_signed_protocol_is_detected() {
+        let raw = b"Content-Type: multipart/signed;\r\n\
+                    \tprotocol=\"application/pkcs7-signature\";\r\n\
+                    \tmicalg=sha-256\r\n\
+                    \r\n\
+                    body\r\n";
+        assert_eq!(detect(raw), Envelope::Signed);
+    }
+
+    #[test]
     fn content_type_is_case_insensitive() {
         let raw = b"content-TYPE: APPLICATION/PKCS7-MIME; SMIME-TYPE=SIGNED-DATA\r\n\r\n";
         assert_eq!(detect(raw), Envelope::Signed);
@@ -216,5 +269,16 @@ mod tests {
         raw.resize(MAX_HEADER_SCAN + 1024, b'a');
         raw.extend_from_slice(b"\r\nContent-Type: multipart/signed\r\n\r\n");
         assert_eq!(detect(&raw), Envelope::None);
+    }
+
+    #[test]
+    fn content_type_just_inside_scan_window_is_found() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"X-Padding: ");
+        raw.resize(MAX_HEADER_SCAN - 100, b'a');
+        raw.extend_from_slice(
+            b"\r\nContent-Type: multipart/signed; protocol=\"application/pkcs7-signature\"\r\n\r\n",
+        );
+        assert_eq!(detect(&raw), Envelope::Signed);
     }
 }

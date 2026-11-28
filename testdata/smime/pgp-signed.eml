@@ -1,0 +1,21 @@
+From: Alice Example <alice@example.org>
+To: me@example.org
+Subject: PGP/MIME signed message
+Date: Tue, 01 Dec 2026 09:34:00 +0100
+Message-ID: <pgp-signed-001@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/signed; micalg=pgp-sha256; protocol="application/pgp-signature"; boundary="pgp-signed-boundary"
+
+--pgp-signed-boundary
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+The PGP-signed content.
+--pgp-signed-boundary
+Content-Type: application/pgp-signature; name="signature.asc"
+
+-----BEGIN PGP SIGNATURE-----
+
+ZHVtbXkgc2lnbmF0dXJl
+-----END PGP SIGNATURE-----
+--pgp-signed-boundary--
