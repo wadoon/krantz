@@ -73,7 +73,7 @@ pub fn parse_invite(ics: &str) -> anyhow::Result<Option<EventFacts>> {
 }
 
 /// The first `key` property of `component`, single- or multi-valued.
-fn first_property<'a>(component: &'a impl Component, key: &str) -> Option<&'a Property> {
+pub(crate) fn first_property<'a>(component: &'a impl Component, key: &str) -> Option<&'a Property> {
     component.properties().get(key).or_else(|| {
         component
             .multi_properties()
@@ -84,7 +84,7 @@ fn first_property<'a>(component: &'a impl Component, key: &str) -> Option<&'a Pr
 
 /// One `VTIMEZONE` component: its `TZID` and its standard/daylight parts.
 #[derive(Debug)]
-struct TzZone {
+pub(crate) struct TzZone {
     tzid: Option<String>,
     standard: Option<TzPart>,
     daylight: Option<TzPart>,
@@ -143,7 +143,7 @@ impl TzZone {
 }
 
 /// Collect the `VTIMEZONE` components of a calendar.
-fn collect_timezones(calendar: &Calendar) -> Vec<TzZone> {
+pub(crate) fn collect_timezones(calendar: &Calendar) -> Vec<TzZone> {
     calendar
         .components
         .iter()
@@ -177,7 +177,11 @@ fn collect_timezones(calendar: &Calendar) -> Vec<TzZone> {
 /// Render a `DTSTART`/`DTEND` property as an RFC 3339 string with an
 /// explicit offset. Floating local times and unresolvable `TZID`s are
 /// errors naming `field`.
-fn render_date_time(prop: &Property, field: &str, zones: &[TzZone]) -> anyhow::Result<String> {
+pub(crate) fn render_date_time(
+    prop: &Property,
+    field: &str,
+    zones: &[TzZone],
+) -> anyhow::Result<String> {
     match DatePerhapsTime::from_property(prop) {
         Some(DatePerhapsTime::DateTime(CalendarDateTime::Utc(dt))) => {
             Ok(dt.to_rfc3339_opts(SecondsFormat::Secs, true))
@@ -256,7 +260,7 @@ fn parse_tz_offset(value: &str) -> Option<i32> {
 /// The check is on the ASCII-lowered copy, so no byte slice of `value` is
 /// ever formed: a non-ASCII value can only fail the `starts_with` test,
 /// never panic.
-fn strip_mailto(value: &str) -> String {
+pub(crate) fn strip_mailto(value: &str) -> String {
     let value = value.trim();
     if value.to_ascii_lowercase().starts_with("mailto:") {
         value["mailto:".len()..].trim().to_string()

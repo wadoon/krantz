@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav" xmlns:C="DAV:">
+  <d:response>
+    <d:href>namespaced.ics</d:href>
+    <d:propstat>
+      <d:prop>
+        <C:getetag>"n1"</C:getetag>
+        <cal:calendar-data>
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//radicale//EN
+BEGIN:VEVENT
+UID:namespaced@krantz.local
+DTSTAMP:20261128T080000Z
+DTSTART:20261207T080000Z
+DTEND:20261207T090000Z
+SUMMARY:Namespaced meeting
+END:VEVENT
+END:VCALENDAR
+        </cal:calendar-data>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>
