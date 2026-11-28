@@ -104,6 +104,10 @@ pub struct State {
     /// repeatedly failing message cannot wedge the folder cursor forever.
     #[serde(default)]
     pub attempts: BTreeMap<String, u32>,
+    /// RFC 3339 timestamp of the last counted attempt for each key. Attempts
+    /// are spaced, so a long outage does not burn the cap in a few polls.
+    #[serde(default)]
+    pub attempt_times: BTreeMap<String, String>,
     pub undo: Vec<UndoEntry>,
     pub counters: Counters,
     pub llm_caps: ResponseFormat,
@@ -117,6 +121,7 @@ impl Default for State {
             folders: BTreeMap::new(),
             seen: BTreeMap::new(),
             attempts: BTreeMap::new(),
+            attempt_times: BTreeMap::new(),
             undo: Vec::new(),
             counters: Counters {
                 hour_started: Utc::now().to_rfc3339(),
@@ -211,15 +216,36 @@ impl State {
         *attempts
     }
 
+    /// Count a failed attempt only when the previous counted attempt is at
+    /// least `min_interval` old. Returns the current count otherwise.
+    pub fn bump_attempt_if_due(
+        &mut self,
+        key: &str,
+        now: DateTime<Utc>,
+        min_interval: Duration,
+    ) -> u32 {
+        let due = match self.attempt_times.get(key) {
+            None => true,
+            Some(stamp) => parse_rfc3339(stamp).is_none_or(|last| now - last >= min_interval),
+        };
+        if !due {
+            return self.attempts.get(key).copied().unwrap_or(0);
+        }
+        self.attempt_times.insert(key.to_string(), now.to_rfc3339());
+        self.bump_attempt(key)
+    }
+
     /// Forget the failed-attempt counter of `key` after it succeeds.
     pub fn clear_attempt(&mut self, key: &str) {
         self.attempts.remove(key);
+        self.attempt_times.remove(key);
     }
 
     /// Forget every attempt counter whose key starts with `prefix`. Used when
     /// a mailbox's UIDVALIDITY changes: its per-UID keys are meaningless.
     pub fn clear_attempts_with_prefix(&mut self, prefix: &str) {
         self.attempts.retain(|key, _| !key.starts_with(prefix));
+        self.attempt_times.retain(|key, _| !key.starts_with(prefix));
     }
 
     /// Append executed action ids to the seen entry for `key`, if present.
@@ -461,6 +487,34 @@ mod tests {
         assert_eq!(state.undo.len(), 1);
         assert_eq!(state.take_undo("u2").unwrap().id, "u2");
         assert!(state.undo.is_empty());
+    }
+
+    #[test]
+    fn attempts_are_spaced_so_a_ten_minute_outage_does_not_exhaust_them() {
+        let mut state = State::default();
+        let start = rfc3339("2026-11-28T09:00:00Z");
+        let interval = Duration::minutes(5);
+        assert_eq!(state.bump_attempt_if_due("k", start, interval), 1);
+        assert_eq!(
+            state.bump_attempt_if_due("k", start + Duration::minutes(1), interval),
+            1
+        );
+        assert_eq!(
+            state.bump_attempt_if_due("k", start + Duration::minutes(4), interval),
+            1
+        );
+        assert_eq!(
+            state.bump_attempt_if_due("k", start + Duration::minutes(6), interval),
+            2
+        );
+        assert_eq!(
+            state.bump_attempt_if_due("k", start + Duration::minutes(11), interval),
+            3
+        );
+        assert!(
+            state.attempts["k"] < 5,
+            "ten minutes of outage must not exhaust the five-attempt cap"
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::json;
@@ -37,6 +37,66 @@ const MAX_OUTPUT_TOKENS: u32 = 512;
 
 /// Backoff sleeps before the two transport retries (spec §8).
 const RETRY_BACKOFF: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
+/// Consecutive failed endpoint calls that open the circuit.
+const CIRCUIT_FAILURE_THRESHOLD: u32 = 5;
+/// How long the circuit stays open before another endpoint attempt.
+const CIRCUIT_OPEN_FOR: Duration = Duration::from_secs(60);
+/// Marker the pipeline uses to avoid counting circuit-open rejections.
+const CIRCUIT_UNAVAILABLE: &str = "LLM temporarily unavailable (circuit open)";
+
+/// Whether `err` was produced because the LLM circuit is open. The pipeline
+/// retries the message without burning a per-message attempt.
+pub fn is_temporarily_unavailable(err: &anyhow::Error) -> bool {
+    if err
+        .to_string()
+        .to_ascii_lowercase()
+        .contains("temporarily unavailable")
+    {
+        return true;
+    }
+    let mut link = err.source();
+    while let Some(e) = link {
+        if e.to_string()
+            .to_ascii_lowercase()
+            .contains("temporarily unavailable")
+        {
+            return true;
+        }
+        link = e.source();
+    }
+    false
+}
+
+/// A tiny consecutive-failure circuit breaker.
+#[derive(Debug, Default)]
+struct CircuitBreaker {
+    failures: u32,
+    open_until: Option<Instant>,
+}
+
+impl CircuitBreaker {
+    fn allows(&self, now: Instant) -> bool {
+        self.open_until.is_none_or(|until| now >= until)
+    }
+
+    fn record_success(&mut self) {
+        self.failures = 0;
+        self.open_until = None;
+    }
+
+    /// Count a failed endpoint call; `true` when this failure opened the
+    /// circuit.
+    fn record_failure(&mut self, now: Instant) -> bool {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= CIRCUIT_FAILURE_THRESHOLD {
+            self.failures = 0;
+            self.open_until = Some(now + CIRCUIT_OPEN_FOR);
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// The classification step of the pipeline.
 ///
@@ -76,6 +136,8 @@ pub struct LlmClient {
     api_key: Option<String>,
     /// Whether a classification was inserted since the last `save_cache`.
     cache_dirty: bool,
+    /// Consecutive transport-failure circuit breaker.
+    circuit: CircuitBreaker,
 }
 
 /// `Debug` must never leak the API key.
@@ -98,13 +160,16 @@ enum RequestError {
     InvalidOutput(String),
     /// A transport or HTTP problem that will not heal within this classify.
     Fatal(String),
+    /// The endpoint is unavailable (transport failures exhausted, or the
+    /// circuit is open).
+    Unavailable(String),
 }
 
 impl fmt::Display for RequestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RequestError::InvalidOutput(msg) => write!(f, "invalid model output: {msg}"),
-            RequestError::Fatal(msg) => f.write_str(msg),
+            RequestError::Fatal(msg) | RequestError::Unavailable(msg) => f.write_str(msg),
         }
     }
 }
@@ -169,6 +234,7 @@ impl LlmClient {
             format: ResponseFormat::JsonSchema,
             api_key,
             cache_dirty: false,
+            circuit: CircuitBreaker::default(),
         })
     }
 
@@ -224,12 +290,23 @@ impl LlmClient {
         system: &str,
         user: &str,
     ) -> Result<Classification, RequestError> {
+        let now = Instant::now();
+        if !self.circuit.allows(now) {
+            return Err(RequestError::Unavailable(CIRCUIT_UNAVAILABLE.to_string()));
+        }
         let mut retries = 0;
         loop {
             match self.round_trip(model, system, user) {
-                RoundTrip::Done(cls) => return Ok(*cls),
-                RoundTrip::InvalidOutput(msg) => return Err(RequestError::InvalidOutput(msg)),
+                RoundTrip::Done(cls) => {
+                    self.circuit.record_success();
+                    return Ok(*cls);
+                }
+                RoundTrip::InvalidOutput(msg) => {
+                    self.circuit.record_success();
+                    return Err(RequestError::InvalidOutput(msg));
+                }
                 RoundTrip::FormatRejected => {
+                    self.circuit.record_success();
                     let lower = match step_down(&self.format) {
                         Some(lower) => lower,
                         None => {
@@ -246,9 +323,16 @@ impl LlmClient {
                     self.format = lower;
                 }
                 RoundTrip::Retryable => {
+                    if self.circuit.record_failure(Instant::now()) {
+                        return Err(RequestError::Unavailable(format!(
+                            "{CIRCUIT_UNAVAILABLE}: endpoint {url} failed {n} consecutive transport attempts: model {model}",
+                            url = self.url,
+                            n = CIRCUIT_FAILURE_THRESHOLD
+                        )));
+                    }
                     if retries == RETRY_BACKOFF.len() {
-                        return Err(RequestError::Fatal(format!(
-                            "LLM endpoint {url} kept failing (429/5xx/transport) after {n} retries: model {model}",
+                        return Err(RequestError::Unavailable(format!(
+                            "{CIRCUIT_UNAVAILABLE}: endpoint {url} kept failing (429/5xx/transport) after {n} retries: model {model}",
                             url = self.url,
                             n = RETRY_BACKOFF.len()
                         )));
@@ -261,7 +345,10 @@ impl LlmClient {
                     std::thread::sleep(delay);
                     retries += 1;
                 }
-                RoundTrip::Fatal(msg) => return Err(RequestError::Fatal(msg)),
+                RoundTrip::Fatal(msg) => {
+                    self.circuit.record_success();
+                    return Err(RequestError::Fatal(msg));
+                }
             }
         }
     }
@@ -375,6 +462,9 @@ impl Classifier for LlmClient {
                 self.cache_dirty = true;
                 Ok(cls)
             }
+            Err(RequestError::Unavailable(err)) => {
+                bail!("{err}");
+            }
             Err(RequestError::InvalidOutput(err)) => {
                 // Repair: one re-ask with the error appended (spec §8).
                 let repaired = format!("{user}\n\nyour previous output was invalid: {err}");
@@ -385,6 +475,9 @@ impl Classifier for LlmClient {
                         Ok(cls)
                     }
                     Err(second) => {
+                        if let RequestError::Unavailable(err) = &second {
+                            bail!("{err}");
+                        }
                         // Then the first fallback model, once (spec §8).
                         if let Some(fb) = self.cfg.fallback_models.first().cloned() {
                             match self.request(&fb, &system, &user) {
@@ -394,9 +487,12 @@ impl Classifier for LlmClient {
                                     self.cache_dirty = true;
                                     return Ok(cls);
                                 }
-                                Err(_) => bail!(
-                                    "classification failed: repair and fallback model {fb} both failed: {second}"
-                                ),
+                                Err(third) => match third {
+                                    RequestError::Unavailable(err) => bail!("{err}"),
+                                    _ => bail!(
+                                        "classification failed: repair and fallback model {fb} both failed: {second}"
+                                    ),
+                                },
                             }
                         }
                         bail!("classification failed after one repair: {second}")
@@ -500,4 +596,37 @@ fn strip_code_fences(content: &str) -> String {
         }
     }
     t.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn circuit_opens_after_five_transport_failures_and_closes_after_a_minute() {
+        let start = Instant::now();
+        let mut breaker = CircuitBreaker::default();
+        for n in 1..=CIRCUIT_FAILURE_THRESHOLD {
+            let opened = breaker.record_failure(start);
+            assert_eq!(
+                opened,
+                n == CIRCUIT_FAILURE_THRESHOLD,
+                "unexpected open state after {n} failures"
+            );
+        }
+        assert!(!breaker.allows(start), "the circuit must be open");
+        assert!(!breaker.allows(start + Duration::from_secs(59)));
+        assert!(
+            breaker.allows(start + CIRCUIT_OPEN_FOR),
+            "the circuit must close after 60 s"
+        );
+        breaker.record_success();
+        assert!(breaker.allows(start));
+    }
+
+    #[test]
+    fn circuit_marker_is_detected_through_context() {
+        let err = anyhow::anyhow!("{}", CIRCUIT_UNAVAILABLE).context("classification failed");
+        assert!(is_temporarily_unavailable(&err));
+    }
 }

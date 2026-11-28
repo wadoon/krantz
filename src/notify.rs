@@ -45,19 +45,23 @@ pub trait Notifier {
 /// The `notify-send` backend (spec §10).
 pub struct DesktopNotifier {
     program: String,
+    /// Leading args (tests use `/bin/sh <script>` to avoid exec races).
+    program_args: Vec<String>,
 }
 
 impl DesktopNotifier {
     pub fn new() -> Self {
         Self {
             program: "notify-send".to_string(),
+            program_args: Vec::new(),
         }
     }
 
     #[cfg(test)]
     fn with_program(path: &std::path::Path) -> Self {
         Self {
-            program: path.to_string_lossy().into_owned(),
+            program: "/bin/sh".to_string(),
+            program_args: vec![path.to_string_lossy().into_owned()],
         }
     }
 }
@@ -107,7 +111,8 @@ impl DesktopNotifier {
     /// `timeout` to exit. Testable with a short bound.
     fn notify_with_timeout(&mut self, n: &Notification, timeout: Duration) -> Result<()> {
         let mut cmd = Command::new(&self.program);
-        cmd.arg("--app-name=krantz")
+        cmd.args(&self.program_args)
+            .arg("--app-name=krantz")
             .arg(format!("--urgency={}", urgency_flag(&n.urgency)))
             .arg("--")
             .arg(&n.title)

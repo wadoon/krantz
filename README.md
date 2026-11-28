@@ -81,12 +81,11 @@ params = {}
 
 ## IMAP connection bounds
 
-Implicit TLS (`tls = "implicit"`) resolves the host, bounds the TCP connect
-to 30 s, and sets 60 s read/write timeouts, so a black-holed server cannot
-stall the single-threaded daemon or `krantz check`. STARTTLS still uses the
-`imap` crate's helper; through imap 2.4 it exposes no hook for connect or
-read/write timeouts, so the whole STARTTLS session is unbounded. Prefer
-implicit TLS when a hard timeout guarantee matters.
+Both TLS modes resolve the host, bound the total TCP connect to 30 s, and
+set 30 s read/write timeouts, so a black-holed server cannot stall the
+single-threaded daemon or `krantz check`. STARTTLS uses the same bounded
+plain connection, reads the greeting, and upgrades in place. DNS resolution
+(`to_socket_addrs`) happens before the deadline and is outside it.
 
 ## Run, review, approve, undo
 

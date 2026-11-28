@@ -29,8 +29,8 @@ type TlsSession = imap::Session<TlsStream<TcpStream>>;
 
 /// Total bound across every resolved address for the implicit-TLS connect.
 const IMAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Bound on every read/write on the IMAP stream.
-const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bound on every read/write on the IMAP stream (spec §15: IMAP 30 s).
+const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One blocking IMAP connection with its capabilities cached at connect.
 pub struct ImapSession {
@@ -55,13 +55,10 @@ impl std::fmt::Debug for ImapSession {
 impl ImapSession {
     /// Connect, log in, and cache `CAPABILITY` (brief task 12).
     ///
-    /// Implicit TLS resolves the address and bounds both the TCP connect and
-    /// every subsequent read/write, so a black-holed host cannot stall the
-    /// single-threaded loop forever. STARTTLS still uses
-    /// `imap::connect_starttls`; through imap 2.4 that helper exposes no way
-    /// to set connect or read/write timeouts, so the **whole STARTTLS session**
-    /// (connect, greeting, TLS upgrade, login, later commands) is unbounded.
-    /// Prefer implicit TLS for a hard timeout guarantee.
+    /// Both TLS modes resolve the address, bound the total TCP connect to
+    /// 30 s, set 30 s read/write timeouts, read the greeting, upgrade if
+    /// needed, and then log in. `to_socket_addrs` (DNS) runs before the
+    /// deadline and is therefore outside it.
     pub fn connect(acct: &AccountConfig, password: &str) -> Result<Self> {
         if acct.tls == TlsMode::None {
             bail!(
@@ -90,14 +87,21 @@ impl ImapSession {
                 client
             }
             TlsMode::Starttls => {
-                // LIMITATION: through imap 2.4 the whole STARTTLS session is
-                // unbounded: the helper owns the TCP connect, greeting,
-                // STARTTLS upgrade, and socket, and exposes no timeout hook.
-                // Use implicit TLS when a hard bound is required.
-                imap::connect_starttls((acct.host.as_str(), acct.port), acct.host.as_str(), &tls)
-                    .with_context(|| {
-                        format!("connecting to {}:{} (STARTTLS)", acct.host, acct.port)
-                    })?
+                // Bound the plain TCP connect, read the greeting with the
+                // same socket timeouts, then upgrade in place with `secure`.
+                let tcp = connect_transport(
+                    &acct.host,
+                    acct.port,
+                    IMAP_CONNECT_TIMEOUT,
+                    IMAP_IO_TIMEOUT,
+                )?;
+                let mut plain = imap::Client::new(tcp);
+                plain
+                    .read_greeting()
+                    .context("reading the IMAP server greeting")?;
+                plain
+                    .secure(&acct.host, &tls)
+                    .with_context(|| format!("STARTTLS upgrade with {}:{}", acct.host, acct.port))?
             }
             // Handled by the early bail above.
             TlsMode::None => unreachable!("tls = \"none\" is rejected before the match"),
@@ -498,7 +502,7 @@ mod tests {
     #[test]
     fn imap_timeouts_are_bounded() {
         assert_eq!(IMAP_CONNECT_TIMEOUT, Duration::from_secs(30));
-        assert_eq!(IMAP_IO_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(IMAP_IO_TIMEOUT, Duration::from_secs(30));
         assert!(IMAP_CONNECT_TIMEOUT > Duration::ZERO);
         assert!(IMAP_IO_TIMEOUT > Duration::ZERO);
     }

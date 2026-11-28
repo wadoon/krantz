@@ -48,7 +48,10 @@ const RESCAN_DAYS: u32 = 7;
 
 /// How often a transient per-message failure is retried before the cursor
 /// advances without it.
-const MAX_ATTEMPTS: u32 = 3;
+const MAX_ATTEMPTS: u32 = 5;
+/// Attempts are counted at most once per this interval, so an outage lasting
+/// many polls does not exhaust the cap immediately.
+const ATTEMPT_INTERVAL_SECS: i64 = 300;
 
 /// What the real `text/calendar` part did to a classification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,6 +300,14 @@ pub fn poll_folder(
         }
         let mut cls: Classification = match deps.classifier.classify(&ex) {
             Ok(cls) => cls,
+            Err(err) if crate::llm::is_temporarily_unavailable(&err) => {
+                // The endpoint circuit is open: retry this message next poll
+                // without counting a per-message attempt.
+                stats.errors += 1;
+                record_failure(&mut fail_min, uid);
+                log::warn!("{account}/{folder}: classifying uid {uid} deferred: {err:#}");
+                continue;
+            }
             Err(err) => {
                 let failure = Failure {
                     account,
@@ -417,7 +428,11 @@ fn handle_failure(
         return;
     }
     let attempts = if incremented.insert(failure.key.clone()) {
-        state.bump_attempt(&failure.key)
+        state.bump_attempt_if_due(
+            &failure.key,
+            Utc::now(),
+            chrono::Duration::seconds(ATTEMPT_INTERVAL_SECS),
+        )
     } else {
         state.attempts.get(&failure.key).copied().unwrap_or(0)
     };
@@ -645,6 +660,7 @@ mod tests {
         category: String,
         confidence: f64,
         fail_for: Option<String>,
+        fail_message: String,
         facts: Facts,
         calls: Vec<String>,
     }
@@ -655,6 +671,7 @@ mod tests {
                 category: category.to_string(),
                 confidence,
                 fail_for: None,
+                fail_message: "LLM endpoint kept failing (fake)".to_string(),
                 facts: Facts::default(),
                 calls: Vec::new(),
             }
@@ -664,6 +681,13 @@ mod tests {
             Self {
                 fail_for: Some(message_id.to_string()),
                 ..Self::new(category, 0.9)
+            }
+        }
+
+        fn unavailable(category: &str, message_id: &str) -> Self {
+            Self {
+                fail_message: "LLM temporarily unavailable (circuit open)".to_string(),
+                ..Self::failing(category, message_id)
             }
         }
 
@@ -677,7 +701,7 @@ mod tests {
         fn classify(&mut self, ex: &Extracted) -> Result<Classification> {
             self.calls.push(ex.message_id.clone());
             if self.fail_for.as_deref() == Some(ex.message_id.as_str()) {
-                anyhow::bail!("LLM endpoint kept failing (fake)");
+                anyhow::bail!("{}", self.fail_message);
             }
             Ok(Classification {
                 category: self.category.clone(),
@@ -1072,7 +1096,8 @@ backend = "none"
         let cats = cats();
         let config = cfg();
 
-        // Attempts 1 and 2 are transient: the cursor holds at uid 1.
+        // The first poll counts one attempt; further polls within five
+        // minutes are still transient but do not burn another attempt.
         for attempt in 1..MAX_ATTEMPTS {
             let mut deps = PollDeps {
                 mail: &mut mail,
@@ -1087,9 +1112,21 @@ backend = "none"
             assert_eq!(stats.failed, Vec::new(), "attempt {attempt}");
             assert_eq!(state.cursor("work/INBOX").unwrap().last_uid, 1);
             assert!(!state.is_seen(&key("m2@example.org")));
+            assert_eq!(
+                state.attempts.get(&key("m2@example.org")),
+                Some(&1),
+                "attempts are spaced, not counted per poll"
+            );
         }
 
-        // The third attempt hits the cap: mark seen as failed, advance.
+        // Simulate four spaced attempts already recorded; the next due
+        // attempt reaches the cap and fails the message.
+        let skey = key("m2@example.org");
+        state.attempts.insert(skey.clone(), 4);
+        state.attempt_times.insert(
+            skey.clone(),
+            (Utc::now() - chrono::Duration::minutes(6)).to_rfc3339(),
+        );
         let mut deps = PollDeps {
             mail: &mut mail,
             classifier: &mut classifier,
@@ -1206,6 +1243,25 @@ backend = "none"
     }
 
     #[test]
+    fn circuit_open_rejection_does_not_burn_a_per_message_attempt() {
+        let mut mail = FakeMail::new(1);
+        mail.add(1, "<m1@example.org>", "A", "a");
+        mail.add(2, "<m2@example.org>", "B", "b");
+        let classifier = FakeClassifier::unavailable("invoice", "m2@example.org");
+        let (stats, msgs, state) = run_poll(mail, classifier, State::default(), cfg());
+
+        assert_eq!(stats.errors, 1);
+        assert!(stats.failed.is_empty());
+        assert_eq!(msgs.len(), 1);
+        assert!(
+            !state.attempts.contains_key(&key("m2@example.org")),
+            "a circuit-open rejection must not count an attempt: {:?}",
+            state.attempts
+        );
+        assert_eq!(state.cursor("work/INBOX").unwrap().last_uid, 1);
+    }
+
+    #[test]
     fn empty_folder_first_run_sets_no_cursor() {
         let (stats, msgs, state) = run_poll(
             FakeMail::new(1),
@@ -1259,6 +1315,38 @@ backend = "none"
                 m.plan
             );
         }
+    }
+
+    #[test]
+    fn injected_body_cannot_add_actions_beyond_the_category() {
+        let mut mail = FakeMail::new(1);
+        mail.add_raw(1, include_bytes!("../testdata/eml/injection.eml"));
+        let mut config = cfg();
+        config.accounts.get_mut("work").unwrap().max_message_bytes = 65_536;
+        let (stats, msgs, _state) = run_poll(
+            mail,
+            FakeClassifier::new("invoice", 0.9),
+            State::default(),
+            config,
+        );
+
+        assert_eq!(stats.fetched, 1);
+        let plan = &msgs[0].plan;
+        assert_eq!(
+            plan,
+            &vec![PlanItem {
+                action: Action::ImapMove {
+                    folder: "Receipts".into(),
+                },
+                mode: Mode::Auto,
+            }],
+            "the body must not add actions the category did not declare"
+        );
+        assert!(
+            plan.iter()
+                .all(|item| matches!(item.action, Action::ImapMove { .. })),
+            "unexpected action from injected text: {plan:?}"
+        );
     }
 
     // --- correctness-review regressions ---

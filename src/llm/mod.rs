@@ -12,4 +12,4 @@
 pub mod client;
 pub mod prompt;
 
-pub use client::{Classifier, LlmClient};
+pub use client::{Classifier, LlmClient, is_temporarily_unavailable};

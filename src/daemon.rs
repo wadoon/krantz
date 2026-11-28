@@ -701,6 +701,67 @@ impl Runtime {
         }
     }
 
+    /// Persist one failed auto action and notify once per distinct
+    /// (message, action, error) failure. The item is written even though the
+    /// message is already marked seen, matching the approval failure path.
+    fn report_auto_failure(
+        &mut self,
+        cm: &ClassifiedMessage,
+        action: &Action,
+        error: &str,
+        now: DateTime<Utc>,
+    ) {
+        let id = failed_item_id(&cm.seen_key, &actions::wire_name(action));
+        let already_reported = self.queue.failed_exists(&id);
+        let item = PendingItem {
+            id,
+            created_at: rfc3339(now),
+            msg: cm.msg.clone(),
+            subject: cm.subject.clone(),
+            from: cm.from.clone(),
+            category: cm.category.clone(),
+            confidence: cm.confidence,
+            facts: cm.facts.clone(),
+            plan: vec![PlanItem {
+                action: action.clone(),
+                mode: Mode::Auto,
+            }],
+            reason: error.to_string(),
+        };
+        if let Err(err) = self.queue.record_failed(&item, error) {
+            log::error!(
+                "{}/{}: recording failed auto action {} failed: {err:#}",
+                cm.msg.account,
+                cm.msg.uid,
+                actions::wire_name(action)
+            );
+        }
+        if already_reported {
+            return;
+        }
+        let n = Notification {
+            title: "krantz: action failed".into(),
+            body: format!(
+                "{} — {}: {}",
+                cm.from,
+                cm.subject,
+                actions::wire_name(action)
+            ),
+            urgency: crate::model::Urgency::Normal,
+        };
+        let _ = self.notifier.notify(&n);
+        let _ = self.audit.log(&json!({
+            "ts": rfc3339(now),
+            "kind": "failed",
+            "account": cm.msg.account,
+            "folder": cm.msg.folder,
+            "uid": cm.msg.uid,
+            "message_id_hash": message_id_hash(&cm.msg.account, &cm.msg.message_id),
+            "action": actions::wire_name(action),
+            "error": error,
+        }));
+    }
+
     /// Dispatch one new message: audit the classification, run the plan
     /// (auto now, queue for review), and record the executed action ids on
     /// the seen entry (spec §3).
@@ -760,6 +821,12 @@ impl Runtime {
                             // so this arm deliberately does not `break`.
                             let why = format!("auto action held: {reason}");
                             self.enqueue_plan(cm, &plan_item.action, &why, &aid, now);
+                            let n = Notification {
+                                title: "krantz: review needed".into(),
+                                body: reason.clone(),
+                                urgency: crate::model::Urgency::Normal,
+                            };
+                            let _ = self.notifier.notify(&n);
                         }
                         Ok(Outcome::Skipped { reason }) => {
                             let detail = json!({ "reason": reason });
@@ -783,7 +850,9 @@ impl Runtime {
                             if is_imap_action(&plan_item.action) {
                                 self.mark_mail_down(&cm.msg.account, now);
                             }
-                            let detail = json!({ "error": err.to_string() });
+                            let message = format!("{err:#}");
+                            self.report_auto_failure(cm, &plan_item.action, &message, now);
+                            let detail = json!({ "error": message });
                             self.audit_action(
                                 &cm.msg,
                                 &aid,
@@ -1999,6 +2068,13 @@ password_cmd = ["true"]
 watch = ["INBOX"]
 max_message_bytes = 500
 
+[calendar.personal]
+url = "https://dav.example.org/calendars/me/personal/"
+username = "me@example.org"
+password_cmd = ["true"]
+display_name = "Personal"
+search_pad_days = 1
+
 [notify]
 backend = "none"
 
@@ -2059,6 +2135,15 @@ backend = "none"
         mail: FakeMail,
         classifier: FakeClassifier,
     ) -> (Runtime, Paths) {
+        make_runtime_with_events(tmp, mail, classifier, Vec::new())
+    }
+
+    fn make_runtime_with_events(
+        tmp: &tempfile::TempDir,
+        mail: FakeMail,
+        classifier: FakeClassifier,
+        events: Vec<ExistingEvent>,
+    ) -> (Runtime, Paths) {
         let paths = Paths::under(tmp.path());
         paths.ensure().unwrap();
         let rt = Runtime::with_deps(
@@ -2067,7 +2152,7 @@ backend = "none"
             paths.clone(),
             Box::new(mail),
             Box::new(FakeCal {
-                events: Vec::new(),
+                events,
                 log: tmp.path().join("cal.log"),
             }),
             Box::new(RecNotifier {
@@ -2077,6 +2162,28 @@ backend = "none"
         )
         .unwrap();
         (rt, paths)
+    }
+
+    fn classified(plan: Vec<PlanItem>, facts: Facts) -> ClassifiedMessage {
+        ClassifiedMessage {
+            seen_key: key("m1@example.org"),
+            msg: MessageRef {
+                account: "work".into(),
+                folder: "INBOX".into(),
+                uid: 4711,
+                uidvalidity: 1,
+                message_id: "m1@example.org".into(),
+            },
+            subject: "Invoice 7".into(),
+            from: "Alice <alice@example.org>".into(),
+            category: "invoice".into(),
+            confidence: 0.9,
+            facts,
+            plan,
+            reason: "test".into(),
+            ics_override: false,
+            body: String::new(),
+        }
     }
 
     fn pending_item(
@@ -3131,4 +3238,95 @@ confidence_threshold = 0.75
 ## Needs review
 Fallback.
 "#;
+
+    #[test]
+    fn failed_auto_action_is_persisted_and_notified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mail = FakeMail::new(tmp.path().join("mail.log"));
+        mail.fail = Some("connection lost".into());
+        let (mut rt, paths) = make_runtime(&tmp, mail, FakeClassifier::new());
+        let cm = classified(
+            vec![PlanItem {
+                action: Action::ImapMove {
+                    folder: "Receipts".into(),
+                },
+                mode: Mode::Auto,
+            }],
+            Facts::default(),
+        );
+
+        rt.dispatch_message(&cm, now()).unwrap();
+
+        let failed = rt.queue.failed().unwrap();
+        assert_eq!(failed.len(), 1, "one failed auto action: {failed:?}");
+        assert_eq!(failed[0].item.msg.uid, 4711);
+        assert_eq!(failed[0].item.plan[0].action, cm.plan[0].action);
+        assert!(failed[0].error.contains("connection lost"), "{failed:?}");
+        assert!(
+            paths
+                .failed_dir
+                .join(format!("{}.json", failed[0].item.id))
+                .is_file(),
+            "failed/<id>.json must exist"
+        );
+        let notes = calls(&tmp.path().join("notify.log"));
+        assert_eq!(
+            notes.iter().filter(|n| n.contains("action failed")).count(),
+            1,
+            "one notification for the auto failure: {notes:?}"
+        );
+    }
+
+    #[test]
+    fn auto_calendar_conflict_notifies_with_the_conflicting_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let existing = ExistingEvent {
+            uid: "dentist@krantz.local".into(),
+            summary: "Dentist".into(),
+            start: DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            end: DateTime::parse_from_rfc3339("2026-12-01T11:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            organizer: None,
+        };
+        let (mut rt, _paths) = make_runtime_with_events(
+            &tmp,
+            FakeMail::new(tmp.path().join("mail.log")),
+            FakeClassifier::new(),
+            vec![existing],
+        );
+        let facts = Facts {
+            event: Some(crate::model::EventFacts {
+                summary: "Re: Kickoff".into(),
+                start: "2026-12-01T10:15:00Z".into(),
+                end: None,
+                location: None,
+                organizer: None,
+            }),
+            ..Facts::default()
+        };
+        let cm = classified(
+            vec![PlanItem {
+                action: Action::CalendarCreateEvent,
+                mode: Mode::Auto,
+            }],
+            facts,
+        );
+
+        rt.dispatch_message(&cm, now()).unwrap();
+
+        assert_eq!(rt.queue.pending().unwrap().len(), 1, "conflict must queue");
+        let notes = calls(&tmp.path().join("notify.log"));
+        assert_eq!(
+            notes.iter().filter(|n| n.contains("review needed")).count(),
+            1,
+            "one queue notification: {notes:?}"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("Dentist")),
+            "the notification must name the conflicting event: {notes:?}"
+        );
+    }
 }
