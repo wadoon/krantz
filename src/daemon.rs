@@ -328,8 +328,9 @@ impl Runtime {
     ///
     /// Dependent components (notifier and LLM client) are built before
     /// anything is replaced, so a failure leaves the previous version fully
-    /// intact. Existing IMAP sessions, queue, state, and calendar stay in
-    /// place.
+    /// intact. IMAP sessions for accounts that still exist stay in place;
+    /// sessions for accounts removed by the reload are dropped. The queue,
+    /// state, and calendar stay in place.
     pub fn reload(&mut self, cfg: Config, cats: CategorySet) -> Result<()> {
         let notifier = build_notifier(&cfg).context("rebuilding the notifier")?;
         let mut classifier =
@@ -342,7 +343,15 @@ impl Runtime {
         self.cats = cats;
         self.notifier = notifier;
         self.classifier = Box::new(classifier);
-        self.dirty = true;
+        let accounts: std::collections::BTreeSet<String> =
+            self.cfg.accounts.keys().cloned().collect();
+        self.mail.retain(|account, _| accounts.contains(account));
+        self.mail_backoff
+            .retain(|account, _| accounts.contains(account));
+        let interval = secs_of(self.cfg.general.poll_interval_seconds);
+        self.next_poll = Some(Utc::now() + chrono::Duration::seconds(interval));
+        warn_plaintext_passwords(&self.cfg);
+        warn_insecure_calendars(&self.cfg);
         Ok(())
     }
 
@@ -1513,7 +1522,7 @@ fn verify_watched_folders(
 fn build_notifier(cfg: &Config) -> Result<Box<dyn Notifier>> {
     let max = cfg.notify.max_per_minute;
     let inner: Box<dyn Notifier> = match cfg.notify.backend {
-        NotifyBackend::Desktop => Box::new(DesktopNotifier),
+        NotifyBackend::Desktop => Box::new(DesktopNotifier::new()),
         NotifyBackend::Command => {
             let path = cfg
                 .notify
@@ -1622,6 +1631,18 @@ fn warn_plaintext_passwords(cfg: &Config) {
     }
 }
 
+/// Re-emit the non-HTTPS CalDAV warning after logging is initialized.
+fn warn_insecure_calendars(cfg: &Config) {
+    if !cfg.general.allow_insecure {
+        return;
+    }
+    for (name, calendar) in &cfg.calendars {
+        if !calendar.url.starts_with("https://") {
+            log::warn!("calendar {name}: using non-https url (general.allow_insecure = true)");
+        }
+    }
+}
+
 /// Re-read the config and categories from the normal paths for SIGHUP.
 /// Both are parsed before either is returned, so a bad file never yields a
 /// half-updated pair.
@@ -1649,9 +1670,10 @@ fn reload_config(paths: &Paths) -> Result<(Config, CategorySet)> {
 pub fn run(paths: Paths) -> Result<()> {
     let cfg = Config::load(&paths.config_file)?;
     crate::logging::init(&cfg.general.log_level);
-    // Config validation ran before the logger existed; re-emit the one
-    // security-relevant warning so it is visible at the default level.
+    // Config validation ran before the logger existed; re-emit the
+    // security-relevant warnings so they are visible at the default level.
     warn_plaintext_passwords(&cfg);
+    warn_insecure_calendars(&cfg);
     let cats_src = fs::read_to_string(&paths.categories_file).with_context(|| {
         format!(
             "reading categories file {}",
@@ -3080,6 +3102,25 @@ backend = "none"
 
         assert!(format!("{err:#}").contains("notify"), "{err:#}");
         assert_eq!(rt.cfg, before, "a failed reload must keep the old config");
+    }
+
+    #[test]
+    fn reload_drops_removed_account_sessions_and_reschedules_poll() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut rt, _paths) = make_runtime(
+            &tmp,
+            FakeMail::new(tmp.path().join("mail.log")),
+            FakeClassifier::new(),
+        );
+        rt.mail.insert("gone".into(), None);
+        rt.next_poll = None;
+
+        rt.reload(cfg(), cats()).unwrap();
+
+        assert!(!rt.mail.contains_key("gone"), "removed account kept a slot");
+        assert!(rt.mail.contains_key("work"));
+        assert!(rt.next_poll.is_some(), "reload must reschedule the poll");
+        assert!(!rt.dirty, "reload itself must not force a state save");
     }
 
     const RELOAD_CATEGORIES: &str = r#"+++

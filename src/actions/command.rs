@@ -48,6 +48,9 @@ pub struct CommandOutput {
 const OUTPUT_CAP: usize = 4096;
 /// `try_wait` polling interval while the command runs.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long the output-drain threads get after the direct child exits before
+/// the process group is killed.
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// The stdin JSON of the command payload (spec §10).
 fn serialize_payload(payload: &Payload, send_body: bool) -> Result<String> {
@@ -140,6 +143,18 @@ pub fn run(cfg: &CommandConfig, payload: &Payload) -> Result<CommandOutput> {
     }
     if let Some(t) = writer {
         let _ = t.join();
+    }
+    // The direct child is gone, but a background grandchild may still hold
+    // stdout/stderr open. Give the drain threads a short grace period, then
+    // kill the whole process group so joining cannot block forever.
+    let drain_deadline = Instant::now() + DRAIN_GRACE;
+    while Instant::now() < drain_deadline
+        && !(stdout_reader.is_finished() && stderr_reader.is_finished())
+    {
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    if !(stdout_reader.is_finished() && stderr_reader.is_finished()) {
+        child::kill_process_group(&mut child);
     }
     let stdout = read_output(stdout_reader, "stdout")?;
     let stderr = read_output(stderr_reader, "stderr")?;
@@ -285,9 +300,14 @@ mod tests {
     }
 
     fn command_cfg(path: &std::path::Path, args: &[&str], send_body: bool) -> CommandConfig {
+        // Invoke fixtures through `/bin/sh` so the test never races with an
+        // exec of a just-written file (`ETXTBSY`); the production path is
+        // still executed directly.
+        let mut argv = vec![path.to_string_lossy().into_owned()];
+        argv.extend(args.iter().map(|s| s.to_string()));
         CommandConfig {
-            path: path.to_string_lossy().into_owned(),
-            args: args.iter().map(|s| s.to_string()).collect(),
+            path: "/bin/sh".into(),
+            args: argv,
             timeout_seconds: 20,
             send_body,
         }
@@ -429,6 +449,28 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(10),
             "the background child held the pipes: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn exiting_command_does_not_wait_for_a_pipe_holding_grandchild() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The direct child exits 0 immediately; its background child keeps
+        // stdout/stderr open. The drain grace + group kill must unblock.
+        let script = write_script(
+            tmp.path(),
+            "grandchild-holds-pipes.sh",
+            "#!/bin/sh\n( sleep 30 ) &\nexit 0\n",
+        );
+        let (msg, facts, params) = fixture();
+        let p = make_payload(&msg, &facts, &params, None);
+        let started = std::time::Instant::now();
+        let output = run(&command_cfg(&script, &[], false), &p).unwrap();
+        assert_eq!(output.status, Some(0));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "a grandchild held the pipes: {:?}",
+            started.elapsed()
         );
     }
 

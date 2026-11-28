@@ -58,8 +58,10 @@ impl ImapSession {
     /// Implicit TLS resolves the address and bounds both the TCP connect and
     /// every subsequent read/write, so a black-holed host cannot stall the
     /// single-threaded loop forever. STARTTLS still uses
-    /// `imap::connect_starttls`, whose TCP connect is **not** bounded by this
-    /// crate; prefer implicit TLS for a hard timeout guarantee.
+    /// `imap::connect_starttls`; through imap 2.4 that helper exposes no way
+    /// to set connect or read/write timeouts, so the **whole STARTTLS session**
+    /// (connect, greeting, TLS upgrade, login, later commands) is unbounded.
+    /// Prefer implicit TLS for a hard timeout guarantee.
     pub fn connect(acct: &AccountConfig, password: &str) -> Result<Self> {
         if acct.tls == TlsMode::None {
             bail!(
@@ -72,7 +74,12 @@ impl ImapSession {
             .context("building the TLS connector")?;
         let client = match acct.tls {
             TlsMode::Implicit => {
-                let tcp = connect_transport(acct)?;
+                let tcp = connect_transport(
+                    &acct.host,
+                    acct.port,
+                    IMAP_CONNECT_TIMEOUT,
+                    IMAP_IO_TIMEOUT,
+                )?;
                 let tls_stream = tls
                     .connect(&acct.host, tcp)
                     .with_context(|| format!("TLS handshake with {}:{}", acct.host, acct.port))?;
@@ -83,10 +90,10 @@ impl ImapSession {
                 client
             }
             TlsMode::Starttls => {
-                // LIMITATION: the crate helper performs its own unbounded TCP
-                // connect (its greeting read also uses the socket's default
-                // timeout, which this layer cannot set before the helper
-                // returns). Use implicit TLS when a hard bound is required.
+                // LIMITATION: through imap 2.4 the whole STARTTLS session is
+                // unbounded: the helper owns the TCP connect, greeting,
+                // STARTTLS upgrade, and socket, and exposes no timeout hook.
+                // Use implicit TLS when a hard bound is required.
                 imap::connect_starttls((acct.host.as_str(), acct.port), acct.host.as_str(), &tls)
                     .with_context(|| {
                         format!("connecting to {}:{} (STARTTLS)", acct.host, acct.port)
@@ -120,19 +127,31 @@ impl ImapSession {
 
 /// Resolve `host:port` and open a TCP connection with bounded connect and
 /// I/O timeouts. Every resolved address is tried; the last error is returned.
-fn connect_transport(acct: &AccountConfig) -> Result<TcpStream> {
-    let addrs = (acct.host.as_str(), acct.port)
+fn connect_transport(
+    host: &str,
+    port: u16,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<TcpStream> {
+    let addrs = (host, port)
         .to_socket_addrs()
-        .with_context(|| format!("resolving {}:{}", acct.host, acct.port))?;
+        .with_context(|| format!("resolving {host}:{port}"))?;
     let mut last_error = None;
+    // One total deadline across every resolved address, not one full timeout
+    // per address.
+    let deadline = std::time::Instant::now() + connect_timeout;
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, IMAP_CONNECT_TIMEOUT) {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&addr, remaining) {
             Ok(stream) => {
                 stream
-                    .set_read_timeout(Some(IMAP_IO_TIMEOUT))
+                    .set_read_timeout(Some(io_timeout))
                     .with_context(|| format!("setting the read timeout on {addr}"))?;
                 stream
-                    .set_write_timeout(Some(IMAP_IO_TIMEOUT))
+                    .set_write_timeout(Some(io_timeout))
                     .with_context(|| format!("setting the write timeout on {addr}"))?;
                 return Ok(stream);
             }
@@ -140,13 +159,9 @@ fn connect_transport(acct: &AccountConfig) -> Result<TcpStream> {
         }
     }
     match last_error {
-        Some(err) => Err(err).with_context(|| {
-            format!(
-                "connecting to {}:{} within {:?}",
-                acct.host, acct.port, IMAP_CONNECT_TIMEOUT
-            )
-        }),
-        None => bail!("{}:{} resolved to no addresses", acct.host, acct.port),
+        Some(err) => Err(err)
+            .with_context(|| format!("connecting to {host}:{port} within {connect_timeout:?}")),
+        None => bail!("{host}:{port}: no address connected within {connect_timeout:?}"),
     }
 }
 
@@ -486,6 +501,41 @@ mod tests {
         assert_eq!(IMAP_IO_TIMEOUT, Duration::from_secs(60));
         assert!(IMAP_CONNECT_TIMEOUT > Duration::ZERO);
         assert!(IMAP_IO_TIMEOUT > Duration::ZERO);
+    }
+
+    #[test]
+    fn connect_transport_applies_the_timeout_to_a_silent_greeting() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept but never send the IMAP greeting.
+        let accept = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            // Keep the accepted stream open (and silent) for the read test.
+            std::thread::sleep(Duration::from_secs(2));
+            drop(stream);
+        });
+
+        let timeout = Duration::from_millis(100);
+        let mut stream = connect_transport("127.0.0.1", addr.port(), timeout, timeout).unwrap();
+        let started = std::time::Instant::now();
+        let mut byte = [0u8; 1];
+        let err = stream.read(&mut byte).unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+            "unexpected read error: {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the greeting read was not bounded: {:?}",
+            started.elapsed()
+        );
+        let _ = accept.join();
     }
 
     #[test]

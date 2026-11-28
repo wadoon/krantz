@@ -84,7 +84,8 @@ params = {}
 Implicit TLS (`tls = "implicit"`) resolves the host, bounds the TCP connect
 to 30 s, and sets 60 s read/write timeouts, so a black-holed server cannot
 stall the single-threaded daemon or `krantz check`. STARTTLS still uses the
-`imap` crate's helper, whose own TCP connect is not bounded by krantz; prefer
+`imap` crate's helper; through imap 2.4 it exposes no hook for connect or
+read/write timeouts, so the whole STARTTLS session is unbounded. Prefer
 implicit TLS when a hard timeout guarantee matters.
 
 ## Run, review, approve, undo
@@ -126,9 +127,10 @@ journalctl --user -u krantz -f
 The unit runs in the user manager, with `ProtectSystem=strict`,
 `ProtectHome=read-only`, and only `~/.local/state/krantz` writable;
 `MemoryMax=512M`. `PrivateTmp=true` gives the service a private, writable
-`/tmp`. Logs go to the journal (stderr), not to a file; the unit sets
-`RUST_LOG=info` as a fallback, and `general.log_level` in `config.toml`
-controls the daemon's default filter. `systemctl --user reload krantz`
+`/tmp`. Logs go to the journal (stderr), not to a file; `general.log_level`
+in `config.toml` controls the daemon's default filter, and setting
+`RUST_LOG` in the environment (or a systemd drop-in) overrides it manually.
+`systemctl --user reload krantz`
 sends `SIGHUP`; the daemon re-reads `config.toml` and `categories.md`
 atomically and keeps the previous version if either fails to load. The
 configuration, categories, LLM client, and notification backend are
@@ -155,10 +157,12 @@ refreshed; existing IMAP sessions and the CalDAV client stay until restart.
 - **Bounded execution.** Only commands declared in
   `[actions.command.<name>]` can run, with a timeout, no shell, and a strict
   environment allowlist (`PATH`, `HOME`, `LANG`, and only
-  `KRANTZ_ACCOUNT`/`KRANTZ_FOLDER`/`KRANTZ_CATEGORY`; API keys and other
-  `KRANTZ_*` variables are never passed). A timeout kills the whole process
-  group. Hourly and burst limits send excess actions to review instead of
-  executing them.
+  `KRANTZ_ACCOUNT`/`KRANTZ_FOLDER`/`KRANTZ_CATEGORY`; every other `KRANTZ_*`
+  variable is dropped). `notify-send` and `password_cmd` keep the session
+  environment they need (D-Bus, keyring) but secret-looking `KRANTZ_*` names
+  containing KEY/TOKEN/SECRET/PASSWORD are removed. A timeout kills the whole
+  process group. Hourly and burst limits send excess actions to review
+  instead of executing them.
 - **Crash safety.** Actions are written to `pending/`, renamed to
   `.inflight` before execution, and reconciled at startup; an approved action
   cannot execute twice. `dry_run = true` audits the plan and executes

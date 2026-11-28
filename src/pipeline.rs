@@ -50,6 +50,57 @@ const RESCAN_DAYS: u32 = 7;
 /// advances without it.
 const MAX_ATTEMPTS: u32 = 3;
 
+/// What the real `text/calendar` part did to a classification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IcsOutcome {
+    /// No calendar part, or one that is not a REQUEST.
+    NotInvite,
+    /// A valid invite replaced the model's event facts.
+    Applied,
+    /// A REQUEST calendar could not be parsed: fall back to the default
+    /// category and queue every non-notify action.
+    Rejected,
+}
+
+/// Apply the daemon's real-invite policy to one classification.
+///
+/// Shared by the poll pipeline and `krantz classify --eml` so both print the
+/// same facts/plan for the same message.
+pub fn apply_ics(
+    classification: &mut Classification,
+    ics: Option<&str>,
+    cats: &CategorySet,
+    label: &str,
+) -> IcsOutcome {
+    let Some(ics) = ics else {
+        return IcsOutcome::NotInvite;
+    };
+    match crate::ics::parse_invite(ics) {
+        Ok(Some(event)) => {
+            classification.facts.event = Some(event);
+            IcsOutcome::Applied
+        }
+        Ok(None) => IcsOutcome::NotInvite,
+        Err(err) => {
+            log::warn!("{label}: invalid calendar invite: {err}");
+            classification.category = cats.default_category.clone();
+            classification.confidence = 0.0;
+            classification.reason = "invalid calendar invite".to_string();
+            classification.facts.event = None;
+            IcsOutcome::Rejected
+        }
+    }
+}
+
+/// Force every non-notify plan item to `Queue` (broken-invite safety).
+pub fn force_queue_non_notify(plan: &mut [PlanItem]) {
+    for item in plan {
+        if !matches!(item.action, Action::Notify { .. }) {
+            item.mode = Mode::Queue;
+        }
+    }
+}
+
 /// The inputs of one `poll_folder` call, all owned by the runtime loop.
 pub struct PollDeps<'a> {
     pub mail: &'a mut dyn MailSource,
@@ -273,37 +324,17 @@ pub fn poll_folder(
         // A real text/calendar part is authoritative: the model must never
         // hallucinate a date over it. A broken invite is not actionable, so
         // it falls back to the default category with every non-notify action
-        // queued.
-        let mut ics_override = false;
-        let mut ics_rejected = false;
-        if let Some(ics) = ex.ics.as_deref() {
-            match crate::ics::parse_invite(ics) {
-                Ok(Some(event)) => {
-                    cls.facts.event = Some(event);
-                    ics_override = true;
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    log::warn!("{account}/{folder}: invalid calendar invite on uid {uid}: {err}");
-                    cls.category = deps.cats.default_category.clone();
-                    cls.confidence = 0.0;
-                    cls.reason = "invalid calendar invite".to_string();
-                    cls.facts.event = None;
-                    ics_rejected = true;
-                }
-            }
-        }
+        // queued. The helper is shared with `krantz classify --eml`.
+        let ics_outcome = apply_ics(
+            &mut cls,
+            ex.ics.as_deref(),
+            deps.cats,
+            &format!("{account}/{folder} uid {uid}"),
+        );
+        let ics_override = ics_outcome == IcsOutcome::Applied;
         let mut plan = policy::resolve(deps.cats, &cls, &deps.policy);
-        if ics_rejected {
-            // The default category is notify-only in a parsed set, but this
-            // guarantees the rule regardless of how the set was built (e.g. a
-            // zero confidence threshold, or a model that emitted the same
-            // reason string).
-            for item in &mut plan {
-                if !matches!(item.action, Action::Notify { .. }) {
-                    item.mode = Mode::Queue;
-                }
-            }
+        if ics_outcome == IcsOutcome::Rejected {
+            force_queue_non_notify(&mut plan);
         }
         deps.state.clear_attempt(&skey);
         deps.state.mark_seen(

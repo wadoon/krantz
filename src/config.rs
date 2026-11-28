@@ -319,15 +319,11 @@ impl Config {
                 calendar.url
             );
         }
-        if !calendar.url.starts_with("https://") {
-            if self.general.allow_insecure {
-                log::warn!("calendar {name}: using non-https url (general.allow_insecure = true)");
-            } else {
-                bail!(
-                    "calendar {name}: url must be https:// unless general.allow_insecure = true, got {:?}",
-                    calendar.url
-                );
-            }
+        if !calendar.url.starts_with("https://") && !self.general.allow_insecure {
+            bail!(
+                "calendar {name}: url must be https:// unless general.allow_insecure = true, got {:?}",
+                calendar.url
+            );
         }
         if calendar.password.is_some() {
             if self.general.allow_plaintext {

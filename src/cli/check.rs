@@ -254,6 +254,7 @@ impl Probes for RealProbes<'_> {
         }
         let (start, end) = today(self.now);
         let mut details = Vec::with_capacity(cfg.calendars.len());
+        let warnings = insecure_calendar_warnings(cfg);
         for (name, calendar) in &cfg.calendars {
             let password = resolve_password(calendar.password.as_deref(), &calendar.password_cmd)
                 .with_context(|| format!("calendar {name:?}: resolving password_cmd"))?;
@@ -264,7 +265,12 @@ impl Probes for RealProbes<'_> {
                 .with_context(|| format!("calendar {name:?}: searching today"))?;
             details.push(format!("{name}: {} event(s) today", events.len()));
         }
-        Ok(details.join("; "))
+        let details = details.join("; ");
+        if warnings.is_empty() {
+            Ok(details)
+        } else {
+            Ok(format!("{}; {details}", warnings.join("; ")))
+        }
     }
 
     /// One minimal classification request: authentication, negotiation, and
@@ -301,6 +307,18 @@ fn check_message() -> Extracted {
         ics: None,
         attachments: Vec::new(),
     }
+}
+
+/// Non-HTTPS calendars accepted via `general.allow_insecure`; `check`
+/// reports them alongside the calendar result.
+fn insecure_calendar_warnings(cfg: &Config) -> Vec<String> {
+    cfg.calendars
+        .iter()
+        .filter(|(_, calendar)| cfg.general.allow_insecure && !calendar.url.starts_with("https://"))
+        .map(|(name, _)| {
+            format!("warning: calendar {name} uses a non-https url (general.allow_insecure = true)")
+        })
+        .collect()
 }
 
 /// Every folder the account needs — watched, trash, and action
@@ -590,5 +608,44 @@ backend = "none"
             "Missing".to_string(),
         ];
         verify_account_folders("work", &cfg, &cats, &folders).unwrap();
+    }
+
+    const INSECURE_CALENDAR: &str = r#"
+[general]
+timezone = "UTC"
+dry_run = false
+log_level = "info"
+log_message_bodies = false
+allow_insecure = true
+
+[llm]
+base_url = "http://127.0.0.1:9/v1"
+model = "test"
+max_input_chars = 1000
+max_response_bytes = 1000
+temperature = 0.0
+fallback_models = []
+send_body = false
+
+[calendar.personal]
+url = "http://127.0.0.1:9/dav/personal/"
+username = "me@example.org"
+password_cmd = ["true"]
+display_name = "Personal"
+search_pad_days = 1
+
+[notify]
+backend = "none"
+
+[limits]
+"#;
+
+    #[test]
+    fn check_reports_insecure_calendar_warnings() {
+        let cfg = Config::parse(INSECURE_CALENDAR).unwrap();
+        let warnings = insecure_calendar_warnings(&cfg);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("personal"), "{warnings:?}");
+        assert!(warnings[0].contains("non-https"), "{warnings:?}");
     }
 }

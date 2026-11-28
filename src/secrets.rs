@@ -39,6 +39,9 @@ fn resolve_with_timeout(cmd: &[String], timeout: Duration) -> Result<String> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    // Keep the user's session/keyring environment, but never a
+    // credential-looking KRANTZ_* variable.
+    child::remove_sensitive_env(&mut command);
     let mut child = command
         .spawn()
         .map_err(|e| anyhow!("failed to run {}: {}", cmd[0], e))?;
@@ -104,6 +107,31 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("nonexistent_program"));
         assert!(!msg.contains("super-secret-arg"));
+    }
+
+    #[test]
+    fn password_command_does_not_inherit_secret_krantz_variables() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("secret.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s' \"${KRANTZ_TEST_PASSWORD_SECRET:-UNSET}\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&script).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&script, p).unwrap();
+        }
+        // SAFETY: unique variable name, restored right away; no other test
+        // reads or writes it.
+        unsafe { std::env::set_var("KRANTZ_TEST_PASSWORD_SECRET", "hunter2") };
+        let cmd = vec![script.to_string_lossy().into_owned()];
+        let out = resolve(&cmd).unwrap();
+        unsafe { std::env::remove_var("KRANTZ_TEST_PASSWORD_SECRET") };
+        assert_eq!(out, "UNSET", "the password command inherited a secret");
     }
 
     #[test]

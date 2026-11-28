@@ -1,7 +1,7 @@
 //! Child-process helpers shared by command, notification, and password
 //! execution: a strict environment allowlist and process-group termination.
 
-use std::process::Child;
+use std::process::{Child, Command};
 
 /// The only `KRANTZ_*` variables a user-configured child may see.
 pub const KRANTZ_ALLOWLIST: &[&str] = &["KRANTZ_ACCOUNT", "KRANTZ_FOLDER", "KRANTZ_CATEGORY"];
@@ -27,6 +27,20 @@ pub fn scrubbed_env() -> Vec<(String, String)> {
                 || (KRANTZ_ALLOWLIST.contains(&key.as_str()) && !is_sensitive_name(key))
         })
         .collect()
+}
+
+/// Remove secret-looking `KRANTZ_*` variables from `cmd` while leaving the
+/// rest of the environment intact.
+///
+/// Used for children that need the real session environment (D-Bus for
+/// `notify-send`, keyring/agent access for `password_cmd`) but must never see
+/// `KRANTZ_API_KEY` and friends.
+pub fn remove_sensitive_env(cmd: &mut Command) {
+    for (key, _) in std::env::vars() {
+        if key.starts_with("KRANTZ_") && is_sensitive_name(&key) {
+            cmd.env_remove(key);
+        }
+    }
 }
 
 /// SIGKILL the child's whole process group.
@@ -62,6 +76,7 @@ mod tests {
         assert!(KRANTZ_ALLOWLIST.contains(&"KRANTZ_ACCOUNT"));
         assert!(!KRANTZ_ALLOWLIST.contains(&"KRANTZ_API_KEY"));
         assert!(!is_sensitive_name("KRANTZ_FOLDER"));
+        assert!(!is_sensitive_name("DBUS_SESSION_BUS_ADDRESS"));
         for name in [
             "KRANTZ_API_KEY",
             "KRANTZ_TOKEN",

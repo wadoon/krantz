@@ -335,12 +335,9 @@ fn select_for_undo(
     expected_uidvalidity: u32,
     uid: u32,
 ) -> Result<()> {
-    let actual = mail.select(folder).with_context(|| {
-        format!(
-            "selecting {folder:?} to undo {} for uid {uid}",
-            entry.action
-        )
-    })?;
+    let actual = mail
+        .select(folder)
+        .with_context(|| format!("selecting {folder:?} to undo {}", entry.action))?;
     if actual != expected_uidvalidity {
         anyhow::bail!(
             "mailbox was reset: {folder:?} UIDVALIDITY changed from {expected_uidvalidity} to \

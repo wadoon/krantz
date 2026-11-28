@@ -43,7 +43,30 @@ pub trait Notifier {
 }
 
 /// The `notify-send` backend (spec §10).
-pub struct DesktopNotifier;
+pub struct DesktopNotifier {
+    program: String,
+}
+
+impl DesktopNotifier {
+    pub fn new() -> Self {
+        Self {
+            program: "notify-send".to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_program(path: &std::path::Path) -> Self {
+        Self {
+            program: path.to_string_lossy().into_owned(),
+        }
+    }
+}
+
+impl Default for DesktopNotifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Runs a configured program with the notification as a JSON object on stdin,
 /// for users without a notification daemon (spec §10).
@@ -79,35 +102,66 @@ const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
 /// `try_wait` polling interval while a notification script runs.
 const NOTIFY_POLL: Duration = Duration::from_millis(25);
 
-impl Notifier for DesktopNotifier {
-    fn notify(&mut self, n: &Notification) -> Result<()> {
-        // `notify-send` talks to the session D-Bus, so this backend inherits
-        // the process environment (unlike the user-command backends, which
-        // run with a scrubbed env).
-        let mut child = match Command::new("notify-send")
-            .arg("--app-name=krantz")
+impl DesktopNotifier {
+    /// Deliver one desktop notification, giving `notify-send` at most
+    /// `timeout` to exit. Testable with a short bound.
+    fn notify_with_timeout(&mut self, n: &Notification, timeout: Duration) -> Result<()> {
+        let mut cmd = Command::new(&self.program);
+        cmd.arg("--app-name=krantz")
             .arg(format!("--urgency={}", urgency_flag(&n.urgency)))
             .arg("--")
             .arg(&n.title)
-            .arg(&n.body)
-            .spawn()
+            .arg(&n.body);
+        // The session environment is needed for D-Bus, but credential-looking
+        // KRANTZ_* variables must not leak into any child.
+        child::remove_sensitive_env(&mut cmd);
+        #[cfg(unix)]
         {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) => {
                 if !DESKTOP_MISSING_LOGGED.swap(true, Ordering::Relaxed) {
-                    log::warn!("notify-send not usable ({err}); desktop notifications disabled");
+                    log::warn!(
+                        "notify-send (program {:?}) not usable ({err}); desktop notifications disabled",
+                        self.program
+                    );
                 }
                 return Ok(());
             }
         };
-        match child.wait() {
-            Ok(status) if !status.success() => {
-                log::warn!("notify-send exited with {status}")
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if !status.success() => {
+                    log::warn!(
+                        "notify-send (program {:?}) exited with {status}",
+                        self.program
+                    );
+                    return Ok(());
+                }
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) if started.elapsed() >= timeout => {
+                    child::kill_process_group(&mut child);
+                    let _ = child.wait();
+                    log::warn!("notify-send timed out after {:?} and was killed", timeout);
+                    return Ok(());
+                }
+                Ok(None) => std::thread::sleep(NOTIFY_POLL),
+                Err(err) => {
+                    log::warn!("waiting on notify-send (program {:?}): {err}", self.program);
+                    return Ok(());
+                }
             }
-            Ok(_) => {}
-            Err(err) => log::warn!("waiting on notify-send: {err}"),
         }
-        Ok(())
+    }
+}
+
+impl Notifier for DesktopNotifier {
+    fn notify(&mut self, n: &Notification) -> Result<()> {
+        self.notify_with_timeout(n, NOTIFY_TIMEOUT)
     }
 }
 
@@ -493,23 +547,66 @@ mod tests {
             p.set_mode(0o755);
             std::fs::set_permissions(&script_path, p).unwrap();
         }
-        let orig_path = std::env::var_os("PATH").unwrap_or_default();
-        let new_path = format!("{}:{}", tmp.path().display(), orig_path.to_string_lossy());
-        unsafe {
-            std::env::set_var("PATH", new_path);
-        }
-        let mut notifier = DesktopNotifier;
+        let mut notifier = DesktopNotifier::with_program(&script_path);
         let n = Notification {
             title: "-x".into(),
             body: "body".into(),
             urgency: Urgency::Normal,
         };
         notifier.notify(&n).unwrap();
-        unsafe {
-            std::env::set_var("PATH", &orig_path);
-        }
         let content = std::fs::read_to_string(&args_path).unwrap();
         assert!(content.split_whitespace().any(|a| a == "--"));
+    }
+
+    #[test]
+    fn hanging_notify_send_is_killed_and_sensitive_env_is_scrubbed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("desktop.env");
+        let script = tmp.path().join("notify-send");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf 'SECRET=%s SESSION=%s\\n' \"${{KRANTZ_TEST_SECRET_TOKEN:-UNSET}}\" \"${{DBUS_SESSION_BUS_ADDRESS:-UNSET}}\" > \"{}\"\nsleep 30\n",
+                out.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&script).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&script, p).unwrap();
+        }
+        // SAFETY: unique variable names, restored right away; no other test
+        // reads or writes them.
+        unsafe {
+            std::env::set_var("KRANTZ_TEST_SECRET_TOKEN", "hunter2");
+            std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "session-bus");
+        }
+        let mut notifier = DesktopNotifier::with_program(&script);
+        let started = std::time::Instant::now();
+        notifier
+            .notify_with_timeout(&note("t", "b"), std::time::Duration::from_millis(100))
+            .unwrap();
+        let elapsed = started.elapsed();
+        unsafe {
+            std::env::remove_var("KRANTZ_TEST_SECRET_TOKEN");
+            std::env::remove_var("DBUS_SESSION_BUS_ADDRESS");
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "notify-send was not killed: {elapsed:?}"
+        );
+        let content = std::fs::read_to_string(&out).unwrap();
+        assert!(
+            content.contains("SECRET=UNSET"),
+            "KRANTZ_TEST_SECRET_TOKEN leaked: {content}"
+        );
+        assert!(
+            content.contains("SESSION=session-bus"),
+            "the session environment was dropped: {content}"
+        );
     }
 
     /// `PATH=""` makes `notify-send` unresolvable: the failure is logged once
@@ -539,7 +636,7 @@ mod tests {
         // SAFETY: single test running in a dedicated child process; nothing
         // else in this process reads PATH concurrently.
         unsafe { std::env::set_var("PATH", "") };
-        let mut notifier = DesktopNotifier;
+        let mut notifier = DesktopNotifier::new();
         notifier.notify(&note("t", "b")).unwrap();
         notifier.notify(&note("t", "b")).unwrap(); // still Ok, logged once
     }
