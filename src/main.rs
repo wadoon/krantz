@@ -7,6 +7,7 @@ mod extract;
 mod ics;
 mod llm;
 mod model;
+mod notify;
 mod paths;
 mod secrets;
 mod store;
