@@ -111,16 +111,35 @@ pub fn force_queue_non_notify(plan: &mut [PlanItem]) {
 /// (design §6).
 pub const DECRYPTION_FAILED_REASON: &str = "encrypted mail could not be decrypted";
 
+/// The reason recorded when S/MIME is nested deeper than one layer
+/// (design §5).
+pub const NESTED_SMIME_REASON: &str = "nested S/MIME layers are not supported";
+
+/// The review fallback for an S/MIME message whose content is unavailable or
+/// untrustworthy: default category, confidence 0, no event facts.
+///
+/// The caller queues the plan with [`force_queue_non_notify`].
+fn force_review_fallback(classification: &mut Classification, cats: &CategorySet, reason: &str) {
+    classification.category = cats.default_category.clone();
+    classification.confidence = 0.0;
+    classification.reason = reason.to_string();
+    classification.facts.event = None;
+}
+
 /// Apply the decryption-failure fallback to one classification (design §6).
 ///
 /// Without the body, neither the model's category nor any event facts are
-/// trustworthy: fall back to the default category at confidence 0 and clear
-/// the event facts. The caller queues the plan with [`force_queue_non_notify`].
+/// trustworthy.
 pub fn force_decryption_failure(classification: &mut Classification, cats: &CategorySet) {
-    classification.category = cats.default_category.clone();
-    classification.confidence = 0.0;
-    classification.reason = DECRYPTION_FAILED_REASON.to_string();
-    classification.facts.event = None;
+    force_review_fallback(classification, cats, DECRYPTION_FAILED_REASON);
+}
+
+/// Apply the nested-S/MIME fallback to one classification (design §5).
+///
+/// Two layers are not supported, so the only available bytes are ciphertext:
+/// nothing derived from them may trigger an action.
+pub fn force_nested_smime(classification: &mut Classification, cats: &CategorySet) {
+    force_review_fallback(classification, cats, NESTED_SMIME_REASON);
 }
 
 /// One message prepared for S/MIME and then extracted (design §5).
@@ -147,7 +166,11 @@ pub fn prepare_and_extract(
         None => crate::smime::passthrough(raw),
     };
     let mut extracted = extract::extract(&prepared.content, max_chars)?;
-    if let Some(outer_id) = prepared.outer_message_id {
+    // Only an S/MIME message replaces its content: plain mail keeps the
+    // extractor's own Message-ID normalization.
+    if (prepared.facts.encrypted || prepared.facts.signed)
+        && let Some(outer_id) = prepared.outer_message_id
+    {
         extracted.message_id = outer_id;
     }
     extracted.smime = prepared.facts;
@@ -414,8 +437,15 @@ pub fn poll_folder(
         if decryption_failed {
             force_decryption_failure(&mut cls, deps.cats);
         }
+        // A nested envelope leaves only ciphertext to extract (design §5):
+        // hold it for review exactly like a failed decryption, with its own
+        // reason.
+        let nested_smime = ex.smime.error.as_deref() == Some("nested");
+        if nested_smime {
+            force_nested_smime(&mut cls, deps.cats);
+        }
         let mut plan = policy::resolve(deps.cats, &cls, &deps.policy);
-        if ics_outcome == IcsOutcome::Rejected || decryption_failed {
+        if ics_outcome == IcsOutcome::Rejected || decryption_failed || nested_smime {
             force_queue_non_notify(&mut plan);
         }
         deps.state.clear_attempt(&skey);
@@ -600,7 +630,7 @@ mod tests {
     use crate::llm::Classifier;
     use crate::model::{
         Action, Classification, EventFacts, Extracted, Facts, Mode, PlanItem, SmimeDecryption,
-        SmimeEvent, SmimeFacts, SmimeSignature, SmimeTrust,
+        SmimeEvent, SmimeFacts, SmimeSignature, SmimeTrust, Urgency,
     };
     use crate::policy::{PolicyCtx, SmimeGate};
     use crate::store::state::State;
@@ -1687,6 +1717,22 @@ exit 2
         config
     }
 
+    /// [`cats`] with a `notify` in the default category, so the S/MIME review
+    /// fallbacks can prove that notify stays `Auto`.
+    fn cats_with_default_notify() -> CategorySet {
+        let mut cats = cats();
+        let default = cats.default_category.clone();
+        let category = cats
+            .categories
+            .iter_mut()
+            .find(|category| category.slug == default)
+            .expect("default category present");
+        category.auto.push(Action::Notify {
+            urgency: Urgency::Normal,
+        });
+        cats
+    }
+
     #[test]
     fn encrypted_mail_is_decrypted_before_extraction() {
         let _lock = crate::smime::test_support::lock_fake_tools();
@@ -1734,7 +1780,7 @@ exit 2
         mail.add_raw(1, SMIME_ENVELOPED);
         // A zero threshold makes the explicit fallback the only reason the
         // category, confidence and action mode change.
-        let mut cats = cats();
+        let mut cats = cats_with_default_notify();
         cats.confidence_threshold = 0.0;
         let hallucinated = Facts {
             event: Some(EventFacts {
@@ -1770,13 +1816,87 @@ exit 2
         assert!(m.facts.event.is_none(), "no event facts without a body");
         assert_eq!(
             m.plan,
-            vec![PlanItem {
-                action: Action::ImapMove {
-                    folder: "Unsorted".into()
+            vec![
+                PlanItem {
+                    action: Action::ImapMove {
+                        folder: "Unsorted".into()
+                    },
+                    mode: Mode::Queue,
                 },
-                mode: Mode::Queue,
-            }],
-            "every non-notify action must be queued"
+                PlanItem {
+                    action: Action::Notify {
+                        urgency: Urgency::Normal
+                    },
+                    mode: Mode::Auto,
+                },
+            ],
+            "every non-notify action must be queued; notify stays auto"
+        );
+    }
+
+    #[test]
+    fn nested_smime_forces_default_and_queues_actions() {
+        let _lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        // Decrypting the outer envelope yields another envelope: one layer
+        // too many (design §5), so only ciphertext is left to extract.
+        let decrypted = dir.path().join("decrypted.eml");
+        std::fs::write(&decrypted, SMIME_ENVELOPED).unwrap();
+        let config = config_with_smime(dir.path(), &decrypted, 0, 1, None);
+        let mut mail = FakeMail::new(1);
+        mail.add_raw(1, SMIME_ENVELOPED);
+        let mut cats = cats_with_default_notify();
+        cats.confidence_threshold = 0.0;
+        let hallucinated = Facts {
+            event: Some(EventFacts {
+                summary: "Hallucinated".into(),
+                start: "2026-12-02T10:00:00Z".into(),
+                end: None,
+                location: None,
+                organizer: None,
+            }),
+            ..Facts::default()
+        };
+        let mut classifier = FakeClassifier::new("invoice", 0.9).with_facts(hallucinated);
+        let mut state = State::default();
+        let mut deps = PollDeps {
+            mail: &mut mail,
+            classifier: &mut classifier,
+            state: &mut state,
+            cats: &cats,
+            cfg: &config,
+            policy: ctx(),
+        };
+
+        let (stats, msgs) =
+            poll_folder(&mut deps, "work", "INBOX", &config.accounts["work"]).unwrap();
+
+        assert_eq!(stats.fetched, 1);
+        let m = &msgs[0];
+        assert_eq!(m.smime.decryption, SmimeDecryption::Ok);
+        assert_eq!(m.smime.error.as_deref(), Some("nested"));
+        assert_eq!(m.smime_events[0].result, "nested");
+        assert_eq!(m.category, "needs-review", "default category forced");
+        assert_eq!(m.confidence, 0.0);
+        assert_eq!(m.reason, NESTED_SMIME_REASON);
+        assert!(m.facts.event.is_none(), "no event facts without a body");
+        assert_eq!(
+            m.plan,
+            vec![
+                PlanItem {
+                    action: Action::ImapMove {
+                        folder: "Unsorted".into()
+                    },
+                    mode: Mode::Queue,
+                },
+                PlanItem {
+                    action: Action::Notify {
+                        urgency: Urgency::Normal
+                    },
+                    mode: Mode::Auto,
+                },
+            ],
+            "every non-notify action must be queued; notify stays auto"
         );
     }
 
@@ -1864,6 +1984,34 @@ exit 2
             !state.is_seen(&key("inner@example.org")),
             "the decrypted inner Message-ID must not own the dedupe key"
         );
+    }
+
+    #[test]
+    fn plain_mail_keeps_the_extractors_message_id() {
+        // The raw header reader keeps the trailing comment; the extractor
+        // normalizes it away. Plain mail must keep the extractor's value:
+        // only S/MIME content replacement justifies the outer override.
+        let raw = "From: Alice <alice@example.org>\r\nTo: me@example.org\r\n\
+                   Subject: Plain\r\nMessage-ID: <plain@example.org> (comment)\r\n\r\n\
+                   body\r\n";
+        let mut mail = FakeMail::new(1);
+        mail.add_raw(1, raw.as_bytes());
+
+        let (stats, msgs, _state) = run_poll(
+            mail,
+            FakeClassifier::new("invoice", 0.9),
+            State::default(),
+            cfg(),
+        );
+
+        assert_eq!(stats.fetched, 1);
+        let m = &msgs[0];
+        assert_eq!(m.smime, SmimeFacts::default(), "plain mail is not S/MIME");
+        assert_eq!(
+            m.msg.message_id, "plain@example.org",
+            "the extractor normalization must win for plain mail"
+        );
+        assert_eq!(m.seen_key, key("plain@example.org"));
     }
 
     // --- S/MIME facts and events (spec §5) ---
