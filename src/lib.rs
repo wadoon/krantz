@@ -4,6 +4,7 @@
 //! the binary (`src/main.rs`) is a thin clap dispatch over it.
 
 pub mod actions;
+pub mod audit;
 pub mod caldav;
 pub mod categories;
 pub mod cli;
@@ -13,6 +14,7 @@ pub mod ics;
 pub mod imapx;
 pub mod llm;
 pub mod model;
+pub mod notify;
 pub mod paths;
 pub mod policy;
 pub mod secrets;

@@ -5,6 +5,7 @@
 //! `execute_action`, land with the integration batch.
 
 pub mod calendar;
+pub mod command;
 
 /// What executing one action achieved.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
