@@ -1,9 +1,14 @@
-//! S/MIME envelope detection, the NSS identity bridge, and, later,
+//! S/MIME envelope detection, the NSS identity bridge, and bounded OpenSSL
 //! decryption and verification.
 //!
 //! Detection only looks at the raw top-level headers; it never parses the
 //! body. The NSS bridge touches key material only inside a transient `0600`
-//! directory owned by the caller.
+//! directory owned by the caller. Decryption and verification run through
+//! [`crate::bounded::run`] with argv only, capped output, and a timeout.
+
+use std::time::Duration;
+
+use crate::config::SmimeConfig;
 
 mod detect;
 mod nss;
@@ -15,6 +20,11 @@ pub use nss::{
     tool_version, trusted_ca_bundle,
 };
 pub use openssl::{VerifyOutput, decrypt, verify};
+
+/// Bound for one S/MIME tool call, from the account's configuration.
+pub(crate) fn tool_timeout(cfg: &SmimeConfig) -> Duration {
+    Duration::from_secs(cfg.openssl_timeout_seconds.max(1))
+}
 
 #[cfg(test)]
 pub(crate) use nss::{cache_entries_for_test, seed_cache_for_test};

@@ -7,13 +7,13 @@
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
 use crate::bounded;
 use crate::child;
 use crate::config::SmimeConfig;
+use crate::smime::tool_timeout;
 
 /// The decrypted or verified content is parsed like any other message, so it
 /// is capped before it leaves this module (design §5: 8 MiB).
@@ -102,7 +102,7 @@ fn run_openssl(
     let mut cmd = Command::new(program);
     cmd.args(args);
     child::remove_sensitive_env(&mut cmd);
-    let output = bounded::run(&mut cmd, stdin, timeout(cfg), max_stdout + 1)
+    let output = bounded::run(&mut cmd, stdin, tool_timeout(cfg), max_stdout + 1)
         .with_context(|| format!("running {program} to {operation}"))?;
     if output.status != Some(0) {
         bail!(
@@ -140,6 +140,9 @@ fn read_signer(cfg: &SmimeConfig, path: &Path) -> Option<String> {
 }
 
 /// Turn `openssl x509 -noout -email -subject` output into a display name.
+///
+/// OpenSSL prints each email address on its own bare line, then `subject=...`.
+/// The `email=` form is tolerated as well.
 fn parse_signer_text(text: &str) -> Option<String> {
     let mut email = None;
     let mut subject = None;
@@ -147,7 +150,7 @@ fn parse_signer_text(text: &str) -> Option<String> {
         let line = line.trim();
         if let Some(value) = line.strip_prefix("email=") {
             let value = value.trim();
-            if value.contains('@') {
+            if looks_like_email(value) {
                 email = Some(value.to_owned());
             }
         } else if let Some(value) = line.strip_prefix("subject=") {
@@ -155,6 +158,8 @@ fn parse_signer_text(text: &str) -> Option<String> {
             if !value.is_empty() {
                 subject = Some(value.to_owned());
             }
+        } else if looks_like_email(line) {
+            email = Some(line.to_owned());
         }
     }
     let common_name = subject.as_deref().and_then(common_name);
@@ -163,6 +168,17 @@ fn parse_signer_text(text: &str) -> Option<String> {
         (Some(name), None) => Some(name),
         (None, Some(email)) => Some(email),
         (None, None) => subject,
+    }
+}
+
+/// A single bare token with one non-empty local part and domain.
+fn looks_like_email(value: &str) -> bool {
+    if value.is_empty() || value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    match value.split_once('@') {
+        Some((local, domain)) => !local.is_empty() && !domain.is_empty() && !domain.contains('@'),
+        None => false,
     }
 }
 
@@ -223,10 +239,6 @@ fn unescape_dn_value(value: &str) -> String {
     out
 }
 
-fn timeout(cfg: &SmimeConfig) -> Duration {
-    Duration::from_secs(cfg.openssl_timeout_seconds.max(1))
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -256,15 +268,18 @@ mod tests {
     }
 
     /// A fake `openssl` that records every argv (one invocation per log line,
-    /// arguments separated by `\x1f`) and then runs `body`.
+    /// arguments separated by `\x1f`) and then runs `body`. `$STDIN_OUT` and
+    /// `$CA_SEEN` are per-test paths under `dir`.
     fn fake_openssl(dir: &Path, body: &str) -> String {
         let log = dir.join("argv.log");
         script(
             dir,
             "openssl",
             &format!(
-                "LOG='{}'\nfor a in \"$@\"; do printf '%s\\037' \"$a\" >> \"$LOG\"; done\nprintf '\\n' >> \"$LOG\"\n{body}",
-                log.display()
+                "LOG='{log}'\nSTDIN_OUT='{stdin}'\nCA_SEEN='{ca}'\nfor a in \"$@\"; do printf '%s\\037' \"$a\" >> \"$LOG\"; done\nprintf '\\n' >> \"$LOG\"\n{body}",
+                log = log.display(),
+                stdin = dir.join("stdin.bin").display(),
+                ca = dir.join("ca-seen").display(),
             ),
         )
     }
@@ -302,9 +317,10 @@ mod tests {
         argv.get(index + 1).map(String::as_str)
     }
 
-    /// Models a successful `openssl smime` call: writes the signer cert to the
-    /// `-signer` path, records whether a `-CAfile` existed, and prints canned
-    /// verified content. `x509` prints a subject and email.
+    /// Models a successful `openssl smime` call: saves stdin, writes the
+    /// signer cert to the `-signer` path, records whether a `-CAfile` existed,
+    /// and prints canned verified content. `x509` prints the real two-line
+    /// shape: a bare email address, then the subject.
     const VERIFY_SCRIPT: &str = r#"
 signer=""
 ca=""
@@ -317,15 +333,16 @@ for a in "$@"; do
   prev="$a"
 done
 if [ "$1" = "smime" ]; then
+  cat > "$STDIN_OUT"
   if [ -n "$signer" ]; then
     printf '%s\n' '-----BEGIN CERTIFICATE-----' 'SIGNER' '-----END CERTIFICATE-----' > "$signer"
   fi
-  if [ -n "$ca" ]; then printf '%s\n' 'CA-READ' > CA_SEEN_FILE; fi
+  if [ -n "$ca" ]; then printf '%s\n' 'CA-READ' > "$CA_SEEN"; fi
   printf 'verified-body\n'
   exit 0
 fi
 if [ "$1" = "x509" ]; then
-  printf '%s\n' 'subject=CN = Alice Smith, O = Example' 'email=alice@example.org'
+  printf '%s\n' 'alice@example.org' 'subject=CN = Alice Smith, O = Example'
   exit 0
 fi
 exit 2
@@ -339,10 +356,7 @@ exit 2
         let cfg = SmimeConfig {
             openssl: fake_openssl(
                 dir.path(),
-                &format!(
-                    "cat > '{}'\nprintf 'decrypted-body\\n'\nexit 0",
-                    stdin_path.display()
-                ),
+                "cat > \"$STDIN_OUT\"\nprintf 'decrypted-body\\n'\nexit 0",
             ),
             ..base_cfg(dir.path())
         };
@@ -386,6 +400,11 @@ exit 2
             out.signer.as_deref(),
             Some("Alice Smith <alice@example.org>")
         );
+        assert_eq!(
+            fs::read(dir.path().join("stdin.bin")).expect("fake openssl wrote stdin"),
+            b"raw signed\n",
+            "the raw message must go to stdin"
+        );
         let calls = invocations(dir.path());
         assert_eq!(calls.len(), 2, "smime and x509 expected: {calls:?}");
         let argv = &calls[0];
@@ -415,9 +434,8 @@ exit 2
         let _lock = lock_fake_tools();
         let dir = tempfile::tempdir().expect("temp dir");
         let ca_seen = dir.path().join("ca-seen");
-        let body = VERIFY_SCRIPT.replace("CA_SEEN_FILE", &format!("'{}'", ca_seen.display()));
         let cfg = SmimeConfig {
-            openssl: fake_openssl(dir.path(), &body),
+            openssl: fake_openssl(dir.path(), VERIFY_SCRIPT),
             ..base_cfg(dir.path())
         };
         let ca = dir.path().join("trust.pem");
@@ -442,6 +460,11 @@ exit 2
             "a CA bundle means no -noverify: {argv:?}"
         );
         assert!(ca_seen.exists(), "openssl could not read the CA file");
+        assert_eq!(
+            fs::read(dir.path().join("stdin.bin")).expect("fake openssl wrote stdin"),
+            b"raw signed\n",
+            "the raw message must go to stdin"
+        );
     }
 
     #[test]
@@ -487,7 +510,7 @@ exit 2
         let _lock = lock_fake_tools();
         let dir = tempfile::tempdir().expect("temp dir");
         let cfg = SmimeConfig {
-            openssl: fake_openssl(dir.path(), "exec /usr/bin/head -c 104857600 /dev/zero"),
+            openssl: fake_openssl(dir.path(), "exec head -c 104857600 /dev/zero"),
             ..base_cfg(dir.path())
         };
         let identity = dir.path().join("identity.pem");
@@ -508,10 +531,17 @@ exit 2
 
     #[test]
     fn signer_text_prefers_common_name_and_email() {
+        // Real `openssl x509 -noout -email -subject` prints the bare address
+        // first, then the subject.
         assert_eq!(
-            parse_signer_text("subject=CN = Alice Smith, O = Example\nemail=alice@example.org\n")
+            parse_signer_text("alice@example.org\nsubject=CN = Alice Smith, O = Example\n")
                 .as_deref(),
             Some("Alice Smith <alice@example.org>")
+        );
+        assert_eq!(
+            parse_signer_text("bob@example.org\n").as_deref(),
+            Some("bob@example.org"),
+            "a certificate without a subject still reports its bare email"
         );
         assert_eq!(
             parse_signer_text("subject=CN=Bob Jones\n").as_deref(),
@@ -519,7 +549,8 @@ exit 2
         );
         assert_eq!(
             parse_signer_text("email=carol@example.org\n").as_deref(),
-            Some("carol@example.org")
+            Some("carol@example.org"),
+            "the `email=` form is still tolerated"
         );
         assert_eq!(
             parse_signer_text("subject=O=Example\n").as_deref(),
@@ -529,6 +560,11 @@ exit 2
             parse_signer_text(r"subject=CN=Smith\, John, O=Example").as_deref(),
             Some("Smith, John"),
             "a comma escaped by OpenSSL must stay in the CN"
+        );
+        assert_eq!(
+            parse_signer_text("not an email address\n").as_deref(),
+            None,
+            "a bare line with spaces is not an email address"
         );
         assert_eq!(parse_signer_text(""), None);
     }

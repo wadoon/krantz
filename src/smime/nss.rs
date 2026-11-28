@@ -26,6 +26,8 @@ use crate::bounded;
 use crate::child;
 use crate::config::SmimeConfig;
 
+use super::tool_timeout;
+
 /// Bound for `certutil -H` and `pk12util -H` (brief: 5 s).
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound for `password_cmd`, matching `secrets::resolve`.
@@ -630,10 +632,6 @@ fn db_arg(cfg: &SmimeConfig) -> OsString {
     let mut arg = OsString::from("sql:");
     arg.push(expand_path(&cfg.nss_db).as_os_str());
     arg
-}
-
-fn tool_timeout(cfg: &SmimeConfig) -> Duration {
-    Duration::from_secs(cfg.openssl_timeout_seconds.max(1))
 }
 
 /// Run one external tool through [`bounded::run`] and return its stdout.
