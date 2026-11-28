@@ -29,6 +29,8 @@ nss_db = "~/.pki/nssdb"           # NSS shared DB used by Evolution/GNOME
 identity = "me@example.org"       # exact nickname, or the email in the cert
 password_cmd = ["secret-tool", "lookup", "service", "krantz", "nss", "work"]
 openssl = "openssl"               # absolute path or PATH-resolved
+certutil = "certutil"             # NSS tools; absolute paths make tests hermetic
+pk12util = "pk12util"
 openssl_timeout_seconds = 30
 queue_dangerous_on_bad_signature = true
 trusted_ca_file = ""              # optional PEM bundle; empty = derive from NSS
