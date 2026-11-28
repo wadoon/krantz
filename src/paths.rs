@@ -104,7 +104,7 @@ impl Paths {
 }
 
 /// Create `dir` and any missing parents, each with mode `0700`.
-fn create_dir_all_0700(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_dir_all_0700(dir: &Path) -> std::io::Result<()> {
     match dir.symlink_metadata() {
         Ok(metadata) if metadata.is_dir() => return Ok(()),
         Ok(_) => {
