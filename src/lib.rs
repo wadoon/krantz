@@ -11,5 +11,6 @@ pub mod ics;
 pub mod llm;
 pub mod model;
 pub mod paths;
+pub mod policy;
 pub mod secrets;
 pub mod store;
