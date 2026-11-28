@@ -250,9 +250,10 @@ impl Probes for RealProbes<'_> {
         Ok(details.join("; "))
     }
 
-    /// Every S/MIME-enabled account: the NSS tools must run, the configured
-    /// identity must resolve to one certificate, and the trust bundle must
-    /// load. Nothing is decrypted and no password or key is printed.
+    /// Every S/MIME-enabled account: the OpenSSL and NSS tools must run, the
+    /// configured identity must resolve to one certificate with a private
+    /// key, and the trust bundle must load. Nothing is decrypted and no
+    /// password or key is printed.
     fn smime(&mut self) -> Result<String> {
         let cfg = self.cfg()?;
         let mut details = Vec::new();
@@ -272,6 +273,19 @@ impl Probes for RealProbes<'_> {
                     smime_cfg.identity
                 )
             })?;
+            let key = smime::key_present(smime_cfg, &identity)
+                .with_context(|| format!("account {name:?}: checking the S/MIME private key"))?;
+            let key_note = match key {
+                Some(true) => "private key present".to_string(),
+                Some(false) => bail!(
+                    "account {name:?}: the S/MIME private key for {:?} is missing from {}",
+                    identity.nickname,
+                    smime::expand_path(&smime_cfg.nss_db).display()
+                ),
+                None => "key not verified".to_string(),
+            };
+            let openssl = smime::version(smime_cfg)
+                .with_context(|| format!("account {name:?}: probing OpenSSL"))?;
             let trust = smime::trusted_ca_bundle(smime_cfg)
                 .with_context(|| format!("account {name:?}: loading the S/MIME trust bundle"))?;
             let tools = tools.lines().collect::<Vec<_>>().join(", ");
@@ -280,8 +294,8 @@ impl Probes for RealProbes<'_> {
                 None => "no trusted signer certs".to_string(),
             };
             details.push(format!(
-                "{name}: identity {:?}; {tools}; {trust}",
-                identity.nickname
+                "{name}: identity {:?}; {tools}; openssl {}: {openssl}; {key_note}; {trust}",
+                identity.nickname, smime_cfg.openssl
             ));
         }
         Ok(details.join("; "))
@@ -569,17 +583,17 @@ mod tests {
         assert_eq!(probes.smime().unwrap(), "");
     }
 
-    #[test]
-    fn check_reports_identity_and_tools() {
-        let _fake_tool_lock = crate::smime::test_support::lock_fake_tools();
-        let dir = tempfile::tempdir().unwrap();
-        let certutil = script(
-            dir.path(),
-            "certutil",
+    /// A fake `certutil` that answers `-H`, lists one personal certificate,
+    /// exports it, and answers `-K` with `key_listing` (shell body).
+    fn certutil_script(key_listing: &str) -> String {
+        format!(
             r#"
 if [ "$1" = "-H" ]; then
   printf '%s\n' 'certutil usage line' >&2
   exit 1
+fi
+if [ "$1" = "-K" ]; then
+{key_listing}
 fi
 has_a=0
 has_n=0
@@ -605,20 +619,32 @@ Certificate Nickname                                         Trust Attributes
 
 Alice                                                        u,u,u
 LIST
-"#,
-        );
-        let pk12util = script(
-            dir.path(),
-            "pk12util",
-            r#"
-if [ "$1" = "-H" ]; then
-  printf '%s\n' 'pk12util usage line' >&2
-  exit 2
-fi
-exit 9
-"#,
-        );
+"#
+        )
+    }
 
+    const OPENSSL_VERSION_SCRIPT: &str = r#"
+if [ "$1" = "version" ]; then
+  printf '%s\n' 'OpenSSL 3.0.13 30 Jan 2024'
+  exit 0
+fi
+exit 2
+"#;
+
+    const KEY_LISTING_ALICE: &str = r#"cat <<'KEYS'
+certutil: Checking token "NSS Certificate DB" in slot "NSS User Private Key and Certificate Services"
+< 0> rsa      0123456789abcdef   Alice
+KEYS
+exit 0"#;
+
+    /// A config whose `work` account has S/MIME enabled with the given fake
+    /// tools; `pk12util` is a minimal working fake.
+    fn smime_config(dir: &Path, certutil: String, openssl: String) -> Config {
+        let pk12util = script(
+            dir,
+            "pk12util",
+            "if [ \"$1\" = \"-H\" ]; then printf '%s\\n' 'pk12util usage line' >&2; exit 2; fi\nexit 9",
+        );
         let mut cfg = Config::parse(WITH_SMIME_ACCOUNT).unwrap();
         let smime = cfg
             .accounts
@@ -629,6 +655,17 @@ exit 9
             .unwrap();
         smime.certutil = certutil;
         smime.pk12util = pk12util;
+        smime.openssl = openssl;
+        cfg
+    }
+
+    #[test]
+    fn check_reports_identity_and_tools() {
+        let _fake_tool_lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let certutil = script(dir.path(), "certutil", &certutil_script(KEY_LISTING_ALICE));
+        let openssl = script(dir.path(), "openssl", OPENSSL_VERSION_SCRIPT);
+        let cfg = smime_config(dir.path(), certutil, openssl);
 
         let paths = Paths::under(dir.path());
         let mut probes = RealProbes::new(&paths);
@@ -637,7 +674,72 @@ exit 9
         let detail = probes.smime().unwrap();
         assert!(detail.contains("Alice"), "detail: {detail}");
         assert!(detail.contains("certutil:"), "detail: {detail}");
+        assert!(detail.contains("OpenSSL 3.0.13"), "detail: {detail}");
+        assert!(detail.contains("private key present"), "detail: {detail}");
         assert!(detail.contains("work"), "detail: {detail}");
+    }
+
+    #[test]
+    fn check_fails_when_the_private_key_is_missing() {
+        let _fake_tool_lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let certutil = script(
+            dir.path(),
+            "certutil",
+            &certutil_script(
+                r#"printf '%s\n' '< 0> rsa      0123456789abcdef   Bob'
+exit 0"#,
+            ),
+        );
+        let openssl = script(dir.path(), "openssl", OPENSSL_VERSION_SCRIPT);
+        let cfg = smime_config(dir.path(), certutil, openssl);
+
+        let paths = Paths::under(dir.path());
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(cfg);
+
+        let err = probes.smime().unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("private key"), "error: {message}");
+        assert!(message.contains("Alice"), "error: {message}");
+        assert!(message.contains("work"), "error: {message}");
+    }
+
+    #[test]
+    fn check_warns_when_the_key_listing_is_unreadable() {
+        let _fake_tool_lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let certutil = script(
+            dir.path(),
+            "certutil",
+            &certutil_script("printf '%s\\n' 'SEC_ERROR_BAD_PASSWORD' >&2\nexit 1"),
+        );
+        let openssl = script(dir.path(), "openssl", OPENSSL_VERSION_SCRIPT);
+        let cfg = smime_config(dir.path(), certutil, openssl);
+
+        let paths = Paths::under(dir.path());
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(cfg);
+
+        let detail = probes.smime().unwrap();
+        assert!(detail.contains("key not verified"), "detail: {detail}");
+    }
+
+    #[test]
+    fn check_fails_when_openssl_is_broken() {
+        let _fake_tool_lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let certutil = script(dir.path(), "certutil", &certutil_script(KEY_LISTING_ALICE));
+        let cfg = smime_config(dir.path(), certutil, "/bin/false".to_owned());
+
+        let paths = Paths::under(dir.path());
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(cfg);
+
+        let err = probes.smime().unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("OpenSSL"), "error: {message}");
+        assert!(message.contains("/bin/false"), "error: {message}");
     }
 
     #[test]

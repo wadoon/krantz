@@ -21,6 +21,8 @@ use crate::smime::tool_timeout;
 const OUTPUT_CAP: usize = 8 * 1024 * 1024;
 /// `openssl x509` prints two short lines; this is ample.
 const SIGNER_CAP: usize = 64 * 1024;
+/// `openssl version` prints one short line.
+const VERSION_CAP: usize = 16 * 1024;
 /// OpenSSL writes the signer certificate here, inside our transient directory.
 const SIGNER_FILE: &str = "signer.pem";
 
@@ -69,6 +71,30 @@ impl From<anyhow::Error> for VerifyError {
     fn from(err: anyhow::Error) -> Self {
         VerifyError::Tool(err)
     }
+}
+
+/// Read the first `openssl version` line, proving the configured binary runs.
+///
+/// The returned line is display data for `krantz check`; a non-zero exit or
+/// empty output is an error so a broken `smime.openssl` fails the check.
+pub fn version(cfg: &SmimeConfig) -> Result<String> {
+    let stdout = run_openssl(
+        cfg,
+        &[OsString::from("version")],
+        b"",
+        VERSION_CAP,
+        "read the OpenSSL version",
+    )?;
+    first_line(&stdout).with_context(|| format!("{} printed no OpenSSL version", cfg.openssl))
+}
+
+/// The first non-empty line of a tool's stdout.
+fn first_line(bytes: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
 }
 
 /// Decrypt one enveloped S/MIME message with the identity PEM.
@@ -702,6 +728,67 @@ exit 2
             err.contains(&OUTPUT_CAP.to_string()),
             "error should name the {OUTPUT_CAP}-byte cap: {err}"
         );
+    }
+
+    #[test]
+    fn version_reads_the_first_line() {
+        let _lock = lock_fake_tools();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cfg = SmimeConfig {
+            openssl: script(
+                dir.path(),
+                "openssl",
+                r#"
+if [ "$1" = "version" ]; then
+  printf '%s\n' 'OpenSSL 3.0.13 30 Jan 2024' 'built on: reproducible build'
+  exit 0
+fi
+exit 2
+"#,
+            ),
+            ..base_cfg(dir.path())
+        };
+
+        assert_eq!(
+            version(&cfg).expect("version should succeed"),
+            "OpenSSL 3.0.13 30 Jan 2024"
+        );
+    }
+
+    #[test]
+    fn version_fails_for_a_broken_binary() {
+        let _lock = lock_fake_tools();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cfg = SmimeConfig {
+            openssl: script(
+                dir.path(),
+                "openssl",
+                "printf '%s\\n' 'SECRET-STDERR' >&2\nexit 1",
+            ),
+            ..base_cfg(dir.path())
+        };
+
+        let err = version(&cfg)
+            .expect_err("a non-zero openssl version must fail")
+            .to_string();
+        assert!(err.contains("openssl"), "error: {err}");
+        assert!(err.contains("OpenSSL version"), "error: {err}");
+        assert!(!err.contains("SECRET-STDERR"), "stderr leaked: {err}");
+    }
+
+    #[test]
+    fn version_fails_without_output() {
+        let _lock = lock_fake_tools();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cfg = SmimeConfig {
+            openssl: script(dir.path(), "openssl", "exit 0"),
+            ..base_cfg(dir.path())
+        };
+
+        let err = version(&cfg)
+            .expect_err("empty version output must fail")
+            .to_string();
+        assert!(err.contains("printed no OpenSSL version"), "error: {err}");
     }
 
     #[test]

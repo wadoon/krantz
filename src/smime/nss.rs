@@ -336,6 +336,106 @@ fn cert_email(cfg: &SmimeConfig, nickname: &str) -> Result<Option<String>> {
     Ok(subject_email(&String::from_utf8_lossy(&detail)))
 }
 
+/// Check whether the identity's nickname appears in `certutil -K`.
+///
+/// `Some(true)`/`Some(false)` means the key listing was read and says whether
+/// the nickname is there. `None` means the listing could not be read (the
+/// password source failed, the tool exited non-zero, or it could not run), so
+/// `krantz check` can warn instead of failing. The database password only ever
+/// goes through a transient `0600` file, never argv.
+pub fn key_present(cfg: &SmimeConfig, id: &NssIdentity) -> Result<Option<bool>> {
+    let dir = tempfile::Builder::new()
+        .prefix("krantz-smime-keys-")
+        .tempdir()
+        .context("creating the S/MIME key-check directory")?;
+    let password_path = dir.path().join(DB_PASSWORD_FILE);
+
+    let password = match resolve_db_password(cfg) {
+        Ok(password) => password,
+        Err(err) => {
+            log::debug!("the NSS password source failed while checking the private key: {err}");
+            return Ok(None);
+        }
+    };
+
+    let mut args = vec![OsString::from("-K"), OsString::from("-d"), db_arg(cfg)];
+    if let Some(password) = password {
+        create_private(&password_path, password.as_bytes())?;
+        args.push(OsString::from("-f"));
+        args.push(password_path.as_os_str().to_os_string());
+    }
+
+    let mut cmd = Command::new(&cfg.certutil);
+    cmd.args(&args);
+    child::remove_sensitive_env(&mut cmd);
+    let output = match bounded::run(&mut cmd, b"", tool_timeout(cfg), LIST_CAP) {
+        Ok(output) => output,
+        Err(err) => {
+            log::debug!(
+                "could not run certutil -K against {}: {err}",
+                expand_path(&cfg.nss_db).display()
+            );
+            return Ok(None);
+        }
+    };
+    if output.status != Some(0) {
+        log::debug!(
+            "certutil -K against {} exited with {}",
+            expand_path(&cfg.nss_db).display(),
+            output.status.unwrap_or(-1)
+        );
+        return Ok(None);
+    }
+
+    let nicknames = parse_key_listing(&String::from_utf8_lossy(&output.stdout));
+    Ok(Some(
+        nicknames.iter().any(|nickname| nickname == &id.nickname),
+    ))
+}
+
+/// Parse the nickname column of a `certutil -K` listing.
+///
+/// A row is `< 0> rsa      <key-id>   <nickname>`; the nickname may contain
+/// spaces and is preserved verbatim. The key type and key id are the first
+/// two whitespace-separated fields after the slot.
+fn parse_key_listing(text: &str) -> Vec<String> {
+    let mut nicknames = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_start();
+        let Some(rest) = line.strip_prefix('<') else {
+            continue;
+        };
+        let Some(close) = rest.find('>') else {
+            continue;
+        };
+        let Some(after_kind) = take_token(&rest[close + 1..]) else {
+            continue;
+        };
+        let Some(after_id) = take_token(after_kind) else {
+            continue;
+        };
+        // Tolerate a key id that is absent from an otherwise valid row.
+        let nickname = match after_id.trim() {
+            "" => after_kind.trim(),
+            nickname => nickname,
+        };
+        if !nickname.is_empty() {
+            nicknames.push(nickname.to_owned());
+        }
+    }
+    nicknames
+}
+
+/// Consume one leading whitespace-separated token; return what follows.
+fn take_token(text: &str) -> Option<&str> {
+    let text = text.trim_start();
+    if text.is_empty() {
+        return None;
+    }
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    Some(&text[end..])
+}
+
 /// Export the identity's key and certificate as a combined PEM file in `dir`.
 ///
 /// The caller owns `dir` (a `TempDir`) and drops it after the OpenSSL call.
@@ -464,6 +564,13 @@ fn trusted_ca_bundle_uncached(cfg: &SmimeConfig) -> Result<Option<Vec<u8>>> {
         if bytes.iter().all(u8::is_ascii_whitespace) {
             return Ok(None);
         }
+        if !contains_pem_certificate(&bytes) {
+            bail!(
+                "the S/MIME trusted CA file {} does not contain a complete \
+                 PEM certificate block",
+                path.display()
+            );
+        }
         return Ok(Some(bytes));
     }
 
@@ -517,6 +624,33 @@ fn read_capped(path: &Path, cap: usize, what: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// A non-empty PEM bundle must contain at least one complete certificate
+/// block; `openssl -CAfile` would otherwise fail much later with a vaguer
+/// message.
+fn contains_pem_certificate(bytes: &[u8]) -> bool {
+    const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    const END: &[u8] = b"-----END CERTIFICATE-----";
+    let mut rest = bytes;
+    while let Some(begin) = find_bytes(rest, BEGIN) {
+        let after = &rest[begin + BEGIN.len()..];
+        if find_bytes(after, END).is_some() {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// The position of `needle` in `haystack`, without an extra dependency.
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
 /// Expand a leading `~/` (or a bare `~`) against `HOME`; other paths pass
 /// through unchanged.
 pub fn expand_path(s: &str) -> PathBuf {
@@ -566,7 +700,13 @@ fn list_certs(cfg: &SmimeConfig) -> Result<Vec<CertEntry>> {
         tool_timeout(cfg),
         LIST_CAP,
         "list the NSS certificate database",
-    )?;
+    )
+    .with_context(|| {
+        format!(
+            "listing the NSS certificate database at {}",
+            expand_path(&cfg.nss_db).display()
+        )
+    })?;
     Ok(parse_cert_listing(&String::from_utf8_lossy(&stdout)))
 }
 
@@ -1637,7 +1777,11 @@ LIST
         let _fake_tool_lock = fake_tool_lock();
         let dir = tempfile::tempdir().expect("temp dir");
         let bundle_path = dir.path().join("ca.pem");
-        fs::write(&bundle_path, "-----BEGIN CERTIFICATE-----\nFILE-CA\n").expect("write bundle");
+        fs::write(
+            &bundle_path,
+            "-----BEGIN CERTIFICATE-----\nFILE-CA\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write bundle");
         let mut cfg = base_cfg(dir.path());
         cfg.trusted_ca_file = bundle_path.to_string_lossy().into_owned();
         cfg.certutil = "/nonexistent/certutil".to_owned();
@@ -1747,6 +1891,190 @@ exit 1
             .to_string();
         assert!(err.contains("missing-certutil"), "error: {err}");
         assert!(!err.contains("--secret"), "argv leaked: {err}");
+    }
+
+    #[test]
+    fn key_present_finds_the_nickname_and_uses_a_private_password_file() {
+        let _fake_tool_lock = fake_tool_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let seen = dir.path().join("seen-password");
+        let mode = dir.path().join("seen-mode");
+        let password = script(dir.path(), "password", "printf 'dbsecret\\n'");
+        let mut cfg = base_cfg(dir.path());
+        cfg.password_cmd = vec![password];
+        cfg.certutil = script(
+            dir.path(),
+            "certutil",
+            &format!(
+                r#"
+if [ "$1" = "-H" ]; then exit 1; fi
+pw=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -f) shift; pw="$1" ;;
+  esac
+  shift
+done
+[ -n "$pw" ] || exit 3
+stat -c %a "$pw" > '{mode}'
+cat "$pw" > '{seen}'
+cat <<'LIST'
+certutil: Checking token "NSS Certificate DB" in slot "NSS User Private Key and Certificate Services"
+< 0> rsa      0123456789abcdef   Alice Smith
+LIST
+"#,
+                mode = mode.display(),
+                seen = seen.display()
+            ),
+        );
+
+        let id = NssIdentity {
+            nickname: "Alice Smith".to_owned(),
+            cert_pem: Vec::new(),
+        };
+
+        assert_eq!(key_present(&cfg, &id).expect("key listing"), Some(true));
+        assert_eq!(
+            fs::read_to_string(&mode).expect("password file mode"),
+            "600\n",
+            "the NSS password file must be 0600"
+        );
+        assert_eq!(
+            fs::read_to_string(&seen).expect("password file contents"),
+            "dbsecret"
+        );
+    }
+
+    #[test]
+    fn key_present_reports_an_absent_nickname_and_omits_f_without_a_password() {
+        let _fake_tool_lock = fake_tool_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut cfg = base_cfg(dir.path());
+        cfg.certutil = script(
+            dir.path(),
+            "certutil",
+            r#"
+if [ "$1" = "-H" ]; then exit 1; fi
+for a in "$@"; do
+  if [ "$a" = "-f" ]; then exit 3; fi
+done
+cat <<'LIST'
+certutil: Checking token "NSS Certificate DB" in slot "NSS User Private Key and Certificate Services"
+< 0> rsa      0123456789abcdef   Bob Jones
+LIST
+"#,
+        );
+
+        let id = NssIdentity {
+            nickname: "Alice Smith".to_owned(),
+            cert_pem: Vec::new(),
+        };
+
+        assert_eq!(key_present(&cfg, &id).expect("key listing"), Some(false));
+    }
+
+    #[test]
+    fn key_present_is_none_when_the_listing_fails() {
+        let _fake_tool_lock = fake_tool_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut cfg = base_cfg(dir.path());
+        cfg.certutil = script(
+            dir.path(),
+            "certutil",
+            r#"
+if [ "$1" = "-H" ]; then exit 1; fi
+printf '%s\n' 'certutil: SEC_ERROR_BAD_PASSWORD: bad password' >&2
+exit 1
+"#,
+        );
+
+        let id = NssIdentity {
+            nickname: "Alice Smith".to_owned(),
+            cert_pem: Vec::new(),
+        };
+
+        assert_eq!(
+            key_present(&cfg, &id).expect("an unreadable listing is not an error"),
+            None
+        );
+    }
+
+    #[test]
+    fn key_present_is_none_when_the_password_source_fails() {
+        let _fake_tool_lock = fake_tool_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut cfg = base_cfg(dir.path());
+        cfg.password_cmd = vec![script(dir.path(), "password", "exit 7")];
+        cfg.certutil = script(
+            dir.path(),
+            "certutil",
+            "if [ \"$1\" = \"-H\" ]; then exit 1; fi\nexit 0",
+        );
+
+        let id = NssIdentity {
+            nickname: "Alice Smith".to_owned(),
+            cert_pem: Vec::new(),
+        };
+
+        assert_eq!(
+            key_present(&cfg, &id).expect("a missing password is not an error"),
+            None
+        );
+    }
+
+    #[test]
+    fn list_failure_names_the_expanded_nss_db_path() {
+        let _fake_tool_lock = fake_tool_lock();
+        clear_identity_cache();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut cfg = base_cfg(dir.path());
+        cfg.certutil = script(
+            dir.path(),
+            "certutil",
+            r#"
+if [ "$1" = "-H" ]; then exit 1; fi
+if [ "$1" = "-L" ]; then printf 'nss database error\n' >&2; exit 1; fi
+exit 9
+"#,
+        );
+
+        let err = format!(
+            "{:#}",
+            resolve_identity(&cfg).expect_err("the listing must fail")
+        );
+        let expected = expand_path(&cfg.nss_db).display().to_string();
+        assert!(
+            err.contains(&expected),
+            "the expanded nss_db path {expected:?} is missing from {err}"
+        );
+    }
+
+    #[test]
+    fn malformed_trusted_ca_file_is_an_error() {
+        let _fake_tool_lock = fake_tool_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("ca.pem");
+        let mut cfg = base_cfg(dir.path());
+        cfg.trusted_ca_file = path.to_string_lossy().into_owned();
+        cfg.certutil = "/nonexistent/certutil".to_owned();
+
+        fs::write(&path, "this is not a PEM certificate\n").expect("write malformed bundle");
+        let err = trusted_ca_bundle(&cfg)
+            .expect_err("a non-PEM bundle must be refused")
+            .to_string();
+        assert!(err.contains("PEM"), "error: {err}");
+        assert!(err.contains("ca.pem"), "error: {err}");
+
+        fs::write(&path, "-----BEGIN CERTIFICATE-----\nTRUNCATED\n")
+            .expect("write truncated bundle");
+        clear_identity_cache();
+        let err = trusted_ca_bundle(&cfg)
+            .expect_err("a missing END marker must be refused")
+            .to_string();
+        assert!(
+            err.contains("complete PEM certificate block"),
+            "error: {err}"
+        );
     }
 
     #[test]
