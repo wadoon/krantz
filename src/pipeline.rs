@@ -27,6 +27,8 @@
 //! yet.
 #![allow(dead_code)]
 
+use std::collections::BTreeSet;
+
 use chrono::{SecondsFormat, Utc};
 use sha2::Digest;
 
@@ -67,6 +69,9 @@ pub struct FailedNotice {
     /// Known only when the message was extracted and classified.
     pub subject: Option<String>,
     pub from: Option<String>,
+    /// The attempt/dedupe key; the runtime derives a stable failed-file id
+    /// from it so a re-report after a crash overwrites the same file.
+    pub key: String,
     pub error: String,
 }
 
@@ -127,6 +132,17 @@ pub fn poll_folder(
         .select(folder)
         .with_context(|| format!("selecting {folder:?} on account {account}"))?;
     let key = cursor_key(account, folder);
+    // A changed UIDVALIDITY invalidates every pre-extraction attempt key for
+    // this mailbox: the same `account|folder|uidvalidity|uid` no longer names
+    // the same message.
+    let uidvalidity_changed = deps
+        .state
+        .cursor(&key)
+        .is_some_and(|cursor| cursor.uidvalidity != uidvalidity);
+    if uidvalidity_changed {
+        deps.state
+            .clear_attempts_with_prefix(&format!("{account}|{folder}|"));
+    }
     // A missing cursor or a UIDVALIDITY mismatch (the mailbox was reset or
     // rebuilt) means the stored last_uid is untrustworthy: rescan the last
     // 7 days instead.
@@ -162,6 +178,9 @@ pub fn poll_folder(
     let mut out: Vec<ClassifiedMessage> = Vec::new();
     let mut max_uid: Option<u32> = None;
     let mut fail_min: Option<u32> = None;
+    // Duplicate deliveries of one Message-ID share an attempt key; the cap
+    // counts polls, not copies seen within one poll.
+    let mut incremented: BTreeSet<String> = BTreeSet::new();
 
     for uid in uids {
         max_uid = max_uid.max(Some(uid));
@@ -176,10 +195,17 @@ pub fn poll_folder(
                     message_id: "",
                     subject: None,
                     from: None,
-                    key: attempt_key(account, folder, uid, None),
+                    key: attempt_key(account, folder, uidvalidity, uid, None),
                     permanent: is_permanent_fetch_error(&err),
                 };
-                handle_failure(deps.state, &mut stats, &mut fail_min, failure, &err);
+                handle_failure(
+                    deps.state,
+                    &mut stats,
+                    &mut fail_min,
+                    &mut incremented,
+                    failure,
+                    &err,
+                );
                 log::warn!("{account}/{folder}: fetching uid {uid} failed: {err}");
                 continue;
             }
@@ -197,10 +223,17 @@ pub fn poll_folder(
                     message_id: "",
                     subject: None,
                     from: None,
-                    key: attempt_key(account, folder, uid, None),
+                    key: attempt_key(account, folder, uidvalidity, uid, None),
                     permanent: true,
                 };
-                handle_failure(deps.state, &mut stats, &mut fail_min, failure, &err);
+                handle_failure(
+                    deps.state,
+                    &mut stats,
+                    &mut fail_min,
+                    &mut incremented,
+                    failure,
+                    &err,
+                );
                 log::warn!("{account}/{folder}: extracting uid {uid} failed: {err}");
                 continue;
             }
@@ -225,7 +258,14 @@ pub fn poll_folder(
                     key: skey.clone(),
                     permanent: false,
                 };
-                handle_failure(deps.state, &mut stats, &mut fail_min, failure, &err);
+                handle_failure(
+                    deps.state,
+                    &mut stats,
+                    &mut fail_min,
+                    &mut incremented,
+                    failure,
+                    &err,
+                );
                 log::warn!("{account}/{folder}: classifying uid {uid} failed: {err}");
                 continue;
             }
@@ -235,6 +275,7 @@ pub fn poll_folder(
         // it falls back to the default category with every non-notify action
         // queued.
         let mut ics_override = false;
+        let mut ics_rejected = false;
         if let Some(ics) = ex.ics.as_deref() {
             match crate::ics::parse_invite(ics) {
                 Ok(Some(event)) => {
@@ -248,13 +289,16 @@ pub fn poll_folder(
                     cls.confidence = 0.0;
                     cls.reason = "invalid calendar invite".to_string();
                     cls.facts.event = None;
+                    ics_rejected = true;
                 }
             }
         }
         let mut plan = policy::resolve(deps.cats, &cls, &deps.policy);
-        if cls.reason == "invalid calendar invite" {
+        if ics_rejected {
             // The default category is notify-only in a parsed set, but this
-            // guarantees the rule regardless of how the set was built.
+            // guarantees the rule regardless of how the set was built (e.g. a
+            // zero confidence threshold, or a model that emitted the same
+            // reason string).
             for item in &mut plan {
                 if !matches!(item.action, Action::Notify { .. }) {
                     item.mode = Mode::Queue;
@@ -318,7 +362,8 @@ struct Failure<'a> {
     subject: Option<&'a str>,
     from: Option<&'a str>,
     /// The attempts key: the seen key when the Message-ID is known, else a
-    /// per-UID key (a fetch failure has no Message-ID to hash).
+    /// per-mailbox-position key including the UIDVALIDITY (a fetch failure
+    /// has no Message-ID to hash).
     key: String,
     permanent: bool,
 }
@@ -330,39 +375,46 @@ fn handle_failure(
     state: &mut State,
     stats: &mut PollStats,
     fail_min: &mut Option<u32>,
+    incremented: &mut BTreeSet<String>,
     failure: Failure<'_>,
     err: &anyhow::Error,
 ) {
     stats.errors += 1;
-    let attempts = state.bump_attempt(&failure.key);
+    // Already failed on an earlier poll (or earlier in this poll): never
+    // notify or hold the cursor for it again.
+    if state.is_seen(&failure.key) {
+        return;
+    }
+    let attempts = if incremented.insert(failure.key.clone()) {
+        state.bump_attempt(&failure.key)
+    } else {
+        state.attempts.get(&failure.key).copied().unwrap_or(0)
+    };
     if failure.permanent || attempts >= MAX_ATTEMPTS {
-        // A repeated permanent failure (while an earlier transient UID holds
-        // the cursor) is already seen: do not notify about it again.
-        if !state.is_seen(&failure.key) {
-            state.mark_seen(
-                failure.key.clone(),
-                SeenEntry {
-                    at: now_rfc3339(),
-                    folder: failure.folder.to_string(),
-                    uid: failure.uid,
-                    category: "failed".to_string(),
-                    confidence: 0.0,
-                    action_ids: Vec::new(),
-                },
-            );
-            stats.failed.push(FailedNotice {
-                msg: MessageRef {
-                    account: failure.account.to_string(),
-                    folder: failure.folder.to_string(),
-                    uid: failure.uid,
-                    uidvalidity: failure.uidvalidity,
-                    message_id: failure.message_id.to_string(),
-                },
-                subject: failure.subject.map(str::to_string),
-                from: failure.from.map(str::to_string),
-                error: err.to_string(),
-            });
-        }
+        state.mark_seen(
+            failure.key.clone(),
+            SeenEntry {
+                at: now_rfc3339(),
+                folder: failure.folder.to_string(),
+                uid: failure.uid,
+                category: "failed".to_string(),
+                confidence: 0.0,
+                action_ids: Vec::new(),
+            },
+        );
+        stats.failed.push(FailedNotice {
+            msg: MessageRef {
+                account: failure.account.to_string(),
+                folder: failure.folder.to_string(),
+                uid: failure.uid,
+                uidvalidity: failure.uidvalidity,
+                message_id: failure.message_id.to_string(),
+            },
+            subject: failure.subject.map(str::to_string),
+            from: failure.from.map(str::to_string),
+            key: failure.key.clone(),
+            error: err.to_string(),
+        });
         state.clear_attempt(&failure.key);
     } else {
         record_failure(fail_min, failure.uid);
@@ -370,11 +422,19 @@ fn handle_failure(
 }
 
 /// The attempts key of one message: the dedupe key when the Message-ID is
-/// known, else a stable per-UID key.
-fn attempt_key(account: &str, folder: &str, uid: u32, message_id: Option<&str>) -> String {
+/// known, else a stable per-mailbox-position key. The UIDVALIDITY is part of
+/// the fallback key so a reset mailbox cannot make one message inherit
+/// another message's attempt count.
+fn attempt_key(
+    account: &str,
+    folder: &str,
+    uidvalidity: u32,
+    uid: u32,
+    message_id: Option<&str>,
+) -> String {
     match message_id {
         Some(message_id) => seen_key(account, message_id),
-        None => format!("{account}|{folder}|uid:{uid}"),
+        None => format!("{account}|{folder}|{uidvalidity}|uid:{uid}"),
     }
 }
 
@@ -964,9 +1024,9 @@ backend = "none"
         // re-downloading the whole tail forever.
         assert_eq!(state.cursor("work/INBOX").unwrap().last_uid, 2);
         assert!(state.is_seen(&key("m1@example.org")));
-        assert!(state.is_seen(&attempt_key("work", "INBOX", 2, None)));
+        assert!(state.is_seen(&attempt_key("work", "INBOX", 1, 2, None)));
         assert_eq!(
-            state.seen[&attempt_key("work", "INBOX", 2, None)].category,
+            state.seen[&attempt_key("work", "INBOX", 1, 2, None)].category,
             "failed"
         );
     }
@@ -1026,6 +1086,29 @@ backend = "none"
     }
 
     #[test]
+    fn duplicate_deliveries_burn_only_one_attempt_per_poll() {
+        // Two UIDs carry the same Message-ID; the classifier fails both. A
+        // single poll must count one attempt, not two, so the retry cap is
+        // measured in polls rather than duplicate deliveries.
+        let mut mail = FakeMail::new(1);
+        mail.add(1, "<same@example.org>", "Dup", "first");
+        mail.add(2, "<same@example.org>", "Dup", "second");
+        let classifier = FakeClassifier::failing("invoice", "same@example.org");
+
+        let (stats, _msgs, state) = run_poll(mail, classifier, State::default(), cfg());
+
+        assert_eq!(stats.errors, 2, "both copies were attempted");
+        assert!(stats.failed.is_empty());
+        assert_eq!(
+            state.attempts.get(&key("same@example.org")),
+            Some(&1),
+            "one attempt per poll, not one per copy: {:?}",
+            state.attempts
+        );
+        assert_eq!(state.cursor("work/INBOX").unwrap().last_uid, 0);
+    }
+
+    #[test]
     fn successful_message_clears_its_attempt_counter() {
         let mut state = State::default();
         state.bump_attempt(&key("m1@example.org"));
@@ -1036,6 +1119,37 @@ backend = "none"
             run_poll(mail, FakeClassifier::new("invoice", 0.9), state, cfg());
         assert_eq!(stats.fetched, 1);
         assert!(state.attempts.is_empty(), "{:?}", state.attempts);
+    }
+
+    #[test]
+    fn uidvalidity_change_drops_old_per_uid_attempt_keys() {
+        let mut state = State::default();
+        state.set_cursor("work/INBOX".into(), 1, 0);
+        let old_key = attempt_key("work", "INBOX", 1, 7, None);
+        let other_key = attempt_key("work", "Other", 1, 7, None);
+        assert_ne!(
+            old_key,
+            attempt_key("work", "INBOX", 2, 7, None),
+            "the pre-extraction key must include UIDVALIDITY"
+        );
+        state.attempts.insert(old_key.clone(), 2);
+        state.attempts.insert(other_key.clone(), 2);
+        let mut mail = FakeMail::new(2); // the mailbox was reset
+        mail.add(1, "<m1@example.org>", "A", "a");
+
+        let (_stats, _msgs, state) =
+            run_poll(mail, FakeClassifier::new("invoice", 0.9), state, cfg());
+
+        assert!(
+            !state.attempts.contains_key(&old_key),
+            "reset mailbox keys must be dropped: {:?}",
+            state.attempts
+        );
+        assert_eq!(
+            state.attempts.get(&other_key),
+            Some(&2),
+            "other folders keep theirs"
+        );
     }
 
     #[test]
@@ -1178,11 +1292,24 @@ backend = "none"
             }),
             ..Facts::default()
         };
-        let classifier = FakeClassifier::new("invoice", 0.9).with_facts(hallucinated);
+        let mut classifier = FakeClassifier::new("invoice", 0.9).with_facts(hallucinated);
         let mut config = cfg();
         config.accounts.get_mut("work").unwrap().max_message_bytes = 65_536;
-
-        let (stats, msgs, _state) = run_poll(mail, classifier, State::default(), config);
+        // A zero threshold makes the explicit force-queue loop the only
+        // reason the move ends up queued: policy alone would leave it Auto.
+        let mut cats = cats();
+        cats.confidence_threshold = 0.0;
+        let mut state = State::default();
+        let mut deps = PollDeps {
+            mail: &mut mail,
+            classifier: &mut classifier,
+            state: &mut state,
+            cats: &cats,
+            cfg: &config,
+            policy: ctx(),
+        };
+        let (stats, msgs) =
+            poll_folder(&mut deps, "work", "INBOX", &config.accounts["work"]).unwrap();
 
         assert_eq!(stats.fetched, 1);
         let m = &msgs[0];
@@ -1190,13 +1317,15 @@ backend = "none"
         assert_eq!(m.confidence, 0.0);
         assert_eq!(m.reason, "invalid calendar invite");
         assert!(m.facts.event.is_none());
-        assert!(!m.plan.is_empty());
-        assert!(
-            m.plan
-                .iter()
-                .all(|p| matches!(p.action, Action::Notify { .. }) || p.mode == Mode::Queue),
-            "every non-notify action must be queued: {:?}",
-            m.plan
+        assert_eq!(
+            m.plan,
+            vec![PlanItem {
+                action: Action::ImapMove {
+                    folder: "Unsorted".into()
+                },
+                mode: Mode::Queue,
+            }],
+            "the force-queue loop must override the category's auto move"
         );
     }
 }

@@ -165,6 +165,11 @@ impl Queue {
             .with_context(|| format!("writing {}", path.display()))
     }
 
+    /// Whether `failed/<id>.json` already exists.
+    pub fn failed_exists(&self, id: &str) -> bool {
+        self.failed_path(id).is_file()
+    }
+
     /// All failed items, sorted by filename.
     pub fn failed(&self) -> Result<Vec<FailedItem>> {
         list_json::<FailedItem>(&self.dir(FAILED))

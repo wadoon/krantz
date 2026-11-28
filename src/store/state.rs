@@ -216,6 +216,12 @@ impl State {
         self.attempts.remove(key);
     }
 
+    /// Forget every attempt counter whose key starts with `prefix`. Used when
+    /// a mailbox's UIDVALIDITY changes: its per-UID keys are meaningless.
+    pub fn clear_attempts_with_prefix(&mut self, prefix: &str) {
+        self.attempts.retain(|key, _| !key.starts_with(prefix));
+    }
+
     /// Append executed action ids to the seen entry for `key`, if present.
     pub fn record_actions(&mut self, key: &str, ids: &[String]) {
         if let Some(entry) = self.seen.get_mut(key) {

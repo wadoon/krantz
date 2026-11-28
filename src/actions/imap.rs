@@ -49,19 +49,13 @@ pub fn execute_imap(
         Action::ImapMove { folder } => {
             select_message_folder(mail, msg)?;
             let reverse = move_msg(mail, msg, folder)?;
-            Ok(Outcome::Done {
-                undo: Some(undo_entry(msg, action.name(), reverse)),
-                detail: json!({ "uid": msg.uid, "folder": folder }),
-            })
+            Ok(move_done(msg, folder, action.name(), reverse))
         }
         Action::ImapTrash => {
             let trash = trash_folder(cfg, &msg.account)?;
             select_message_folder(mail, msg)?;
             let reverse = move_msg(mail, msg, &trash)?;
-            Ok(Outcome::Done {
-                undo: Some(undo_entry(msg, action.name(), reverse)),
-                detail: json!({ "uid": msg.uid, "folder": trash }),
-            })
+            Ok(move_done(msg, &trash, action.name(), reverse))
         }
         Action::ImapCopy { folder } => {
             select_message_folder(mail, msg)?;
@@ -117,15 +111,57 @@ fn select_message_folder(mail: &mut dyn MailSource, msg: &MessageRef) -> Result<
     Ok(())
 }
 
-/// Move `msg`'s UID to `dest` and resolve the UID the destination assigned.
+/// The outcome of a completed move.
 ///
-/// A copy/move assigns a new UID in the destination, so the reverse move must
-/// target that UID, never the source UID (which may name another message
-/// there). The destination's UIDVALIDITY is recorded with it so a later undo
-/// can detect a reset mailbox.
-fn move_msg(mail: &mut dyn MailSource, msg: &MessageRef, dest: &str) -> Result<Undo> {
+/// A successful side effect is never reported as a failure: when the
+/// destination UID cannot be resolved (a message without a usable
+/// Message-ID, or a transient search error), the move still reports
+/// [`Outcome::Done`] with no undo and an audit-safe reason.
+fn move_done(msg: &MessageRef, dest: &str, action_name: &str, reverse: Option<Undo>) -> Outcome {
+    match reverse {
+        Some(reverse) => Outcome::Done {
+            undo: Some(undo_entry(msg, action_name, reverse)),
+            detail: json!({ "uid": msg.uid, "folder": dest }),
+        },
+        None => Outcome::Done {
+            undo: None,
+            detail: json!({
+                "uid": msg.uid,
+                "folder": dest,
+                "undo_unavailable": "moved, undo unavailable",
+            }),
+        },
+    }
+}
+
+/// Move `msg`'s UID to `dest` and, when possible, resolve the UID the
+/// destination assigned for the reverse move.
+///
+/// Only the move itself can fail this function. A copy/move assigns a new UID
+/// in the destination, so the reverse move must target that UID, never the
+/// source UID (which may name another message there). If the destination
+/// UID cannot be resolved — a synthesized Message-ID matches nothing, or the
+/// post-move search has a transient error — the completed move stands and
+/// `None` is returned; losing undo is preferable to failing a side effect
+/// that already happened.
+fn move_msg(mail: &mut dyn MailSource, msg: &MessageRef, dest: &str) -> Result<Option<Undo>> {
     mail.move_uid(msg.uid, dest)
         .with_context(|| format!("moving uid {} of {} to {dest:?}", msg.uid, msg.message_id))?;
+    match resolve_moved_uid(mail, msg, dest) {
+        Ok(undo) => Ok(Some(undo)),
+        Err(err) => {
+            log::warn!(
+                "moved uid {} to {dest:?}, but resolving the destination uid failed: \
+                 {err:#}; moved, undo unavailable",
+                msg.uid
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Resolve the destination UID and UIDVALIDITY after a successful move.
+fn resolve_moved_uid(mail: &mut dyn MailSource, msg: &MessageRef, dest: &str) -> Result<Undo> {
     let uidvalidity = mail
         .select(dest)
         .with_context(|| format!("selecting destination {dest:?} after the move"))?;
@@ -139,8 +175,8 @@ fn move_msg(mail: &mut dyn MailSource, msg: &MessageRef, dest: &str) -> Result<U
         })?
         .with_context(|| {
             format!(
-                "moved uid {} to {dest:?}, but no message with Message-ID {:?} is there",
-                msg.uid, msg.message_id
+                "no message with Message-ID {:?} is in {dest:?}",
+                msg.message_id
             )
         })?;
     Ok(Undo::Move {
@@ -355,7 +391,9 @@ mod tests {
         /// Per-folder UIDVALIDITY; absent folders report 1.
         uidvalidity: std::collections::BTreeMap<String, u32>,
         /// The UID `find_uid_by_message_id` resolves in the destination.
-        dest_uid: u32,
+        dest_uid: Option<u32>,
+        /// When set, `find_uid_by_message_id` fails with this message.
+        find_error: Option<String>,
     }
 
     impl FakeMail {
@@ -364,7 +402,8 @@ mod tests {
                 calls: Vec::new(),
                 move_error: None,
                 uidvalidity: std::collections::BTreeMap::new(),
-                dest_uid: 9001,
+                dest_uid: Some(9001),
+                find_error: None,
             }
         }
 
@@ -437,7 +476,10 @@ mod tests {
             message_id: &str,
         ) -> Result<Option<u32>> {
             self.calls.push(format!("find {folder} {message_id}"));
-            Ok(Some(self.dest_uid))
+            if let Some(err) = &self.find_error {
+                anyhow::bail!("{err}");
+            }
+            Ok(self.dest_uid)
         }
 
         fn caps(&self) -> Capabilities {
@@ -976,7 +1018,7 @@ backend = "none"
         // Source UID 4711 becomes UID 9001 in Receipts. Undoing with 4711
         // would move an unrelated message that happens to own that UID.
         let mut mail = FakeMail::new();
-        mail.dest_uid = 9001;
+        mail.dest_uid = Some(9001);
         let outcome = execute_imap(
             &Action::ImapMove {
                 folder: "Receipts".into(),
@@ -1027,6 +1069,65 @@ backend = "none"
         assert!(err.contains("Receipts"), "{err}");
         assert!(err.contains("mailbox was reset"), "{err}");
         assert_eq!(mail.calls, vec!["select Receipts"]);
+    }
+
+    #[test]
+    fn move_with_a_synthesized_message_id_succeeds_without_undo() {
+        // A message without a Message-ID header gets a synthesized
+        // `sha256:...` id; the destination cannot be searched by it.
+        let mut mail = FakeMail::new();
+        mail.dest_uid = None;
+        let mut m = msg();
+        m.message_id = "sha256:0123456789abcdef".into();
+
+        let outcome = execute_imap(
+            &Action::ImapMove {
+                folder: "Receipts".into(),
+            },
+            &m,
+            &mut mail,
+            &cfg(),
+        )
+        .expect("a completed move must not be reported as a failure");
+
+        match outcome {
+            Outcome::Done { undo: None, detail } => {
+                assert_eq!(detail["undo_unavailable"], "moved, undo unavailable");
+                assert_eq!(detail["folder"], "Receipts");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(
+            mail.calls.iter().any(|c| c == "copy 4711 -> Receipts"),
+            "the move itself must have run: {:?}",
+            mail.calls
+        );
+    }
+
+    #[test]
+    fn move_with_a_transient_lookup_error_succeeds_without_undo() {
+        let mut mail = FakeMail::new();
+        mail.find_error = Some("SEARCH failed: connection reset".into());
+
+        let outcome = execute_imap(
+            &Action::ImapMove {
+                folder: "Receipts".into(),
+            },
+            &msg(),
+            &mut mail,
+            &cfg(),
+        )
+        .expect("a failed post-move lookup must not fail the completed move");
+
+        assert!(
+            matches!(outcome, Outcome::Done { undo: None, .. }),
+            "{outcome:?}"
+        );
+        assert!(
+            mail.calls.iter().any(|c| c == "copy 4711 -> Receipts"),
+            "the move itself must have run: {:?}",
+            mail.calls
+        );
     }
 
     #[test]

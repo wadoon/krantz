@@ -35,6 +35,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::json;
+use sha2::Digest;
 
 use crate::actions::{self, ActionCtx, Outcome, execute_action};
 use crate::audit::{Audit, message_id_hash};
@@ -559,7 +560,9 @@ impl Runtime {
             stats.skipped,
             stats.errors
         );
-        self.report_failures(account, &stats.failed, now);
+        if !self.cfg.general.dry_run {
+            self.report_failures(account, &stats.failed, now);
+        }
 
         // Mirror the negotiated caps into state (spec §8/§12).
         if let Some(caps) = self.classifier.caps() {
@@ -597,8 +600,13 @@ impl Runtime {
             if !seen.insert(distinct) {
                 continue;
             }
+            // Derive the failed-file id from the failure key instead of a
+            // random id: a crash between the file write and the state save
+            // re-reports the same failure and overwrites the same file.
+            let id = failed_item_id(&notice.key, "poll");
+            let already_reported = self.queue.failed_exists(&id);
             let item = PendingItem {
-                id: new_id(),
+                id,
                 created_at: rfc3339(now),
                 msg: notice.msg.clone(),
                 subject: notice.subject.clone().unwrap_or_default(),
@@ -615,6 +623,11 @@ impl Runtime {
                     notice.msg.folder,
                     notice.msg.uid
                 );
+            }
+            // At most one notification per distinct failure: the file
+            // already existing means a previous run reported it.
+            if already_reported {
+                continue;
             }
             let label = if notice.msg.message_id.is_empty() {
                 format!("uid {}", notice.msg.uid)
@@ -1397,6 +1410,14 @@ fn is_calendar_action(action: &Action) -> bool {
 /// The RFC 3339 stamp of `now`, whole seconds, UTC.
 fn rfc3339(now: DateTime<Utc>) -> String {
     now.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// A deterministic `failed/<id>` id for one poll failure: 32 hex characters
+/// of `sha256(failure key|action)`. Re-reporting the same failure (e.g. after
+/// a crash before the state save) rewrites the same file.
+fn failed_item_id(failure_key: &str, action: &str) -> String {
+    let digest = sha2::Sha256::digest(format!("{failure_key}|{action}"));
+    hex::encode(&digest[..16])
 }
 
 /// `n` as `i64` seconds for `chrono::Duration` (capped: absurd config
@@ -2802,5 +2823,78 @@ backend = "none"
         let failed = std::fs::read_to_string(paths.failed_dir.join("abc123.json"))
             .expect("the item must land in failed/");
         assert!(failed.contains("mailbox was reset"), "{failed}");
+    }
+
+    #[test]
+    fn dry_run_writes_no_failed_entries_or_failure_notifications() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mail = FakeMail::new(tmp.path().join("mail.log"));
+        mail.add(1, "<big@example.org>", "Big", &"x".repeat(900)); // > 500 bytes
+        let (mut rt, _paths) = make_runtime(&tmp, mail, FakeClassifier::new());
+        rt.cfg.general.dry_run = true;
+
+        rt.poll_due(now()).unwrap();
+
+        assert!(
+            rt.queue.failed().unwrap().is_empty(),
+            "dry run must write no failed/ entry"
+        );
+        assert!(
+            !tmp.path().join("notify.log").exists(),
+            "dry run must send no failure notification"
+        );
+        assert_eq!(
+            saved_state(tmp.path())
+                .cursor("work/INBOX")
+                .unwrap()
+                .last_uid,
+            1,
+            "the pipeline still advances past the permanent failure"
+        );
+    }
+
+    #[test]
+    fn failed_notice_file_is_idempotent_and_notifies_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut rt, paths) = make_runtime(
+            &tmp,
+            FakeMail::new(tmp.path().join("mail.log")),
+            FakeClassifier::new(),
+        );
+        let notice = crate::pipeline::FailedNotice {
+            msg: MessageRef {
+                account: "work".into(),
+                folder: "INBOX".into(),
+                uid: 1,
+                uidvalidity: 1,
+                message_id: String::new(),
+            },
+            subject: None,
+            from: None,
+            key: "work|INBOX|1|uid:1".into(),
+            error: "message exceeds max_message_bytes".into(),
+        };
+
+        rt.report_failures("work", std::slice::from_ref(&notice), now());
+        rt.report_failures("work", std::slice::from_ref(&notice), now());
+
+        let failed = rt.queue.failed().unwrap();
+        assert_eq!(
+            failed.len(),
+            1,
+            "the same failure must reuse one file: {failed:?}"
+        );
+        let expected = failed_item_id(&notice.key, "poll");
+        assert_eq!(failed[0].item.id, expected);
+        assert!(paths.failed_dir.join(format!("{expected}.json")).is_file());
+        let notes = calls(&tmp.path().join("notify.log"));
+        assert_eq!(
+            notes
+                .iter()
+                .filter(|n| n.contains("message failed"))
+                .count(),
+            1,
+            "one notification per distinct failure: {notes:?}"
+        );
     }
 }

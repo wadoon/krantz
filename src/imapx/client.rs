@@ -156,6 +156,16 @@ fn sorted(uids: std::collections::HashSet<u32>) -> Vec<u32> {
     v
 }
 
+/// The newest UID in a search result.
+///
+/// A destination can already contain older copies of the same Message-ID
+/// (a re-delivery, or a previous copy that was never expunged). The move
+/// just assigned the newest UID in the mailbox, so `max` — not `min` — is
+/// the message that was actually moved.
+fn newest_uid(uids: std::collections::HashSet<u32>) -> Option<u32> {
+    uids.into_iter().max()
+}
+
 impl MailSource for ImapSession {
     fn list(&mut self) -> Result<Vec<String>> {
         let names = self
@@ -303,9 +313,9 @@ impl MailSource for ImapSession {
         {
             self.select(&prev)?;
         }
-        // `uid_search` returns an unordered set: the lowest UID is the first
-        // message with this Message-ID in server order, deterministically.
-        Ok(uids.into_iter().min())
+        // `uid_search` returns an unordered set: the newest (highest) UID is
+        // the copy the move just created, not an older duplicate.
+        Ok(newest_uid(uids))
     }
 
     fn caps(&self) -> Capabilities {
@@ -415,5 +425,17 @@ mod tests {
         set.insert(7);
         set.insert(120);
         assert_eq!(sorted(set), vec![7, 30, 120]);
+    }
+
+    #[test]
+    fn newest_uid_picks_the_highest_copy() {
+        // Older copies with the same Message-ID must not win: the move just
+        // created the highest UID.
+        let mut set = std::collections::HashSet::new();
+        set.insert(30);
+        set.insert(120);
+        set.insert(7);
+        assert_eq!(newest_uid(set), Some(120));
+        assert_eq!(newest_uid(std::collections::HashSet::new()), None);
     }
 }
