@@ -3,6 +3,8 @@
 mod categories;
 mod cli;
 mod config;
+mod extract;
+mod ics;
 mod model;
 mod paths;
 mod secrets;

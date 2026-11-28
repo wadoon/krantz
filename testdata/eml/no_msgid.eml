@@ -1,0 +1,6 @@
+From: Dave Example <dave@example.org>
+To: me@example.org
+Subject: No message id
+Date: Tue, 01 Dec 2026 12:00:00 +0100
+
+Hello again, this mail has no Message-ID header.

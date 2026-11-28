@@ -1,0 +1,14 @@
+From: Bob Example <bob@example.org>
+To: me@example.org
+Subject: Html only
+Date: Tue, 01 Dec 2026 10:00:00 +0100
+Message-ID: <html-001@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="alt-001"
+
+--alt-001
+Content-Type: text/html; charset=utf-8
+
+<p>Hello</p>
+<p>Only an HTML body here.</p>
+--alt-001--

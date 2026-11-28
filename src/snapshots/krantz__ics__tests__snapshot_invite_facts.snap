@@ -1,0 +1,11 @@
+---
+source: src/ics.rs
+expression: "serde_json::to_value(&ev).unwrap()"
+---
+{
+  "end": "2026-12-02T11:00:00+01:00",
+  "location": "Room 4",
+  "organizer": "carol@example.org",
+  "start": "2026-12-02T10:00:00+01:00",
+  "summary": "Kickoff"
+}

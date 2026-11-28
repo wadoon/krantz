@@ -1,0 +1,50 @@
+From: Carol Example <carol@example.org>
+To: me@example.org
+Subject: Invitation: Kickoff
+Date: Tue, 01 Dec 2026 11:15:00 +0100
+Message-ID: <invite-001@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="mix-001"
+
+--mix-001
+Content-Type: text/plain; charset=utf-8
+
+You are invited to the project kickoff.
+
+--mix-001
+Content-Type: text/calendar; method=REQUEST; charset=utf-8
+Content-Disposition: attachment; filename="kickoff.ics"
+
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Example//Kickoff//EN
+METHOD:REQUEST
+BEGIN:VTIMEZONE
+TZID:Europe/Berlin
+BEGIN:STANDARD
+DTSTART:19701025T030000
+RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU
+TZOFFSETFROM:+0200
+TZOFFSETTO:+0100
+TZNAME:CET
+END:STANDARD
+BEGIN:DAYLIGHT
+DTSTART:19700329T020000
+RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU
+TZOFFSETFROM:+0100
+TZOFFSETTO:+0200
+TZNAME:CEST
+END:DAYLIGHT
+END:VTIMEZONE
+BEGIN:VEVENT
+UID:kickoff-001@example.org
+DTSTAMP:20261201T100000Z
+DTSTART;TZID=Europe/Berlin:20261202T100000
+DTEND;TZID=Europe/Berlin:20261202T110000
+SUMMARY:Kickoff
+LOCATION:Room 4
+ORGANIZER:carol@example.org
+END:VEVENT
+END:VCALENDAR
+
+--mix-001--
