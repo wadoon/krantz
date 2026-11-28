@@ -705,22 +705,17 @@ fn set_private(path: &Path) -> Result<()> {
 mod tests {
     use std::fs;
     use std::path::Path;
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::MutexGuard;
 
     use crate::config::SmimeConfig;
 
     use super::*;
 
-    /// Serializes tests that write executable fake tools: a `fork` in a
-    /// parallel test can inherit a writable script descriptor and make the
-    /// next `exec` fail with `ETXTBSY`. Holding this lock across each test
-    /// keeps script creation and tool spawning from overlapping.
-    static FAKE_TOOL_LOCK: Mutex<()> = Mutex::new(());
-
+    /// Serializes tests that write executable fake tools; see
+    /// [`crate::smime::test_support::lock_fake_tools`] for the `ETXTBSY`
+    /// rationale.
     fn fake_tool_lock() -> MutexGuard<'static, ()> {
-        FAKE_TOOL_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        crate::smime::test_support::lock_fake_tools()
     }
 
     fn script(dir: &Path, name: &str, body: &str) -> String {
