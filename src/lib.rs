@@ -5,6 +5,7 @@
 
 pub mod actions;
 pub mod audit;
+pub mod bounded;
 pub mod caldav;
 pub mod categories;
 pub mod child;
