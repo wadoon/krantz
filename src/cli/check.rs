@@ -2,7 +2,8 @@
 //!
 //! The checks run in a fixed order and the first failure stops the run with
 //! a non-zero exit: config, categories, state-directory writability,
-//! notification backend, IMAP accounts, CalDAV calendars, LLM endpoint.
+//! notification backend, IMAP accounts, S/MIME tools/identity, CalDAV
+//! calendars, LLM endpoint.
 //! Each step prints one `ok: …` or `fail: …` line.
 //!
 //! The network-dependent steps sit behind the [`Probes`] trait, so the
@@ -26,6 +27,7 @@ use crate::llm::{Classifier, LlmClient};
 use crate::model::Extracted;
 use crate::paths::Paths;
 use crate::secrets;
+use crate::smime;
 
 /// The checks, one method per step, in execution order.
 trait Probes {
@@ -34,6 +36,7 @@ trait Probes {
     fn state_dir(&mut self) -> Result<String>;
     fn notifications(&mut self) -> Result<String>;
     fn accounts(&mut self) -> Result<String>;
+    fn smime(&mut self) -> Result<String>;
     fn calendars(&mut self) -> Result<String>;
     fn llm(&mut self) -> Result<String>;
 }
@@ -52,6 +55,7 @@ fn run_checks(probes: &mut dyn Probes, out: &mut dyn Write) -> Result<()> {
     check_step(out, "state directory", probes.state_dir())?;
     check_step(out, "notifications", probes.notifications())?;
     check_step(out, "accounts", probes.accounts())?;
+    check_step(out, "S/MIME", probes.smime())?;
     check_step(out, "calendars", probes.calendars())?;
     check_step(out, "llm", probes.llm())?;
     Ok(())
@@ -246,6 +250,43 @@ impl Probes for RealProbes<'_> {
         Ok(details.join("; "))
     }
 
+    /// Every S/MIME-enabled account: the NSS tools must run, the configured
+    /// identity must resolve to one certificate, and the trust bundle must
+    /// load. Nothing is decrypted and no password or key is printed.
+    fn smime(&mut self) -> Result<String> {
+        let cfg = self.cfg()?;
+        let mut details = Vec::new();
+        for (name, account) in &cfg.accounts {
+            let Some(smime_cfg) = account.smime.as_ref().filter(|smime| smime.enabled) else {
+                continue;
+            };
+            let tools = smime::tool_version(smime_cfg).with_context(|| {
+                format!(
+                    "account {name:?}: probing the S/MIME tools \
+                     (install nss-tools for certutil and pk12util)"
+                )
+            })?;
+            let identity = smime::resolve_identity(smime_cfg).with_context(|| {
+                format!(
+                    "account {name:?}: resolving the S/MIME identity {:?}",
+                    smime_cfg.identity
+                )
+            })?;
+            let trust = smime::trusted_ca_bundle(smime_cfg)
+                .with_context(|| format!("account {name:?}: loading the S/MIME trust bundle"))?;
+            let tools = tools.lines().collect::<Vec<_>>().join(", ");
+            let trust = match trust {
+                Some(bundle) => format!("{} bytes of trusted signer certs", bundle.len()),
+                None => "no trusted signer certs".to_string(),
+            };
+            details.push(format!(
+                "{name}: identity {:?}; {tools}; {trust}",
+                identity.nickname
+            ));
+        }
+        Ok(details.join("; "))
+    }
+
     /// Every calendar: resolve `password_cmd` and search today's window.
     fn calendars(&mut self) -> Result<String> {
         let cfg = self.cfg()?;
@@ -407,6 +448,9 @@ mod tests {
         fn accounts(&mut self) -> Result<String> {
             self.enter("accounts")
         }
+        fn smime(&mut self) -> Result<String> {
+            self.enter("S/MIME")
+        }
         fn calendars(&mut self) -> Result<String> {
             self.enter("calendars")
         }
@@ -423,12 +467,13 @@ mod tests {
             .collect()
     }
 
-    const ORDER: [&str; 7] = [
+    const ORDER: [&str; 8] = [
         "config",
         "categories",
         "state directory",
         "notifications",
         "accounts",
+        "S/MIME",
         "calendars",
         "llm",
     ];
@@ -487,6 +532,157 @@ mod tests {
         let lines = lines(&out);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("fail: config:"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn check_runs_smime_after_accounts() {
+        let mut probes = FakeProbes::default();
+        let mut out = Vec::new();
+        run_checks(&mut probes, &mut out).unwrap();
+
+        let accounts = probes
+            .calls
+            .iter()
+            .position(|call| *call == "accounts")
+            .expect("the accounts check must run");
+        let smime = probes
+            .calls
+            .iter()
+            .position(|call| *call == "S/MIME")
+            .expect("the S/MIME check must run");
+        let calendars = probes
+            .calls
+            .iter()
+            .position(|call| *call == "calendars")
+            .expect("the calendars check must run");
+        assert_eq!(smime, accounts + 1, "S/MIME must run right after accounts");
+        assert_eq!(calendars, smime + 1, "S/MIME must run before calendars");
+    }
+
+    #[test]
+    fn smime_without_enabled_accounts_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(Config::parse(WITH_ACCOUNT).unwrap());
+
+        assert_eq!(probes.smime().unwrap(), "");
+    }
+
+    #[test]
+    fn check_reports_identity_and_tools() {
+        let _fake_tool_lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let certutil = script(
+            dir.path(),
+            "certutil",
+            r#"
+if [ "$1" = "-H" ]; then
+  printf '%s\n' 'certutil usage line' >&2
+  exit 1
+fi
+has_a=0
+has_n=0
+nick=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -a) has_a=1 ;;
+    -n) shift; nick="$1"; has_n=1 ;;
+  esac
+  shift
+done
+if [ "$has_a" -eq 1 ]; then
+  printf '%s\n' '-----BEGIN CERTIFICATE-----' 'CERT' '-----END CERTIFICATE-----'
+  exit 0
+fi
+if [ "$has_n" -eq 1 ]; then
+  printf '%s\n' '    Subject: "CN=Alice,E=alice@example.org"'
+  exit 0
+fi
+cat <<'LIST'
+Certificate Nickname                                         Trust Attributes
+                                                             SSL,S/MIME,JAR/XPI
+
+Alice                                                        u,u,u
+LIST
+"#,
+        );
+        let pk12util = script(
+            dir.path(),
+            "pk12util",
+            r#"
+if [ "$1" = "-H" ]; then
+  printf '%s\n' 'pk12util usage line' >&2
+  exit 2
+fi
+exit 9
+"#,
+        );
+
+        let mut cfg = Config::parse(WITH_SMIME_ACCOUNT).unwrap();
+        let smime = cfg
+            .accounts
+            .get_mut("work")
+            .unwrap()
+            .smime
+            .as_mut()
+            .unwrap();
+        smime.certutil = certutil;
+        smime.pk12util = pk12util;
+
+        let paths = Paths::under(dir.path());
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(cfg);
+
+        let detail = probes.smime().unwrap();
+        assert!(detail.contains("Alice"), "detail: {detail}");
+        assert!(detail.contains("certutil:"), "detail: {detail}");
+        assert!(detail.contains("work"), "detail: {detail}");
+    }
+
+    #[test]
+    fn missing_certutil_fails_with_remedy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::parse(WITH_SMIME_ACCOUNT).unwrap();
+        let smime = cfg
+            .accounts
+            .get_mut("work")
+            .unwrap()
+            .smime
+            .as_mut()
+            .unwrap();
+        smime.certutil = dir
+            .path()
+            .join("missing-certutil")
+            .to_string_lossy()
+            .into_owned();
+
+        let paths = Paths::under(dir.path());
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(cfg);
+
+        let err = probes.smime().unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("nss-tools"), "error: {message}");
+        assert!(message.contains("work"), "error: {message}");
+        assert!(
+            !message.contains("password"),
+            "the error must not mention secrets: {message}"
+        );
+    }
+
+    /// Write a POSIX-shell fake tool and return its path.
+    fn script(dir: &Path, name: &str, body: &str) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake tool");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).expect("chmod fake tool");
+        }
+        path.to_string_lossy().into_owned()
     }
 
     #[test]
@@ -563,6 +759,46 @@ username = "me@example.org"
 password_cmd = ["true"]
 watch = ["INBOX"]
 trash_folder = "Trash"
+
+[notify]
+backend = "none"
+
+[limits]
+"#;
+
+    const WITH_SMIME_ACCOUNT: &str = r#"
+[general]
+timezone = "UTC"
+dry_run = false
+log_level = "info"
+log_message_bodies = false
+
+[llm]
+base_url = "http://127.0.0.1:9/v1"
+model = "test"
+max_input_chars = 1000
+max_response_bytes = 1000
+temperature = 0.0
+fallback_models = []
+send_body = false
+
+[account.work]
+host = "imap.example.org"
+port = 993
+tls = "implicit"
+username = "me@example.org"
+password_cmd = ["true"]
+watch = ["INBOX"]
+trash_folder = "Trash"
+
+[account.work.smime]
+enabled = true
+nss_db = "/nonexistent/nssdb"
+identity = "alice@example.org"
+password_cmd = []
+openssl = "/bin/false"
+certutil = "/bin/false"
+pk12util = "/bin/false"
 
 [notify]
 backend = "none"
