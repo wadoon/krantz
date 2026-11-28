@@ -343,6 +343,11 @@ impl Runtime {
         self.cats = cats;
         self.notifier = notifier;
         self.classifier = Box::new(classifier);
+        // The new config may point at a different NSS DB, identity, tools, or
+        // trusted CA file; drop the process-local S/MIME caches only after the
+        // swap succeeded. A failed reload above returns before this point and
+        // keeps the old config and its cache.
+        crate::smime::clear_identity_cache();
         let accounts: std::collections::BTreeSet<String> =
             self.cfg.accounts.keys().cloned().collect();
         self.mail.retain(|account, _| accounts.contains(account));
@@ -3235,6 +3240,51 @@ backend = "none"
         assert!(rt.mail.contains_key("work"));
         assert!(rt.next_poll.is_some(), "reload must reschedule the poll");
         assert!(!rt.dirty, "reload itself must not force a state save");
+    }
+
+    #[test]
+    fn successful_reload_clears_the_smime_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut rt, _paths) = make_runtime(
+            &tmp,
+            FakeMail::new(tmp.path().join("mail.log")),
+            FakeClassifier::new(),
+        );
+        crate::smime::clear_identity_cache();
+        crate::smime::seed_cache_for_test();
+        assert_eq!(crate::smime::cache_entries_for_test(), 2);
+
+        rt.reload(cfg(), cats()).unwrap();
+
+        assert_eq!(
+            crate::smime::cache_entries_for_test(),
+            0,
+            "a successful reload must invalidate the S/MIME identity cache"
+        );
+    }
+
+    #[test]
+    fn failed_reload_keeps_the_smime_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut rt, _paths) = make_runtime(
+            &tmp,
+            FakeMail::new(tmp.path().join("mail.log")),
+            FakeClassifier::new(),
+        );
+        crate::smime::clear_identity_cache();
+        crate::smime::seed_cache_for_test();
+        assert_eq!(crate::smime::cache_entries_for_test(), 2);
+
+        let mut bad = cfg();
+        bad.notify.backend = NotifyBackend::Command;
+        bad.notify.command_path = None;
+        rt.reload(bad, cats()).unwrap_err();
+
+        assert_eq!(
+            crate::smime::cache_entries_for_test(),
+            2,
+            "a failed reload must keep the old config and its cache"
+        );
     }
 
     const RELOAD_CATEGORIES: &str = r#"+++

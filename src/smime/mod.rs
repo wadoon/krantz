@@ -13,3 +13,5 @@ pub use nss::{
     NssIdentity, clear_identity_cache, expand_path, export_identity_pem, resolve_identity,
     tool_version, trusted_ca_bundle,
 };
+#[cfg(test)]
+pub(crate) use nss::{cache_entries_for_test, seed_cache_for_test};

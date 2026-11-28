@@ -100,13 +100,45 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-/// Drop every cached identity and trusted-CA result.
+/// Drop this thread's cached identity and trusted-CA results.
 ///
+/// The caches are `thread_local`; this clears only the calling thread's copy.
 /// Call on SIGHUP/reload after the NSS store or `trusted_ca_file` changes.
 /// Tests also use it to observe tool invocations from a clean slate.
 pub fn clear_identity_cache() {
     IDENTITY_CACHE.with(|cache| cache.borrow_mut().clear());
     BUNDLE_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+/// Number of cached entries in this thread, for reload wiring tests.
+#[cfg(test)]
+pub(crate) fn cache_entries_for_test() -> usize {
+    IDENTITY_CACHE.with(|cache| cache.borrow().len())
+        + BUNDLE_CACHE.with(|cache| cache.borrow().len())
+}
+
+/// Put one entry in each thread-local cache, for reload wiring tests.
+#[cfg(test)]
+pub(crate) fn seed_cache_for_test() {
+    let key = CacheKey {
+        nss_db: "test-nss-db".to_owned(),
+        identity: "test@example.org".to_owned(),
+        certutil: "certutil".to_owned(),
+        pk12util: "pk12util".to_owned(),
+        trusted_ca_file: String::new(),
+    };
+    IDENTITY_CACHE.with(|cache| {
+        cache.borrow_mut().insert(
+            key.clone(),
+            NssIdentity {
+                nickname: "test".to_owned(),
+                cert_pem: Vec::new(),
+            },
+        );
+    });
+    BUNDLE_CACHE.with(|cache| {
+        cache.borrow_mut().insert(key, Some(Vec::new()));
+    });
 }
 
 fn cache_key(cfg: &SmimeConfig) -> CacheKey {
@@ -137,10 +169,20 @@ fn probe_tool(program: &str) -> Result<String> {
     child::remove_sensitive_env(&mut cmd);
     let output = bounded::run(&mut cmd, b"", VERSION_TIMEOUT, VERSION_CAP)
         .with_context(|| format!("running {program} to probe NSS tool availability"))?;
-    // `-H` is a usage dump, not a success/failure command.
-    Ok(first_non_empty_line(&output.stdout)
-        .or_else(|| first_non_empty_line(output.stderr.as_bytes()))
-        .unwrap_or_else(|| format!("probe exited with status {}", output.status.unwrap_or(-1))))
+    // Stock NSS exits 0/1/2 for `-H`; anything else is usually a different
+    // program or a wrapper. A usage/version line is also required.
+    if !matches!(output.status, Some(0..=2)) {
+        bail!(
+            "{program} did not answer -H like an NSS tool (exit status {})",
+            output.status.unwrap_or(-1)
+        );
+    }
+    let line = first_non_empty_line(&output.stdout)
+        .or_else(|| first_non_empty_line(output.stderr.as_bytes()));
+    match line {
+        Some(line) => Ok(line),
+        None => bail!("{program} produced no usage output for -H"),
+    }
 }
 
 /// Resolve the configured identity to exactly one certificate in `nss_db`.
@@ -399,11 +441,14 @@ fn trusted_ca_bundle_uncached(cfg: &SmimeConfig) -> Result<Option<Vec<u8>>> {
     let mut bundle = Vec::new();
     for entry in trusted {
         let pem = export_cert_pem(cfg, &entry.nickname)?;
-        if bundle.len() + pem.len() > MAX_BUNDLE_BYTES {
+        // Include the separator that will be appended, so the final bundle
+        // never exceeds the cap.
+        let separator = usize::from(!pem.ends_with(b"\n"));
+        if bundle.len() + pem.len() + separator > MAX_BUNDLE_BYTES {
             bail!("the trusted S/MIME CA bundle exceeds {MAX_BUNDLE_BYTES} bytes");
         }
         bundle.extend_from_slice(&pem);
-        if !pem.ends_with(b"\n") {
+        if separator == 1 {
             bundle.push(b'\n');
         }
     }
@@ -1492,6 +1537,48 @@ exit 9
     }
 
     #[test]
+    fn tool_version_rejects_a_wrong_binary_exit() {
+        let _fake_tool_lock = fake_tool_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut cfg = base_cfg(dir.path());
+        cfg.certutil = script(
+            dir.path(),
+            "certutil",
+            r#"
+if [ "$1" = "-H" ]; then exit 127; fi
+exit 127
+"#,
+        );
+
+        let err = tool_version(&cfg)
+            .expect_err("exit 127 is not an NSS usage answer")
+            .to_string();
+        assert!(err.contains("127"), "error: {err}");
+        assert!(!err.contains("--secret"), "argv leaked: {err}");
+    }
+
+    #[test]
+    fn tool_version_rejects_a_tool_without_usage_output() {
+        let _fake_tool_lock = fake_tool_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut cfg = base_cfg(dir.path());
+        cfg.certutil = script(
+            dir.path(),
+            "certutil",
+            r#"
+if [ "$1" = "-H" ]; then printf '%s\n' 'certutil usage' >&2; exit 1; fi
+exit 1
+"#,
+        );
+        cfg.pk12util = "/bin/true".to_owned();
+
+        let err = tool_version(&cfg)
+            .expect_err("a binary that prints no usage is not an NSS tool")
+            .to_string();
+        assert!(err.contains("no usage output"), "error: {err}");
+    }
+
+    #[test]
     fn tool_version_names_a_missing_tool() {
         let _fake_tool_lock = fake_tool_lock();
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1621,6 +1708,39 @@ done
             .expect_err("65 trusted certificates exceed the cap")
             .to_string();
         assert!(err.contains("64"), "error: {err}");
+    }
+
+    #[test]
+    fn bundle_cap_includes_the_separator_newline() {
+        let _fake_tool_lock = fake_tool_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut cfg = base_cfg(dir.path());
+        cfg.certutil = script(
+            dir.path(),
+            "certutil",
+            r#"
+if [ "$1" = "-H" ]; then exit 1; fi
+has_a=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -a) has_a=1 ;;
+  esac
+  shift
+done
+if [ "$has_a" -eq 1 ]; then
+  # Exactly the cap, with no trailing newline: the separator would push the
+  # final bundle one byte over.
+  /usr/bin/head -c 1048576 /dev/zero
+  exit 0
+fi
+printf 'Big CA   C,C,C\n'
+"#,
+        );
+
+        let err = trusted_ca_bundle(&cfg)
+            .expect_err("the separator newline counts towards the cap")
+            .to_string();
+        assert!(err.contains("exceeds"), "error: {err}");
     }
 
     #[test]
