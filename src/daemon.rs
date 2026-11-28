@@ -1832,7 +1832,10 @@ mod tests {
     use crate::config::Config;
     use crate::imapx::{Capabilities, MailSource};
     use crate::llm::Classifier;
-    use crate::model::{Action, Classification, Extracted, Facts, MessageRef, Mode, PlanItem};
+    use crate::model::{
+        Action, Classification, Extracted, Facts, MessageRef, Mode, PlanItem, SmimeSignature,
+        SmimeTrust,
+    };
     use crate::notify::{Notification, Notifier};
     use crate::paths::Paths;
     use crate::store::queue::{Decision, DecisionKind, PendingItem};
@@ -2232,6 +2235,41 @@ backend = "none"
             },
             mode: Mode::Queue,
         }]
+    }
+
+    #[test]
+    fn queued_items_carry_smime_facts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut rt, _paths) = make_runtime(
+            &tmp,
+            FakeMail::new(tmp.path().join("mail.log")),
+            FakeClassifier::new(),
+        );
+        let mut cm = classified(
+            vec![PlanItem {
+                action: Action::ImapMove {
+                    folder: "Receipts".into(),
+                },
+                mode: Mode::Queue,
+            }],
+            Facts::default(),
+        );
+        cm.smime = SmimeFacts {
+            signed: true,
+            signer: Some("Alice <alice@example.org>".into()),
+            signature: SmimeSignature::Valid,
+            trust: SmimeTrust::Trusted,
+            ..SmimeFacts::default()
+        };
+
+        rt.dispatch_message(&cm, now()).unwrap();
+
+        let pending = rt.queue.pending().unwrap();
+        assert_eq!(pending.len(), 1, "the review plan must be queued");
+        assert_eq!(
+            pending[0].smime, cm.smime,
+            "the queued item must carry the message's S/MIME facts"
+        );
     }
 
     fn write_decision(paths: &Paths, file: &str, id: &str, kind: DecisionKind) {

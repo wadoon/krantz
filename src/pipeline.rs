@@ -38,7 +38,8 @@ use crate::extract;
 use crate::imapx::MailSource;
 use crate::llm::Classifier;
 use crate::model::{
-    Action, Classification, Facts, MessageRef, Mode, PlanItem, SmimeEvent, SmimeFacts,
+    Action, Classification, Extracted, Facts, MessageRef, Mode, PlanItem, SmimeDecryption,
+    SmimeEvent, SmimeFacts,
 };
 use crate::policy::{self, PolicyCtx};
 use crate::store::state::{SeenEntry, State};
@@ -104,6 +105,56 @@ pub fn force_queue_non_notify(plan: &mut [PlanItem]) {
             item.mode = Mode::Queue;
         }
     }
+}
+
+/// The reason recorded when an encrypted message cannot be decrypted
+/// (design §6).
+pub const DECRYPTION_FAILED_REASON: &str = "encrypted mail could not be decrypted";
+
+/// Apply the decryption-failure fallback to one classification (design §6).
+///
+/// Without the body, neither the model's category nor any event facts are
+/// trustworthy: fall back to the default category at confidence 0 and clear
+/// the event facts. The caller queues the plan with [`force_queue_non_notify`].
+pub fn force_decryption_failure(classification: &mut Classification, cats: &CategorySet) {
+    classification.category = cats.default_category.clone();
+    classification.confidence = 0.0;
+    classification.reason = DECRYPTION_FAILED_REASON.to_string();
+    classification.facts.event = None;
+}
+
+/// One message prepared for S/MIME and then extracted (design §5).
+pub struct PreparedExtraction {
+    pub extracted: Extracted,
+    /// The S/MIME operations performed while preparing (design §7).
+    pub events: Vec<SmimeEvent>,
+}
+
+/// Decrypt/verify `raw` when the account enables S/MIME, then extract it.
+///
+/// Shared by the poll pipeline and `krantz classify --eml` so both see the
+/// same body, attachments, invites, and facts. The outer `Message-ID` wins
+/// over the inner one so dedupe follows the IMAP message, not the decrypted
+/// content.
+pub fn prepare_and_extract(
+    raw: &[u8],
+    acct: &AccountConfig,
+    account: &str,
+    max_chars: usize,
+) -> Result<PreparedExtraction> {
+    let prepared = match acct.smime.as_ref().filter(|smime| smime.enabled) {
+        Some(cfg) => crate::smime::prepare(raw, cfg, account),
+        None => crate::smime::passthrough(raw),
+    };
+    let mut extracted = extract::extract(&prepared.content, max_chars)?;
+    if let Some(outer_id) = prepared.outer_message_id {
+        extracted.message_id = outer_id;
+    }
+    extracted.smime = prepared.facts;
+    Ok(PreparedExtraction {
+        extracted,
+        events: prepared.events,
+    })
 }
 
 /// The inputs of one `poll_folder` call, all owned by the runtime loop.
@@ -271,8 +322,9 @@ pub fn poll_folder(
                 continue;
             }
         };
-        let ex = match extract::extract(&raw, deps.cfg.llm.max_input_chars) {
-            Ok(ex) => ex,
+        let prepared = match prepare_and_extract(&raw, acct, account, deps.cfg.llm.max_input_chars)
+        {
+            Ok(prepared) => prepared,
             Err(err) => {
                 // A message the extractor/parser cannot read is permanent:
                 // retrying the same bytes can never succeed.
@@ -299,6 +351,10 @@ pub fn poll_folder(
                 continue;
             }
         };
+        let PreparedExtraction {
+            extracted: ex,
+            events: smime_events,
+        } = prepared;
         let skey = seen_key(account, &ex.message_id);
         if deps.state.is_seen(&skey) {
             deps.state.clear_attempt(&skey);
@@ -350,8 +406,16 @@ pub fn poll_folder(
             &format!("{account}/{folder} uid {uid}"),
         );
         let ics_override = ics_outcome == IcsOutcome::Applied;
+        // Without decrypted content the body is unknowable: the default
+        // category, confidence 0 and the documented reason hold the message
+        // for review (design §6). Policy's low-confidence rule plus the
+        // explicit force queue every non-notify action.
+        let decryption_failed = ex.smime.decryption == SmimeDecryption::Failed;
+        if decryption_failed {
+            force_decryption_failure(&mut cls, deps.cats);
+        }
         let mut plan = policy::resolve(deps.cats, &cls, &deps.policy);
-        if ics_outcome == IcsOutcome::Rejected {
+        if ics_outcome == IcsOutcome::Rejected || decryption_failed {
             force_queue_non_notify(&mut plan);
         }
         deps.state.clear_attempt(&skey);
@@ -385,7 +449,7 @@ pub fn poll_folder(
             reason: cls.reason,
             ics_override,
             smime: ex.smime,
-            smime_events: Vec::new(),
+            smime_events,
             body: ex.text,
         });
     }
@@ -525,17 +589,18 @@ fn record_failure(fail_min: &mut Option<u32>, uid: u32) {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::path::Path;
 
     use chrono::DateTime;
     use sha2::Digest;
 
     use crate::categories::{Category, CategorySet};
-    use crate::config::Config;
+    use crate::config::{Config, SmimeConfig};
     use crate::imapx::{Capabilities, MailSource};
     use crate::llm::Classifier;
     use crate::model::{
-        Action, Classification, EventFacts, Extracted, Facts, Mode, PlanItem, SmimeEvent,
-        SmimeFacts, SmimeSignature, SmimeTrust,
+        Action, Classification, EventFacts, Extracted, Facts, Mode, PlanItem, SmimeDecryption,
+        SmimeEvent, SmimeFacts, SmimeSignature, SmimeTrust,
     };
     use crate::policy::{PolicyCtx, SmimeGate};
     use crate::store::state::State;
@@ -1458,6 +1523,346 @@ backend = "none"
                 mode: Mode::Queue,
             }],
             "the force-queue loop must override the category's auto move"
+        );
+    }
+
+    // --- S/MIME pipeline integration (spec §5, §6) ---
+
+    const SMIME_ENVELOPED: &[u8] = include_bytes!("../testdata/smime/enveloped.eml");
+    const SMIME_SIGNED: &[u8] = include_bytes!("../testdata/smime/signed.eml");
+    const SMIME_INNER: &str = "From: Bob <bob@example.org>\r\nTo: me@example.org\r\n\
+        Subject: Decrypted invoice\r\nMessage-ID: <inner@example.org>\r\n\
+        Content-Type: text/plain; charset=utf-8\r\n\r\ndecrypted body\r\n";
+
+    fn smime_script(dir: &Path, name: &str, body: &str) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake S/MIME tool");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).expect("chmod fake S/MIME tool");
+        }
+        path.to_string_lossy().into_owned()
+    }
+
+    /// A fake `certutil` whose listing has one personal certificate, `Alice`.
+    fn fake_smime_certutil(dir: &Path) -> String {
+        smime_script(
+            dir,
+            "certutil",
+            r#"
+if [ "$1" = "-H" ]; then printf 'Usage: certutil [options]\n' >&2; exit 1; fi
+has_a=0
+while [ $# -gt 0 ]; do
+  case "$1" in -a) has_a=1 ;; esac
+  shift
+done
+if [ "$has_a" -eq 1 ]; then
+  printf '%s\n' '-----BEGIN CERTIFICATE-----' 'CERT-DATA' '-----END CERTIFICATE-----'
+  exit 0
+fi
+cat <<'LIST'
+Certificate Nickname                                         Trust Attributes
+                                                             SSL,S/MIME,JAR/XPI
+
+Alice                                                        u,u,u
+LIST
+"#,
+        )
+    }
+
+    fn fake_smime_pk12util(dir: &Path) -> String {
+        smime_script(
+            dir,
+            "pk12util",
+            r#"
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in -o) shift; out="$1" ;; esac
+  shift
+done
+[ -n "$out" ] || exit 5
+printf 'PKCS12-DATA' > "$out"
+"#,
+        )
+    }
+
+    /// A fake `openssl`: exports the identity PKCS#12, decrypts into
+    /// `decrypted`, and verifies into a fixed inner message.
+    fn fake_smime_openssl(
+        dir: &Path,
+        decrypted: &Path,
+        decrypt_exit: u8,
+        verify_exit: u8,
+    ) -> String {
+        smime_script(
+            dir,
+            "openssl",
+            &format!(
+                r#"
+if [ "$1" = "pkcs12" ]; then
+  out=""
+  while [ $# -gt 0 ]; do case "$1" in -out) shift; out="$1" ;; esac; shift; done
+  [ -n "$out" ] || exit 4
+  printf '%s\n' '-----BEGIN PRIVATE KEY-----' 'KEY-DATA' '-----END PRIVATE KEY-----' \
+    '-----BEGIN CERTIFICATE-----' 'CERT-DATA' '-----END CERTIFICATE-----' > "$out"
+  exit 0
+fi
+if [ "$1" = "smime" ] && [ "$2" = "-decrypt" ]; then
+  cat > /dev/null
+  [ {decrypt_exit} -eq 0 ] || exit {decrypt_exit}
+  cat '{decrypted}'
+  exit 0
+fi
+if [ "$1" = "smime" ] && [ "$2" = "-verify" ]; then
+  cat > /dev/null
+  signer=""
+  prev=""
+  for a in "$@"; do
+    case "$prev" in
+      -signer) signer="$a" ;;
+    esac
+    prev="$a"
+  done
+  if [ -n "$signer" ]; then
+    printf '%s\n' '-----BEGIN CERTIFICATE-----' 'SIGNER' '-----END CERTIFICATE-----' > "$signer"
+  fi
+  [ {verify_exit} -eq 0 ] || exit {verify_exit}
+  printf 'From: Alice <alice@example.org>\r\nSubject: Verified invoice\r\nMessage-ID: <verified@example.org>\r\nContent-Type: text/plain\r\n\r\nverified body\r\n'
+  exit 0
+fi
+if [ "$1" = "x509" ]; then
+  printf '%s\n' 'alice@example.org' 'subject=CN = Alice Smith, O = Example'
+  exit 0
+fi
+exit 2
+"#,
+                decrypted = decrypted.display(),
+            ),
+        )
+    }
+
+    fn smime_account_cfg(
+        dir: &Path,
+        decrypted: &Path,
+        decrypt_exit: u8,
+        verify_exit: u8,
+        ca: Option<&Path>,
+    ) -> SmimeConfig {
+        SmimeConfig {
+            enabled: true,
+            nss_db: dir.join("nssdb").to_string_lossy().into_owned(),
+            identity: "Alice".into(),
+            password_cmd: Vec::new(),
+            openssl: fake_smime_openssl(dir, decrypted, decrypt_exit, verify_exit),
+            certutil: fake_smime_certutil(dir),
+            pk12util: fake_smime_pk12util(dir),
+            openssl_timeout_seconds: 5,
+            trusted_ca_file: ca
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            queue_dangerous_on_bad_signature: true,
+        }
+    }
+
+    fn config_with_smime(
+        dir: &Path,
+        decrypted: &Path,
+        decrypt_exit: u8,
+        verify_exit: u8,
+        ca: Option<&Path>,
+    ) -> Config {
+        let mut config = cfg();
+        let acct = config.accounts.get_mut("work").unwrap();
+        acct.max_message_bytes = 65_536;
+        acct.smime = Some(smime_account_cfg(
+            dir,
+            decrypted,
+            decrypt_exit,
+            verify_exit,
+            ca,
+        ));
+        config
+    }
+
+    #[test]
+    fn encrypted_mail_is_decrypted_before_extraction() {
+        let _lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let decrypted = dir.path().join("decrypted.eml");
+        std::fs::write(&decrypted, SMIME_INNER).unwrap();
+        let config = config_with_smime(dir.path(), &decrypted, 0, 1, None);
+        let mut mail = FakeMail::new(1);
+        mail.add_raw(1, SMIME_ENVELOPED);
+
+        let (stats, msgs, _state) = run_poll(
+            mail,
+            FakeClassifier::new("invoice", 0.9),
+            State::default(),
+            config,
+        );
+
+        assert_eq!(stats.fetched, 1);
+        let m = &msgs[0];
+        assert!(
+            m.body.contains("decrypted body"),
+            "extraction must see the plaintext, got {:?}",
+            m.body
+        );
+        assert!(
+            !m.body.contains("dummy enveloped content"),
+            "the envelope must not reach extraction: {:?}",
+            m.body
+        );
+        assert!(m.smime.encrypted);
+        assert_eq!(m.smime.decryption, SmimeDecryption::Ok);
+        assert_eq!(m.smime_events.len(), 1);
+        assert_eq!(m.smime_events[0].kind, "decrypt");
+        assert_eq!(m.smime_events[0].result, "ok");
+    }
+
+    #[test]
+    fn decryption_failure_forces_default_and_queues_actions() {
+        let _lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let decrypted = dir.path().join("decrypted.eml");
+        std::fs::write(&decrypted, SMIME_INNER).unwrap();
+        let config = config_with_smime(dir.path(), &decrypted, 1, 1, None);
+        let mut mail = FakeMail::new(1);
+        mail.add_raw(1, SMIME_ENVELOPED);
+        // A zero threshold makes the explicit fallback the only reason the
+        // category, confidence and action mode change.
+        let mut cats = cats();
+        cats.confidence_threshold = 0.0;
+        let hallucinated = Facts {
+            event: Some(EventFacts {
+                summary: "Hallucinated".into(),
+                start: "2026-12-02T10:00:00Z".into(),
+                end: None,
+                location: None,
+                organizer: None,
+            }),
+            ..Facts::default()
+        };
+        let mut classifier = FakeClassifier::new("invoice", 0.9).with_facts(hallucinated);
+        let mut state = State::default();
+        let mut deps = PollDeps {
+            mail: &mut mail,
+            classifier: &mut classifier,
+            state: &mut state,
+            cats: &cats,
+            cfg: &config,
+            policy: ctx(),
+        };
+
+        let (stats, msgs) =
+            poll_folder(&mut deps, "work", "INBOX", &config.accounts["work"]).unwrap();
+
+        assert_eq!(stats.fetched, 1);
+        let m = &msgs[0];
+        assert_eq!(m.smime.decryption, SmimeDecryption::Failed);
+        assert_eq!(m.smime.error.as_deref(), Some("decrypt_failed"));
+        assert_eq!(m.category, "needs-review", "default category forced");
+        assert_eq!(m.confidence, 0.0);
+        assert_eq!(m.reason, "encrypted mail could not be decrypted");
+        assert!(m.facts.event.is_none(), "no event facts without a body");
+        assert_eq!(
+            m.plan,
+            vec![PlanItem {
+                action: Action::ImapMove {
+                    folder: "Unsorted".into()
+                },
+                mode: Mode::Queue,
+            }],
+            "every non-notify action must be queued"
+        );
+    }
+
+    #[test]
+    fn signed_mail_keeps_category_but_carries_facts() {
+        let _lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("trust.pem");
+        std::fs::write(
+            &ca,
+            "-----BEGIN CERTIFICATE-----\nCA-DATA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let decrypted = dir.path().join("unused");
+        let config = config_with_smime(dir.path(), &decrypted, 1, 0, Some(&ca));
+        let mut mail = FakeMail::new(1);
+        mail.add_raw(1, SMIME_SIGNED);
+
+        let (stats, msgs, _state) = run_poll(
+            mail,
+            FakeClassifier::new("invoice", 0.9),
+            State::default(),
+            config,
+        );
+
+        assert_eq!(stats.fetched, 1);
+        let m = &msgs[0];
+        assert_eq!(m.category, "invoice", "a good signature changes nothing");
+        assert_eq!(m.confidence, 0.9);
+        assert_eq!(
+            m.plan,
+            vec![PlanItem {
+                action: Action::ImapMove {
+                    folder: "Receipts".into()
+                },
+                mode: Mode::Auto,
+            }]
+        );
+        assert!(m.smime.signed);
+        assert_eq!(m.smime.signature, SmimeSignature::Valid);
+        assert_eq!(m.smime.trust, SmimeTrust::Trusted);
+        assert_eq!(
+            m.smime.signer.as_deref(),
+            Some("Alice Smith <alice@example.org>")
+        );
+        assert_eq!(m.smime_events.len(), 1);
+        assert_eq!(m.smime_events[0].kind, "verify");
+        assert_eq!(m.smime_events[0].result, "valid");
+        assert!(
+            m.body.contains("verified body"),
+            "verified content must reach extraction: {:?}",
+            m.body
+        );
+    }
+
+    #[test]
+    fn outer_message_id_wins_over_inner_for_dedupe() {
+        let _lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let decrypted = dir.path().join("decrypted.eml");
+        std::fs::write(&decrypted, SMIME_INNER).unwrap();
+        let config = config_with_smime(dir.path(), &decrypted, 0, 1, None);
+        let mut mail = FakeMail::new(1);
+        mail.add_raw(1, SMIME_ENVELOPED);
+
+        let (_stats, msgs, state) = run_poll(
+            mail,
+            FakeClassifier::new("invoice", 0.9),
+            State::default(),
+            config,
+        );
+
+        let m = &msgs[0];
+        assert_eq!(
+            m.subject, "Decrypted invoice",
+            "the inner message must drive the content"
+        );
+        assert_eq!(
+            m.msg.message_id, "smime-enveloped-001@example.org",
+            "the IMAP identity must survive decryption"
+        );
+        assert_eq!(m.seen_key, key("smime-enveloped-001@example.org"));
+        assert!(state.is_seen(&key("smime-enveloped-001@example.org")));
+        assert!(
+            !state.is_seen(&key("inner@example.org")),
+            "the decrypted inner Message-ID must not own the dedupe key"
         );
     }
 

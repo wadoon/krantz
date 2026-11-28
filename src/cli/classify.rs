@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 
 use crate::actions;
 use crate::categories::CategorySet;
-use crate::config::Config;
+use crate::config::{AccountConfig, Config};
 use crate::extract;
 use crate::llm::{Classifier, LlmClient};
 use crate::model::{Classification, Extracted, Mode, PlanItem};
@@ -118,9 +118,28 @@ pub fn classify_bytes_with_policy(
     raw: &[u8],
     policy: &PolicyCtx,
 ) -> Result<Report> {
-    let extracted =
-        extract::extract(raw, cfg.llm.max_input_chars).context("extracting the message")?;
+    let extracted = extract_for_classify(cfg, raw, None)?;
     classify_extracted(cfg, cats, classifier, &extracted, policy)
+}
+
+/// Extract one message for classification, applying an account's S/MIME
+/// configuration when `account` is given.
+///
+/// The CLI has no account flag yet, so it passes `None` (the plain path).
+/// The later `--account` task only has to resolve the named account and pass
+/// it here: the decrypt/verify-before-extract logic is shared with the poll
+/// pipeline via [`pipeline::prepare_and_extract`].
+pub fn extract_for_classify(
+    cfg: &Config,
+    raw: &[u8],
+    account: Option<(&AccountConfig, &str)>,
+) -> Result<Extracted> {
+    match account {
+        Some((acct, name)) => {
+            Ok(pipeline::prepare_and_extract(raw, acct, name, cfg.llm.max_input_chars)?.extracted)
+        }
+        None => extract::extract(raw, cfg.llm.max_input_chars).context("extracting the message"),
+    }
 }
 
 fn classify_extracted(
