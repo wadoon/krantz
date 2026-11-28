@@ -1,10 +1,12 @@
 //! Action execution: turn a classified action into a concrete effect.
 //!
-//! This batch ships the calendar actions (`calendar.*`). The IMAP,
-//! notification and command executors, and the cross-action dispatcher
-//! `execute_action`, land with the integration batch.
+//! This batch ships the calendar actions (`calendar.*`) and the IMAP
+//! executor (`imap.*`, [`imap`]). The notification and command executors,
+//! and the cross-action dispatcher `execute_action`, land with the
+//! integration batch.
 
 pub mod calendar;
+pub mod imap;
 
 /// What executing one action achieved.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
