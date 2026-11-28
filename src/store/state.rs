@@ -36,14 +36,26 @@ pub struct SeenEntry {
 }
 
 /// The inverse of an executed action.
+///
+/// Internally tagged (`"kind"` field): `move` is the reverse of
+/// `imap.move`/`imap.trash` (the UID lives in `folder` and belongs back in
+/// `to`), `flag` is the inverse store of `imap.flag`/`imap.unflag` (the
+/// message stays in `folder`; applying `flag` with `add` reverses it).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Undo {
     Move {
         account: String,
         folder: String,
         uid: u32,
         to: String,
+    },
+    Flag {
+        account: String,
+        folder: String,
+        uid: u32,
+        flag: String,
+        add: bool,
     },
 }
 
@@ -408,5 +420,48 @@ mod tests {
         assert_eq!(state.undo.len(), 1);
         assert_eq!(state.take_undo("u2").unwrap().id, "u2");
         assert!(state.undo.is_empty());
+    }
+
+    #[test]
+    fn undo_move_round_trips_with_kind_tag() {
+        let u = Undo::Move {
+            account: "work".into(),
+            folder: "Receipts".into(),
+            uid: 7,
+            to: "INBOX".into(),
+        };
+        let v = serde_json::to_value(&u).unwrap();
+        assert_eq!(v["kind"], "move");
+        assert_eq!(v["to"], "INBOX");
+        let back: Undo = serde_json::from_value(v).unwrap();
+        assert_eq!(back, u);
+    }
+
+    #[test]
+    fn undo_flag_round_trips_with_kind_tag() {
+        let u = Undo::Flag {
+            account: "work".into(),
+            folder: "INBOX".into(),
+            uid: 7,
+            flag: r"\Flagged".into(),
+            add: true,
+        };
+        let v = serde_json::to_value(&u).unwrap();
+        assert_eq!(v["kind"], "flag");
+        assert_eq!(v["flag"], r"\Flagged");
+        assert_eq!(v["add"], true);
+        let back: Undo = serde_json::from_value(v).unwrap();
+        assert_eq!(back, u);
+    }
+
+    #[test]
+    fn undo_rejects_unknown_kind() {
+        let v = serde_json::json!({
+            "kind": "expunge",
+            "account": "work",
+            "folder": "INBOX",
+            "uid": 7
+        });
+        assert!(serde_json::from_value::<Undo>(v).is_err());
     }
 }
