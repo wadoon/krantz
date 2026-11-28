@@ -7,6 +7,7 @@
 <p align="center"><em>Your inbox, triaged by a deterministic agent.</em></p>
 
 <p align="center">
+  <a href="https://github.com/wadoon/krantz/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/wadoon/krantz/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="Rust 1.99+" src="https://img.shields.io/badge/rust-1.99%2B-orange">
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue">
   <img alt="async: none" src="https://img.shields.io/badge/async-none-success">
