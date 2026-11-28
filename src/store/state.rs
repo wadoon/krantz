@@ -46,14 +46,29 @@ pub struct SeenEntry {
 pub enum Undo {
     Move {
         account: String,
+        /// The destination folder the message was moved to; `uid` is the
+        /// source UID kept for diagnostics, `dest_uid` the UID the
+        /// destination assigned.
         folder: String,
         uid: u32,
+        /// The UID the destination mailbox assigned to the moved message.
+        #[serde(default)]
+        dest_uid: u32,
+        /// The destination mailbox's UIDVALIDITY at move time. An entry
+        /// written before this field existed defaults to 0, so its undo
+        /// fails safe instead of targeting a possibly reused UID.
+        #[serde(default)]
+        uidvalidity: u32,
         to: String,
     },
     Flag {
         account: String,
         folder: String,
         uid: u32,
+        /// The mailbox's UIDVALIDITY at flag time; 0 for entries written
+        /// before this field existed, which makes the undo fail safe.
+        #[serde(default)]
+        uidvalidity: u32,
         flag: String,
         add: bool,
     },
@@ -85,6 +100,10 @@ pub struct State {
     pub paused: bool,
     pub folders: BTreeMap<String, FolderCursor>,
     pub seen: BTreeMap<String, SeenEntry>,
+    /// Failed processing attempts per dedupe key, so one permanent or
+    /// repeatedly failing message cannot wedge the folder cursor forever.
+    #[serde(default)]
+    pub attempts: BTreeMap<String, u32>,
     pub undo: Vec<UndoEntry>,
     pub counters: Counters,
     pub llm_caps: ResponseFormat,
@@ -97,6 +116,7 @@ impl Default for State {
             paused: false,
             folders: BTreeMap::new(),
             seen: BTreeMap::new(),
+            attempts: BTreeMap::new(),
             undo: Vec::new(),
             counters: Counters {
                 hour_started: Utc::now().to_rfc3339(),
@@ -183,6 +203,19 @@ impl State {
         self.seen.insert(key, entry);
     }
 
+    /// Count one failed processing attempt for `key` and return the new
+    /// count.
+    pub fn bump_attempt(&mut self, key: &str) -> u32 {
+        let attempts = self.attempts.entry(key.to_string()).or_insert(0);
+        *attempts = attempts.saturating_add(1);
+        *attempts
+    }
+
+    /// Forget the failed-attempt counter of `key` after it succeeds.
+    pub fn clear_attempt(&mut self, key: &str) {
+        self.attempts.remove(key);
+    }
+
     /// Append executed action ids to the seen entry for `key`, if present.
     pub fn record_actions(&mut self, key: &str, ids: &[String]) {
         if let Some(entry) = self.seen.get_mut(key) {
@@ -261,6 +294,8 @@ mod tests {
                 account: "work".into(),
                 folder: "Receipts".into(),
                 uid: 7,
+                dest_uid: 9001,
+                uidvalidity: 1,
                 to: "INBOX".into(),
             },
             at: at.into(),
@@ -428,11 +463,15 @@ mod tests {
             account: "work".into(),
             folder: "Receipts".into(),
             uid: 7,
+            dest_uid: 9001,
+            uidvalidity: 1,
             to: "INBOX".into(),
         };
         let v = serde_json::to_value(&u).unwrap();
         assert_eq!(v["kind"], "move");
         assert_eq!(v["to"], "INBOX");
+        assert_eq!(v["dest_uid"], 9001);
+        assert_eq!(v["uidvalidity"], 1);
         let back: Undo = serde_json::from_value(v).unwrap();
         assert_eq!(back, u);
     }
@@ -443,6 +482,7 @@ mod tests {
             account: "work".into(),
             folder: "INBOX".into(),
             uid: 7,
+            uidvalidity: 1,
             flag: r"\Flagged".into(),
             add: true,
         };
@@ -450,6 +490,7 @@ mod tests {
         assert_eq!(v["kind"], "flag");
         assert_eq!(v["flag"], r"\Flagged");
         assert_eq!(v["add"], true);
+        assert_eq!(v["uidvalidity"], 1);
         let back: Undo = serde_json::from_value(v).unwrap();
         assert_eq!(back, u);
     }
@@ -463,5 +504,42 @@ mod tests {
             "uid": 7
         });
         assert!(serde_json::from_value::<Undo>(v).is_err());
+    }
+
+    #[test]
+    fn old_undo_entries_without_new_fields_load_fail_safe() {
+        // state.json written before UIDVALIDITY/dest_uid existed must still
+        // parse; undo then refuses (0 != actual UIDVALIDITY) instead of
+        // moving a possibly unrelated UID.
+        let old_move = serde_json::json!({
+            "kind": "move",
+            "account": "work",
+            "folder": "Receipts",
+            "uid": 7,
+            "to": "INBOX"
+        });
+        match serde_json::from_value::<Undo>(old_move).unwrap() {
+            Undo::Move {
+                dest_uid,
+                uidvalidity,
+                ..
+            } => {
+                assert_eq!(dest_uid, 0);
+                assert_eq!(uidvalidity, 0);
+            }
+            other => panic!("unexpected undo: {other:?}"),
+        }
+        let old_flag = serde_json::json!({
+            "kind": "flag",
+            "account": "work",
+            "folder": "INBOX",
+            "uid": 7,
+            "flag": "\\Flagged",
+            "add": true
+        });
+        match serde_json::from_value::<Undo>(old_flag).unwrap() {
+            Undo::Flag { uidvalidity, .. } => assert_eq!(uidvalidity, 0),
+            other => panic!("unexpected undo: {other:?}"),
+        }
     }
 }

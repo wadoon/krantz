@@ -472,7 +472,7 @@ impl Runtime {
                 facts: &item.facts,
                 body: None,
             };
-            let outcome = self.run_plan_item(&exec, &plan_item.action, now);
+            let outcome = self.run_plan_item(&exec, &plan_item.action, now, true);
             match outcome {
                 Ok(Outcome::Done { undo, detail }) => {
                     if let Some(undo) = undo {
@@ -559,6 +559,7 @@ impl Runtime {
             stats.skipped,
             stats.errors
         );
+        self.report_failures(account, &stats.failed, now);
 
         // Mirror the negotiated caps into state (spec §8/§12).
         if let Some(caps) = self.classifier.caps() {
@@ -575,6 +576,71 @@ impl Runtime {
             .save(&self.paths.state_file)
             .with_context(|| format!("saving state after {account}/{folder}"))?;
         Ok(())
+    }
+
+    /// Persist poll failures as `failed/<id>.json` and notify once per
+    /// distinct failure (a message the pipeline gave up on). The notice
+    /// carries the error, never a body or a secret.
+    fn report_failures(
+        &mut self,
+        account: &str,
+        failed: &[pipeline::FailedNotice],
+        now: DateTime<Utc>,
+    ) {
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for notice in failed {
+            let distinct = if notice.msg.message_id.is_empty() {
+                format!("{}|{}", notice.msg.folder, notice.msg.uid)
+            } else {
+                format!("{}|{}", notice.msg.folder, notice.msg.message_id)
+            };
+            if !seen.insert(distinct) {
+                continue;
+            }
+            let item = PendingItem {
+                id: new_id(),
+                created_at: rfc3339(now),
+                msg: notice.msg.clone(),
+                subject: notice.subject.clone().unwrap_or_default(),
+                from: notice.from.clone().unwrap_or_default(),
+                category: "failed".into(),
+                confidence: 0.0,
+                facts: Facts::default(),
+                plan: Vec::new(),
+                reason: notice.error.clone(),
+            };
+            if let Err(err) = self.queue.record_failed(&item, &notice.error) {
+                log::error!(
+                    "{account}/{}: recording failed uid {} failed: {err:#}",
+                    notice.msg.folder,
+                    notice.msg.uid
+                );
+            }
+            let label = if notice.msg.message_id.is_empty() {
+                format!("uid {}", notice.msg.uid)
+            } else {
+                notice.msg.message_id.clone()
+            };
+            let n = Notification {
+                title: "krantz: message failed".into(),
+                body: format!("{label} in {:?}: {}", notice.msg.folder, notice.error),
+                urgency: crate::model::Urgency::Normal,
+            };
+            let _ = self.notifier.notify(&n);
+            let _ = self.audit.log(&json!({
+                "ts": rfc3339(now),
+                "kind": "failed",
+                "account": account,
+                "folder": notice.msg.folder,
+                "uid": notice.msg.uid,
+                "message_id_hash": if notice.msg.message_id.is_empty() {
+                    String::new()
+                } else {
+                    message_id_hash(account, &notice.msg.message_id)
+                },
+                "error": notice.error,
+            }));
+        }
     }
 
     /// Dispatch one new message: audit the classification, run the plan
@@ -620,7 +686,7 @@ impl Runtime {
                         facts: &cm.facts,
                         body: Some(&cm.body),
                     };
-                    let outcome = self.run_plan_item(&exec, &plan_item.action, now);
+                    let outcome = self.run_plan_item(&exec, &plan_item.action, now, false);
                     match outcome {
                         Ok(Outcome::Done { undo, detail }) => {
                             if let Some(undo) = undo {
@@ -701,6 +767,7 @@ impl Runtime {
         m: &ExecMsg<'_>,
         action: &Action,
         now: DateTime<Utc>,
+        approved: bool,
     ) -> Result<Outcome> {
         self.ensure_mail(&m.msg.account, now)
             .with_context(|| format!("no usable session for account {}", m.msg.account))?;
@@ -728,6 +795,7 @@ impl Runtime {
                 confidence: m.confidence,
                 facts: m.facts,
                 body: m.body,
+                approved,
             };
             execute_action(action, m.msg, &mut ctx)
         };
@@ -926,7 +994,15 @@ impl Runtime {
                 let applied = slot
                     .select(&msg.folder)
                     .with_context(|| format!("selecting {:?}", msg.folder))
-                    .and_then(|_| {
+                    .and_then(|uidvalidity| {
+                        if uidvalidity != msg.uidvalidity {
+                            anyhow::bail!(
+                                "mailbox was reset: {:?} UIDVALIDITY changed from {} to {}",
+                                msg.folder,
+                                msg.uidvalidity,
+                                uidvalidity
+                            );
+                        }
                         slot.store_flag(msg.uid, flag, add)
                             .with_context(|| format!("storing flag {flag:?} on uid {}", msg.uid))
                     });
@@ -1144,6 +1220,8 @@ impl Runtime {
                 "message_id_hash": message_id_hash(&cm.msg.account, &cm.msg.message_id),
                 "category": cm.category,
                 "confidence": cm.confidence,
+                "reason": cm.reason,
+                "ics_override": cm.ics_override,
                 "prompt_version": self.cats.prompt_version,
             }))
             .with_context(|| "auditing the classification")
@@ -1638,6 +1716,16 @@ mod tests {
                 .copied()
                 .unwrap_or(false))
         }
+        fn find_uid_by_message_id(
+            &mut self,
+            folder: &str,
+            message_id: &str,
+        ) -> Result<Option<u32>> {
+            self.record(&format!("find {folder} {message_id}"));
+            // The destination assigns a new UID; the daemon test uses 9001 so
+            // an undo that targets the source UID 4711 stands out.
+            Ok(Some(9001))
+        }
         fn caps(&self) -> Capabilities {
             Capabilities {
                 move_: false,
@@ -2091,8 +2179,8 @@ backend = "none"
             "undo must select the destination folder first: {log:?}"
         );
         assert!(
-            log.iter().any(|c| c == "move 4711 -> INBOX"),
-            "undo must move the uid back to the source folder: {log:?}"
+            log.iter().any(|c| c == "move 9001 -> INBOX"),
+            "undo must move the destination uid back to the source folder: {log:?}"
         );
         assert!(
             saved_state(tmp.path()).undo.is_empty(),
@@ -2261,12 +2349,12 @@ backend = "none"
         rt.poll_due(now()).unwrap();
         // The default interval is 60 s: a poll 5 s later must be a no-op.
         rt.poll_due(now() + chrono::Duration::seconds(5)).unwrap();
-        let selects = calls(&tmp.path().join("mail.log"))
+        let searches = calls(&tmp.path().join("mail.log"))
             .iter()
-            .filter(|c| c.starts_with("select "))
+            .filter(|c| c.starts_with("search_"))
             .count();
         assert_eq!(
-            selects,
+            searches,
             1,
             "only one poll may run: {:?}",
             calls(&tmp.path().join("mail.log"))
@@ -2633,5 +2721,86 @@ backend = "none"
         let err = verify_watched_folders("work", &missing, &mut mail).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("Missing"), "unexpected error: {msg}");
+    }
+
+    // --- correctness-review regressions ---
+
+    #[test]
+    fn permanent_poll_failure_is_persisted_and_notified_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mail = FakeMail::new(tmp.path().join("mail.log"));
+        mail.add(1, "<big@example.org>", "Big", &"x".repeat(900)); // > 500 bytes
+        let (mut rt, paths) = make_runtime(&tmp, mail, FakeClassifier::new());
+
+        rt.poll_due(now()).unwrap();
+
+        let failed = rt.queue.failed().unwrap();
+        assert_eq!(failed.len(), 1, "one failed envelope: {failed:?}");
+        assert_eq!(failed[0].item.category, "failed");
+        assert_eq!(failed[0].item.msg.uid, 1);
+        assert!(
+            failed[0].error.contains("max_message_bytes"),
+            "{:?}",
+            failed[0]
+        );
+        assert_eq!(
+            saved_state(tmp.path())
+                .cursor("work/INBOX")
+                .unwrap()
+                .last_uid,
+            1,
+            "the cursor must advance past the permanent failure"
+        );
+        let notes = calls(&tmp.path().join("notify.log"));
+        assert_eq!(
+            notes
+                .iter()
+                .filter(|n| n.contains("message failed"))
+                .count(),
+            1,
+            "exactly one failure notification: {notes:?}"
+        );
+        let audit = std::fs::read_to_string(paths.audit_file).unwrap();
+        assert!(
+            audit.lines().any(|l| l.contains("\"kind\":\"failed\"")),
+            "the failure must be audited: {audit}"
+        );
+    }
+
+    #[test]
+    fn inflight_flag_reconcile_refuses_a_reset_mailbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mail = FakeMail::new(tmp.path().join("mail.log"));
+        mail.uidvalidity = 2; // stored msg.uidvalidity is 1
+        let (mut rt, paths) = make_runtime(&tmp, mail, FakeClassifier::new());
+        let item = pending_item(
+            "abc123",
+            4711,
+            "m1@example.org",
+            "Invoice 7",
+            vec![PlanItem {
+                action: Action::ImapFlag {
+                    flag: "\\Flagged".into(),
+                },
+                mode: Mode::Queue,
+            }],
+        );
+        std::fs::create_dir_all(&paths.pending_dir).unwrap();
+        std::fs::write(
+            paths.pending_dir.join("abc123.inflight"),
+            serde_json::to_string(&item).unwrap(),
+        )
+        .unwrap();
+
+        rt.reconcile().unwrap();
+
+        let log = calls(&tmp.path().join("mail.log"));
+        assert!(
+            !log.iter().any(|c| c.starts_with("store ")),
+            "a reset mailbox must not replay the flag: {log:?}"
+        );
+        let failed = std::fs::read_to_string(paths.failed_dir.join("abc123.json"))
+            .expect("the item must land in failed/");
+        assert!(failed.contains("mailbox was reset"), "{failed}");
     }
 }

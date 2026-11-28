@@ -7,12 +7,16 @@
 //!
 //! `imap.move` and `imap.trash` are undoable: the outcome carries an
 //! [`UndoEntry`] whose reverse move targets the message's source folder
-//! (`Undo::Move { to: source }`). `imap.flag`/`imap.unflag` are recorded as
-//! `Undo::Flag` with the inverse `add` value (spec §10). `imap.copy` has no
-//! undo, and `imap.seen` is not undone automatically. `undo` selects the
-//! entry's folder before the inverse operation, since the session's current
-//! selection is unknown. Non-IMAP actions are skipped with a reason, for
-//! the dispatcher to route.
+//! (`Undo::Move { to: source }`). A move assigns a new destination UID, so
+//! the entry records that UID (resolved by Message-ID) and the destination
+//! mailbox's UIDVALIDITY; `undo` selects the destination folder, verifies the
+//! UIDVALIDITY, and moves the destination UID back. Every `imap.*` action
+//! first selects the message's own folder and verifies its UIDVALIDITY, so an
+//! approved action can never hit the same UID in whatever folder the session
+//! last had selected. `imap.flag`/`imap.unflag` are recorded as `Undo::Flag`
+//! with the inverse `add` value and the mailbox UIDVALIDITY (spec §10).
+//! `imap.copy` has no undo, and `imap.seen` is not undone automatically.
+//! Non-IMAP actions are skipped with a reason, for the dispatcher to route.
 //!
 //! Produced interface for the later tasks (daemon): not read by the binary
 //! yet.
@@ -42,27 +46,44 @@ pub fn execute_imap(
     cfg: &Config,
 ) -> Result<Outcome> {
     match action {
-        Action::ImapMove { folder } => move_msg(mail, msg, folder).map(|()| Outcome::Done {
-            undo: Some(move_undo(msg, folder, action.name())),
-            detail: json!({ "uid": msg.uid, "folder": folder }),
-        }),
+        Action::ImapMove { folder } => {
+            select_message_folder(mail, msg)?;
+            let reverse = move_msg(mail, msg, folder)?;
+            Ok(Outcome::Done {
+                undo: Some(undo_entry(msg, action.name(), reverse)),
+                detail: json!({ "uid": msg.uid, "folder": folder }),
+            })
+        }
         Action::ImapTrash => {
             let trash = trash_folder(cfg, &msg.account)?;
-            move_msg(mail, msg, &trash).map(|()| Outcome::Done {
-                undo: Some(move_undo(msg, &trash, action.name())),
+            select_message_folder(mail, msg)?;
+            let reverse = move_msg(mail, msg, &trash)?;
+            Ok(Outcome::Done {
+                undo: Some(undo_entry(msg, action.name(), reverse)),
                 detail: json!({ "uid": msg.uid, "folder": trash }),
             })
         }
-        Action::ImapCopy { folder } => mail
-            .copy_uid(msg.uid, folder)
-            .with_context(|| format!("copying uid {} to {folder:?}", msg.uid))
-            .map(|()| Outcome::Done {
-                undo: None,
-                detail: json!({ "uid": msg.uid, "folder": folder }),
-            }),
-        Action::ImapFlag { flag } => store_flag_undo(mail, msg, flag, true, action.name()),
-        Action::ImapUnflag { flag } => store_flag_undo(mail, msg, flag, false, action.name()),
-        Action::ImapSeen { value } => store_flag(mail, msg, "\\Seen", *value),
+        Action::ImapCopy { folder } => {
+            select_message_folder(mail, msg)?;
+            mail.copy_uid(msg.uid, folder)
+                .with_context(|| format!("copying uid {} to {folder:?}", msg.uid))
+                .map(|()| Outcome::Done {
+                    undo: None,
+                    detail: json!({ "uid": msg.uid, "folder": folder }),
+                })
+        }
+        Action::ImapFlag { flag } => {
+            select_message_folder(mail, msg)?;
+            store_flag_undo(mail, msg, flag, true, action.name())
+        }
+        Action::ImapUnflag { flag } => {
+            select_message_folder(mail, msg)?;
+            store_flag_undo(mail, msg, flag, false, action.name())
+        }
+        Action::ImapSeen { value } => {
+            select_message_folder(mail, msg)?;
+            store_flag(mail, msg, "\\Seen", *value)
+        }
         // Calendar, notify and command actions are executed by their own
         // executors (integration batch); this one declines them. The arm
         // lists them explicitly so a new `Action` variant cannot slip
@@ -76,10 +97,60 @@ pub fn execute_imap(
     }
 }
 
-/// Move `msg`'s UID to `dest` via the UID-scoped `move_uid`.
-fn move_msg(mail: &mut dyn MailSource, msg: &MessageRef, dest: &str) -> Result<()> {
+/// Select the message's own folder before any UID-scoped operation: the
+/// session keeps whatever folder it last selected, and a UID only means
+/// something inside one mailbox. A changed UIDVALIDITY means the mailbox was
+/// reset/rebuilt and the UID may name an unrelated message.
+fn select_message_folder(mail: &mut dyn MailSource, msg: &MessageRef) -> Result<()> {
+    let uidvalidity = mail
+        .select(&msg.folder)
+        .with_context(|| format!("selecting {:?} for uid {}", msg.folder, msg.uid))?;
+    if uidvalidity != msg.uidvalidity {
+        anyhow::bail!(
+            "mailbox was reset: {:?} UIDVALIDITY changed from {} to {}; refusing uid {}",
+            msg.folder,
+            msg.uidvalidity,
+            uidvalidity,
+            msg.uid
+        );
+    }
+    Ok(())
+}
+
+/// Move `msg`'s UID to `dest` and resolve the UID the destination assigned.
+///
+/// A copy/move assigns a new UID in the destination, so the reverse move must
+/// target that UID, never the source UID (which may name another message
+/// there). The destination's UIDVALIDITY is recorded with it so a later undo
+/// can detect a reset mailbox.
+fn move_msg(mail: &mut dyn MailSource, msg: &MessageRef, dest: &str) -> Result<Undo> {
     mail.move_uid(msg.uid, dest)
-        .with_context(|| format!("moving uid {} of {} to {dest:?}", msg.uid, msg.message_id))
+        .with_context(|| format!("moving uid {} of {} to {dest:?}", msg.uid, msg.message_id))?;
+    let uidvalidity = mail
+        .select(dest)
+        .with_context(|| format!("selecting destination {dest:?} after the move"))?;
+    let dest_uid = mail
+        .find_uid_by_message_id(dest, &msg.message_id)
+        .with_context(|| {
+            format!(
+                "resolving the destination uid of Message-ID {:?} in {dest:?}",
+                msg.message_id
+            )
+        })?
+        .with_context(|| {
+            format!(
+                "moved uid {} to {dest:?}, but no message with Message-ID {:?} is there",
+                msg.uid, msg.message_id
+            )
+        })?;
+    Ok(Undo::Move {
+        account: msg.account.clone(),
+        folder: dest.to_string(),
+        uid: msg.uid,
+        dest_uid,
+        uidvalidity,
+        to: msg.folder.clone(),
+    })
 }
 
 /// Store (or clear) `flag` on `msg`'s UID without an undo entry.
@@ -118,6 +189,7 @@ fn store_flag_undo(
             account: msg.account.clone(),
             folder: msg.folder.clone(),
             uid: msg.uid,
+            uidvalidity: msg.uidvalidity,
             flag: flag.to_string(),
             add: !add,
         },
@@ -149,21 +221,6 @@ fn undo_entry(msg: &MessageRef, action_name: &str, reverse: Undo) -> UndoEntry {
     }
 }
 
-/// The undo entry for a move: the reverse move targets the message's source
-/// folder (`Undo::Move { to: source }`, spec §10/§12).
-fn move_undo(msg: &MessageRef, dest: &str, action_name: &str) -> UndoEntry {
-    undo_entry(
-        msg,
-        action_name,
-        Undo::Move {
-            account: msg.account.clone(),
-            folder: dest.to_string(),
-            uid: msg.uid,
-            to: msg.folder.clone(),
-        },
-    )
-}
-
 /// A stable id for one action on one message: the first 16 hex chars of
 /// `sha256(account|message-id|action|uid)`, so re-executing the same action
 /// (crash reconciliation, approval re-run) produces the same id.
@@ -178,24 +235,27 @@ fn action_id(msg: &MessageRef, action_name: &str) -> String {
 /// Reverse one recorded undo entry on `mail`.
 ///
 /// The session may have any folder selected, so the entry's folder — where
-/// the message currently lives — is selected before the inverse operation.
-/// A "UID not found" from the server (the message was deleted, or the
-/// folder was reset) becomes a clear error naming the uid and folder;
-/// every other error passes through.
+/// the message currently lives — is selected before the inverse operation,
+/// and its UIDVALIDITY must still match the recorded one (a reset mailbox
+/// reuses UIDs for unrelated messages). A "UID not found" from the server
+/// (the message was deleted, or the folder was reset) becomes a clear error
+/// naming the uid and folder; every other error passes through.
 pub fn undo(entry: &UndoEntry, mail: &mut dyn MailSource) -> Result<()> {
     match &entry.reverse {
         Undo::Move {
             account: _,
             folder,
             uid,
+            dest_uid,
+            uidvalidity,
             to,
         } => {
-            select_for_undo(mail, entry, folder, *uid)?;
-            mail.move_uid(*uid, to)
+            select_for_undo(mail, entry, folder, *uidvalidity, *uid)?;
+            mail.move_uid(*dest_uid, to)
                 .map_err(|err| {
                     if is_uid_not_found(&err) {
                         anyhow::anyhow!(
-                            "cannot undo {} of uid {uid} in {folder:?}: the uid no longer \
+                            "cannot undo {} of uid {dest_uid} in {folder:?}: the uid no longer \
                              exists there (the message was deleted, or the folder was reset)",
                             entry.action
                         )
@@ -205,8 +265,8 @@ pub fn undo(entry: &UndoEntry, mail: &mut dyn MailSource) -> Result<()> {
                 })
                 .with_context(|| {
                     format!(
-                        "undoing {} for uid {} in {} -> {}",
-                        entry.action, uid, folder, to
+                        "undoing {} for uid {uid} (destination uid {dest_uid}) in {} -> {}",
+                        entry.action, folder, to
                     )
                 })
         }
@@ -214,10 +274,11 @@ pub fn undo(entry: &UndoEntry, mail: &mut dyn MailSource) -> Result<()> {
             account: _,
             folder,
             uid,
+            uidvalidity,
             flag,
             add,
         } => {
-            select_for_undo(mail, entry, folder, *uid)?;
+            select_for_undo(mail, entry, folder, *uidvalidity, *uid)?;
             mail.store_flag(*uid, flag, *add).with_context(|| {
                 format!(
                     "undoing {} for uid {} in {folder:?}: storing flag {flag:?} (add = {add})",
@@ -230,20 +291,28 @@ pub fn undo(entry: &UndoEntry, mail: &mut dyn MailSource) -> Result<()> {
 
 /// The inverse operation must run on the folder where the message currently
 /// lives (`entry.reverse.folder`): the session's current selection is
-/// unknown here, so select it first. The returned UIDVALIDITY is discarded:
-/// undo does not record a cursor.
+/// unknown here, so select it first and verify it is still the same mailbox.
 fn select_for_undo(
     mail: &mut dyn MailSource,
     entry: &UndoEntry,
     folder: &str,
+    expected_uidvalidity: u32,
     uid: u32,
 ) -> Result<()> {
-    mail.select(folder).map(|_| ()).with_context(|| {
+    let actual = mail.select(folder).with_context(|| {
         format!(
             "selecting {folder:?} to undo {} for uid {uid}",
             entry.action
         )
-    })
+    })?;
+    if actual != expected_uidvalidity {
+        anyhow::bail!(
+            "mailbox was reset: {folder:?} UIDVALIDITY changed from {expected_uidvalidity} to \
+             {actual}; refusing to undo {} for uid {uid}",
+            entry.action
+        );
+    }
+    Ok(())
 }
 
 /// Whether the error or its source chain reports a missing UID (a server
@@ -283,6 +352,10 @@ mod tests {
         calls: Vec<String>,
         /// When set, `move_uid` fails with this message instead of moving.
         move_error: Option<String>,
+        /// Per-folder UIDVALIDITY; absent folders report 1.
+        uidvalidity: std::collections::BTreeMap<String, u32>,
+        /// The UID `find_uid_by_message_id` resolves in the destination.
+        dest_uid: u32,
     }
 
     impl FakeMail {
@@ -290,7 +363,14 @@ mod tests {
             Self {
                 calls: Vec::new(),
                 move_error: None,
+                uidvalidity: std::collections::BTreeMap::new(),
+                dest_uid: 9001,
             }
+        }
+
+        fn with_uidvalidity(mut self, folder: &str, uidvalidity: u32) -> Self {
+            self.uidvalidity.insert(folder.to_string(), uidvalidity);
+            self
         }
     }
 
@@ -301,7 +381,7 @@ mod tests {
 
         fn select(&mut self, folder: &str) -> Result<u32> {
             self.calls.push(format!("select {folder}"));
-            Ok(1)
+            Ok(self.uidvalidity.get(folder).copied().unwrap_or(1))
         }
 
         fn search_new(&mut self, last_uid: u32) -> Result<Vec<u32>> {
@@ -349,6 +429,15 @@ mod tests {
         fn contains(&mut self, folder: &str, message_id: &str) -> Result<bool> {
             self.calls.push(format!("contains {folder} {message_id}"));
             Ok(false)
+        }
+
+        fn find_uid_by_message_id(
+            &mut self,
+            folder: &str,
+            message_id: &str,
+        ) -> Result<Option<u32>> {
+            self.calls.push(format!("find {folder} {message_id}"));
+            Ok(Some(self.dest_uid))
         }
 
         fn caps(&self) -> Capabilities {
@@ -416,6 +505,8 @@ backend = "none"
                 account: "work".into(),
                 folder: "Receipts".into(),
                 uid: 4711,
+                dest_uid: 4711,
+                uidvalidity: 1,
                 to: "INBOX".into(),
             },
             at: "2026-11-28T09:00:01Z".into(),
@@ -431,6 +522,7 @@ backend = "none"
                 account: "work".into(),
                 folder: "INBOX".into(),
                 uid: 4711,
+                uidvalidity: 1,
                 flag: r"\Flagged".into(),
                 add,
             },
@@ -456,9 +548,12 @@ backend = "none"
         assert_eq!(
             mail.calls,
             vec![
+                "select INBOX",
                 "copy 4711 -> Receipts",
                 "store 4711 +\\Deleted",
-                "expunge 4711"
+                "expunge 4711",
+                "select Receipts",
+                "find Receipts m1@example.org"
             ]
         );
     }
@@ -478,11 +573,23 @@ backend = "none"
             &cfg(),
         )
         .unwrap();
-        assert_eq!(mail.calls.len(), 3);
+        let move_steps: Vec<&String> = mail
+            .calls
+            .iter()
+            .filter(|c| {
+                c.starts_with("copy ") || c.starts_with("store ") || c.starts_with("expunge")
+            })
+            .collect();
+        assert_eq!(
+            move_steps,
+            vec![
+                "copy 4711 -> Receipts",
+                "store 4711 +\\Deleted",
+                "expunge 4711"
+            ]
+        );
         assert!(
-            mail.calls.iter().all(|c| c.starts_with("copy ")
-                || c == "store 4711 +\\Deleted"
-                || c == "expunge 4711"),
+            !mail.calls.iter().any(|c| c == "expunge" || c == "EXPUNGE"),
             "calls: {:?}",
             mail.calls
         );
@@ -515,9 +622,12 @@ backend = "none"
         assert_eq!(
             mail.calls,
             vec![
+                "select INBOX",
                 "copy 4711 -> Trash",
                 "store 4711 +\\Deleted",
-                "expunge 4711"
+                "expunge 4711",
+                "select Trash",
+                "find Trash m1@example.org"
             ]
         );
         match outcome {
@@ -528,6 +638,8 @@ backend = "none"
                         account: "work".into(),
                         folder: "Trash".into(),
                         uid: 4711,
+                        dest_uid: 9001,
+                        uidvalidity: 1,
                         to: "INBOX".into(),
                     }
                 );
@@ -559,6 +671,8 @@ backend = "none"
                         account: "work".into(),
                         folder: "Receipts".into(),
                         uid: 4711,
+                        dest_uid: 9001,
+                        uidvalidity: 1,
                         to: "INBOX".into(),
                     }
                 );
@@ -592,7 +706,12 @@ backend = "none"
         .unwrap();
         assert_eq!(
             mail.calls,
-            vec![format!("store 4711 +{flag}"), format!("store 4711 -{flag}")]
+            vec![
+                "select INBOX".to_string(),
+                format!("store 4711 +{flag}"),
+                "select INBOX".to_string(),
+                format!("store 4711 -{flag}")
+            ]
         );
     }
 
@@ -610,7 +729,7 @@ backend = "none"
             &cfg(),
         )
         .unwrap();
-        assert_eq!(mail.calls, vec!["copy 4711 -> Archive"]);
+        assert_eq!(mail.calls, vec!["select INBOX", "copy 4711 -> Archive"]);
         assert!(
             matches!(outcome, Outcome::Done { undo: None, .. }),
             "{outcome:?}"
@@ -622,7 +741,7 @@ backend = "none"
         let mut mail = FakeMail::new();
         let outcome =
             execute_imap(&Action::ImapSeen { value: true }, &msg(), &mut mail, &cfg()).unwrap();
-        assert_eq!(mail.calls, vec![r"store 4711 +\Seen"]);
+        assert_eq!(mail.calls, vec!["select INBOX", r"store 4711 +\Seen"]);
         // imap.seen is never undone automatically (spec §10).
         assert!(
             matches!(outcome, Outcome::Done { undo: None, .. }),
@@ -635,7 +754,15 @@ backend = "none"
             &cfg(),
         )
         .unwrap();
-        assert_eq!(mail.calls, vec![r"store 4711 +\Seen", r"store 4711 -\Seen"]);
+        assert_eq!(
+            mail.calls,
+            vec![
+                "select INBOX",
+                r"store 4711 +\Seen",
+                "select INBOX",
+                r"store 4711 -\Seen"
+            ]
+        );
         assert!(
             matches!(outcome, Outcome::Done { undo: None, .. }),
             "{outcome:?}"
@@ -709,6 +836,7 @@ backend = "none"
                         account: "work".into(),
                         folder: "INBOX".into(),
                         uid: 4711,
+                        uidvalidity: 1,
                         flag: r"\Flagged".into(),
                         add: false,
                     }
@@ -741,6 +869,7 @@ backend = "none"
                         account: "work".into(),
                         folder: "INBOX".into(),
                         uid: 4711,
+                        uidvalidity: 1,
                         flag: r"\Flagged".into(),
                         add: true,
                     }
@@ -808,5 +937,107 @@ backend = "none"
         let err = execute_imap(&Action::ImapTrash, &msg(), &mut mail, &config).unwrap_err();
         assert!(err.to_string().contains("work"), "{err}");
         assert!(mail.calls.is_empty(), "calls: {:?}", mail.calls);
+    }
+
+    // --- correctness-review regressions ---
+
+    #[test]
+    fn action_selects_the_messages_own_folder_first() {
+        // The session may still have `INBOX` selected from the previous
+        // message; an approved action on a message in `Archive` must select
+        // `Archive` before touching its UID.
+        let mut mail = FakeMail::new().with_uidvalidity("Archive", 2);
+        let mut m = msg();
+        m.folder = "Archive".into();
+        m.uidvalidity = 2;
+        let outcome =
+            execute_imap(&Action::ImapSeen { value: true }, &m, &mut mail, &cfg()).unwrap();
+        assert!(matches!(outcome, Outcome::Done { .. }));
+        assert_eq!(
+            mail.calls,
+            vec!["select Archive", r"store 4711 +\Seen"],
+            "the message's folder must be selected before the UID operation"
+        );
+    }
+
+    #[test]
+    fn action_refuses_a_reset_mailbox() {
+        let mut mail = FakeMail::new().with_uidvalidity("INBOX", 99);
+        let err = execute_imap(&Action::ImapSeen { value: true }, &msg(), &mut mail, &cfg())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("INBOX"), "{err}");
+        assert!(err.contains("mailbox was reset"), "{err}");
+        assert_eq!(mail.calls, vec!["select INBOX"]);
+    }
+
+    #[test]
+    fn undo_moves_the_destination_uid_not_the_source_uid() {
+        // Source UID 4711 becomes UID 9001 in Receipts. Undoing with 4711
+        // would move an unrelated message that happens to own that UID.
+        let mut mail = FakeMail::new();
+        mail.dest_uid = 9001;
+        let outcome = execute_imap(
+            &Action::ImapMove {
+                folder: "Receipts".into(),
+            },
+            &msg(),
+            &mut mail,
+            &cfg(),
+        )
+        .unwrap();
+        let entry = match outcome {
+            Outcome::Done {
+                undo: Some(entry), ..
+            } => entry,
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        match &entry.reverse {
+            Undo::Move {
+                uid,
+                dest_uid,
+                uidvalidity,
+                ..
+            } => {
+                assert_eq!(*uid, 4711, "the source UID is kept for diagnostics");
+                assert_eq!(*dest_uid, 9001, "the destination UID must be recorded");
+                assert_eq!(*uidvalidity, 1);
+            }
+            other => panic!("unexpected reverse: {other:?}"),
+        }
+
+        mail.calls.clear();
+        undo(&entry, &mut mail).unwrap();
+        assert_eq!(
+            mail.calls,
+            vec![
+                "select Receipts",
+                "copy 9001 -> INBOX",
+                "store 9001 +\\Deleted",
+                "expunge 9001"
+            ],
+            "undo must move the destination UID 9001, not the source UID 4711"
+        );
+    }
+
+    #[test]
+    fn undo_refuses_a_reset_destination_mailbox() {
+        let mut mail = FakeMail::new().with_uidvalidity("Receipts", 42);
+        let err = format!("{:#}", undo(&move_undo_entry(), &mut mail).unwrap_err());
+        assert!(err.contains("Receipts"), "{err}");
+        assert!(err.contains("mailbox was reset"), "{err}");
+        assert_eq!(mail.calls, vec!["select Receipts"]);
+    }
+
+    #[test]
+    fn undo_of_a_flag_refuses_a_reset_mailbox() {
+        let mut mail = FakeMail::new().with_uidvalidity("INBOX", 42);
+        let err = format!(
+            "{:#}",
+            undo(&flag_undo_entry(false), &mut mail).unwrap_err()
+        );
+        assert!(err.contains("INBOX"), "{err}");
+        assert!(err.contains("mailbox was reset"), "{err}");
+        assert_eq!(mail.calls, vec!["select INBOX"]);
     }
 }

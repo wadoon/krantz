@@ -106,6 +106,15 @@ impl MailSource for FakeMail {
         Ok(false)
     }
 
+    fn find_uid_by_message_id(
+        &mut self,
+        folder: &str,
+        message_id: &str,
+    ) -> anyhow::Result<Option<u32>> {
+        self.calls.push(format!("find {folder} {message_id}"));
+        Ok(None)
+    }
+
     fn caps(&self) -> Capabilities {
         Capabilities {
             move_: false,

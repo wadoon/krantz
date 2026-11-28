@@ -147,16 +147,22 @@ impl Queue {
             .with_context(|| format!("reading inflight item {}", inflight.display()))?;
         let item: PendingItem = serde_json::from_str(&raw)
             .with_context(|| format!("parsing inflight item {}", inflight.display()))?;
+        self.record_failed(&item, error)?;
+        fs::remove_file(&inflight).with_context(|| format!("removing {}", inflight.display()))
+    }
+
+    /// Write a `failed/<id>.json` envelope for an item that never entered
+    /// the approval queue (a poll failure), atomically and mode `0600`.
+    pub fn record_failed(&self, item: &PendingItem, error: &str) -> Result<()> {
         self.ensure_dir(FAILED)?;
         let envelope = FailedItem {
-            item,
+            item: item.clone(),
             error: error.to_string(),
         };
         let json = serde_json::to_string_pretty(&envelope).context("serializing failed item")?;
-        let path = self.failed_path(id);
+        let path = self.failed_path(&item.id);
         crate::store::atomic::write_atomic(&path, json.as_bytes())
-            .with_context(|| format!("writing {}", path.display()))?;
-        fs::remove_file(&inflight).with_context(|| format!("removing {}", inflight.display()))
+            .with_context(|| format!("writing {}", path.display()))
     }
 
     /// All failed items, sorted by filename.

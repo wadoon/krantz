@@ -127,10 +127,26 @@ fn imap_quoted(s: &str) -> String {
     out
 }
 
+/// Quote a mailbox name for commands whose argument this layer builds
+/// itself (`UID COPY`); the `imap` crate's `uid_mv` quotes its own argument.
+fn quote_mailbox(name: &str) -> String {
+    imap_quoted(name)
+}
+
 /// The `dd-Mon-YYYY` IMAP date that is `days` days before `base` (UTC).
 fn since_date(base: chrono::NaiveDate, days: u32) -> String {
     let date = base - chrono::Duration::days(i64::from(days));
     date.format("%d-%b-%Y").to_string()
+}
+
+/// Refuse a move the server cannot perform atomically: without `MOVE` the
+/// fallback needs `UIDPLUS` for the targeted expunge, and stopping after the
+/// copy + `\Deleted` step would leave a duplicate behind.
+fn require_atomic_move(caps: &Capabilities) -> Result<()> {
+    if !caps.move_ && !caps.uidplus {
+        bail!("server supports neither MOVE nor UIDPLUS; refusing a non-atomic move");
+    }
+    Ok(())
 }
 
 /// Sort the server's UID set; the pipeline wants a deterministic order.
@@ -210,13 +226,15 @@ impl MailSource for ImapSession {
     }
 
     fn move_uid(&mut self, uid: u32, dest: &str) -> Result<()> {
+        require_atomic_move(&self.caps)?;
         if self.caps.move_ {
             self.session
                 .uid_mv(uid.to_string(), dest)
                 .with_context(|| format!("moving uid {uid} to {dest:?}"))?;
         } else {
             // Spec §10 without MOVE: UID COPY + UID STORE +FLAGS \Deleted +
-            // targeted UID EXPUNGE (no global expunge).
+            // targeted UID EXPUNGE (no global expunge). The guard above has
+            // already rejected the no-UIDPLUS case before any side effect.
             self.copy_uid(uid, dest)?;
             self.store_flag(uid, "\\Deleted", true)?;
             self.expunge_uid(uid)?;
@@ -225,8 +243,11 @@ impl MailSource for ImapSession {
     }
 
     fn copy_uid(&mut self, uid: u32, dest: &str) -> Result<()> {
+        // `uid_copy` sends the argument verbatim, so quote it here: a
+        // destination with a space (or a quote/backslash) would otherwise
+        // break the command.
         self.session
-            .uid_copy(uid.to_string(), dest)
+            .uid_copy(uid.to_string(), quote_mailbox(dest))
             .with_context(|| format!("copying uid {uid} to {dest:?}"))?;
         Ok(())
     }
@@ -270,6 +291,23 @@ impl MailSource for ImapSession {
         Ok(!uids.is_empty())
     }
 
+    fn find_uid_by_message_id(&mut self, folder: &str, message_id: &str) -> Result<Option<u32>> {
+        let previous = self.selected.clone();
+        self.select(folder)?;
+        let uids = self
+            .session
+            .uid_search(format!("HEADER Message-ID {}", imap_quoted(message_id)))
+            .with_context(|| format!("searching {folder:?} for Message-ID {message_id:?}"))?;
+        if let Some(prev) = previous
+            && prev != folder
+        {
+            self.select(&prev)?;
+        }
+        // `uid_search` returns an unordered set: the lowest UID is the first
+        // message with this Message-ID in server order, deterministically.
+        Ok(uids.into_iter().min())
+    }
+
     fn caps(&self) -> Capabilities {
         self.caps
     }
@@ -278,9 +316,8 @@ impl MailSource for ImapSession {
 impl Drop for ImapSession {
     fn drop(&mut self) {
         // Polite session end (implicit CLOSE); teardown must never surface
-        // an error. Note that LOGOUT completes any pending \Deleted flags in
-        // the selected mailbox — the standard IMAP ending of the
-        // flag-then-expunge move fallback.
+        // an error. LOGOUT does not expunge `\Deleted` flags: only an
+        // explicit CLOSE/EXPUNGE would, and this session never issues one.
         let _ = self.session.logout();
     }
 }
@@ -330,6 +367,45 @@ mod tests {
         assert_eq!(imap_quoted("my flag"), r#""my flag""#);
         assert_eq!(imap_quoted("<a@b.c>"), r#""<a@b.c>""#);
         assert_eq!(imap_quoted("a\"b\\c"), r#""a\"b\\c""#);
+    }
+
+    #[test]
+    fn quote_mailbox_wraps_and_escapes_a_copy_destination() {
+        assert_eq!(quote_mailbox("Receipts"), "\"Receipts\"");
+        assert_eq!(
+            quote_mailbox("Archive 2026"),
+            "\"Archive 2026\"",
+            "a space must be inside the quoted string"
+        );
+        assert_eq!(quote_mailbox("a\"b\\c"), r#""a\"b\\c""#);
+    }
+
+    #[test]
+    fn move_is_refused_when_neither_move_nor_uidplus_is_supported() {
+        let neither = Capabilities {
+            move_: false,
+            uidplus: false,
+            idle: false,
+        };
+        let err = require_atomic_move(&neither).unwrap_err().to_string();
+        assert!(err.contains("neither MOVE nor UIDPLUS"), "{err}");
+        assert!(err.contains("non-atomic move"), "{err}");
+
+        // Either capability is enough for an atomic-enough path.
+        for caps in [
+            Capabilities {
+                move_: true,
+                uidplus: false,
+                idle: false,
+            },
+            Capabilities {
+                move_: false,
+                uidplus: true,
+                idle: false,
+            },
+        ] {
+            assert!(require_atomic_move(&caps).is_ok(), "{caps:?}");
+        }
     }
 
     #[test]
