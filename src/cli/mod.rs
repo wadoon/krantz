@@ -1,10 +1,17 @@
 //! clap surface: all subcommands are declared up front; tasks add behavior.
 
+mod inspect;
+mod mutate;
 mod setup;
 
 use clap::{Args, Parser, Subcommand};
 
+pub use inspect::{review, status, why};
+pub use mutate::{approve, clean, pause, reject, resume, undo};
 pub use setup::init;
+
+use anyhow::{Result, bail};
+use chrono::{SecondsFormat, Utc};
 
 /// Krantz: a single-threaded mail triage daemon.
 #[derive(Parser)]
@@ -25,23 +32,61 @@ pub enum Cmd {
     /// Resume polling after a pause
     Resume,
     /// List mail pending a human decision
-    Review,
+    Review(ReviewArgs),
     /// Explain why a message was classified the way it was
-    Why,
+    Why(WhyArgs),
     /// Approve a pending decision
-    Approve,
+    Approve(ApproveArgs),
     /// Reject a pending decision
-    Reject,
-    /// Undo the most recent automatic action
-    Undo,
+    Reject(RejectArgs),
+    /// Undo a previously executed action
+    Undo(UndoArgs),
     /// Classify a single .eml file without a daemon
     Classify,
     /// Verify IMAP, CalDAV, LLM, and category configuration
     Check,
     /// Delete stale state files
-    Clean,
+    Clean(CleanArgs),
     /// Write starter config and category files
     Init(InitArgs),
+}
+
+#[derive(Args)]
+pub struct ReviewArgs {
+    /// List failed items instead of pending ones
+    #[arg(long)]
+    pub failed: bool,
+}
+
+#[derive(Args)]
+pub struct WhyArgs {
+    /// The pending or failed item id
+    pub id: String,
+}
+
+#[derive(Args)]
+pub struct ApproveArgs {
+    /// The pending item id
+    pub id: String,
+}
+
+#[derive(Args)]
+pub struct RejectArgs {
+    /// The pending item id
+    pub id: String,
+}
+
+#[derive(Args)]
+pub struct UndoArgs {
+    /// The undo entry id (from `krantz status` or the audit log)
+    pub id: String,
+}
+
+#[derive(Args)]
+pub struct CleanArgs {
+    /// Delete failed items older than this, e.g. `30d`
+    #[arg(long)]
+    pub older_than: String,
 }
 
 #[derive(Args)]
@@ -49,4 +94,18 @@ pub struct InitArgs {
     /// Overwrite existing starter files
     #[arg(long)]
     pub force: bool,
+}
+
+/// Validate an item or undo id: non-empty ASCII letters, digits, and `-`.
+/// Ids are embedded in file names, so anything else is a traversal risk.
+pub(crate) fn validate_id(id: &str) -> Result<()> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        bail!("invalid id {id:?}: expected non-empty ASCII letters, digits, or '-'");
+    }
+    Ok(())
+}
+
+/// The current UTC time as RFC 3339 (whole seconds).
+pub(crate) fn now_rfc3339() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
 }
