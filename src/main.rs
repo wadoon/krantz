@@ -5,9 +5,11 @@ mod cli;
 mod config;
 mod extract;
 mod ics;
+mod llm;
 mod model;
 mod paths;
 mod secrets;
+mod store;
 
 use anyhow::{Result, bail};
 use clap::Parser;

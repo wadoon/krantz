@@ -128,7 +128,9 @@ fn normalize_line_endings(text: String) -> String {
 }
 
 /// Cap `text` at `max` characters, never splitting a UTF-8 sequence.
-fn truncate_chars(text: String, max: usize) -> String {
+///
+/// Shared with the prompt builder (spec §8).
+pub(crate) fn truncate_chars(text: String, max: usize) -> String {
     if text.chars().count() <= max {
         return text;
     }
