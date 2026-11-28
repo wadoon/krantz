@@ -1,11 +1,13 @@
 //! clap surface: all subcommands are declared up front; tasks add behavior.
 
+mod check;
 mod inspect;
 mod mutate;
 mod setup;
 
 use clap::{Args, Parser, Subcommand};
 
+pub use check::check;
 pub use inspect::{review, status, why};
 pub use mutate::{approve, clean, pause, reject, resume, undo};
 pub use setup::init;
