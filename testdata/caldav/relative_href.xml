@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>/dav/calendars/me/personal/</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:getetag>"collection"</D:getetag>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>krantz-a1b2@krantz.local.ics</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:getetag>"e1"</D:getetag>
+        <C:calendar-data>
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//nextcloud//server//EN
+BEGIN:VEVENT
+UID:krantz-a1b2@krantz.local
+DTSTAMP:20261128T080000Z
+DTSTART:20261201T100000Z
+DTEND:20261201T110000Z
+SUMMARY:Existing meeting
+ORGANIZER:mailto:organizer@example.org
+END:VEVENT
+END:VCALENDAR
+        </C:calendar-data>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>krantz-e5f6@krantz.local.ics</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:getetag>"e2"</D:getetag>
+        <C:calendar-data>
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//nextcloud//server//EN
+BEGIN:VEVENT
+UID:krantz-e5f6@krantz.local
+DTSTAMP:20261128T080000Z
+DTSTART:20261201T140000Z
+DTEND:20261201T150000Z
+SUMMARY:Second meeting
+END:VEVENT
+END:VCALENDAR
+        </C:calendar-data>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>

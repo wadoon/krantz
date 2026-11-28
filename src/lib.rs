@@ -3,6 +3,8 @@
 //! Library target so integration tests can drive the pipeline components;
 //! the binary (`src/main.rs`) is a thin clap dispatch over it.
 
+pub mod actions;
+pub mod caldav;
 pub mod categories;
 pub mod cli;
 pub mod config;

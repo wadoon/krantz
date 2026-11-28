@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>https://other.example.net/dav/calendars/me/personal/krantz-9999@krantz.local.ics</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:getetag>"e9"</D:getetag>
+        <C:calendar-data>
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//dav.example.net//EN
+BEGIN:VEVENT
+UID:krantz-9999@krantz.local
+DTSTAMP:20261128T080000Z
+DTSTART:20261205T093000Z
+DTEND:20261205T103000Z
+SUMMARY:Absolute href event
+END:VEVENT
+END:VCALENDAR
+        </C:calendar-data>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>
