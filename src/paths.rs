@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 
 /// Every file location krantz reads or writes, resolved from one layout.
+#[derive(Clone)]
 pub struct Paths {
     /// Config directory: `$XDG_CONFIG_HOME/krantz` (or `root/config` under a
     /// sandbox root).

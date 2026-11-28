@@ -26,6 +26,11 @@ pub struct PendingItem {
     pub id: String,
     pub created_at: String,
     pub msg: MessageRef,
+    /// Subject line, for `krantz review` titles. The body itself is never
+    /// queued (privacy); command actions of an approved plan therefore run
+    /// without a body even with `send_body = true`.
+    pub subject: String,
+    pub from: String,
     pub category: String,
     pub confidence: f64,
     pub facts: Facts,
@@ -233,6 +238,8 @@ mod tests {
                 uidvalidity: 7,
                 message_id: "<m1@example.org>".into(),
             },
+            subject: "Invoice 7".into(),
+            from: "Alice <alice@example.org>".into(),
             category: "invoice".into(),
             confidence: 0.92,
             facts: Facts {

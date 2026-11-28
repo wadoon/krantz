@@ -48,6 +48,11 @@ pub trait Classifier {
     fn caps(&self) -> Option<ResponseFormat> {
         None
     }
+    /// Persist the classification cache to `path` (the runtime does this
+    /// after every poll cycle). Fakes and cache-less classifiers are no-ops.
+    fn save_cache(&self, _path: &Path) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 /// One OpenAI-compatible chat-completions client, per endpoint.
@@ -388,6 +393,12 @@ impl Classifier for LlmClient {
     /// persist it in `state.json` (spec §8/§12).
     fn caps(&self) -> Option<ResponseFormat> {
         Some(self.format.clone())
+    }
+
+    /// The runtime persists the cache through the trait (it holds a
+    /// `Box<dyn Classifier>`); delegate to the concrete method.
+    fn save_cache(&self, path: &Path) -> Result<()> {
+        LlmClient::save_cache(self, path)
     }
 }
 

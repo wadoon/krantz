@@ -9,6 +9,7 @@ pub mod caldav;
 pub mod categories;
 pub mod cli;
 pub mod config;
+pub mod daemon;
 pub mod extract;
 pub mod ics;
 pub mod imapx;

@@ -80,6 +80,8 @@ pub struct ClassifiedMessage {
     pub confidence: f64,
     pub facts: Facts,
     pub plan: Vec<PlanItem>,
+    /// The extracted text body (used only for `log_message_bodies`).
+    pub body: String,
 }
 
 /// Poll `folder` of `account` once: fetch new UIDs, dedupe, classify, and
@@ -195,6 +197,7 @@ pub fn poll_folder(
             confidence: cls.confidence,
             facts: cls.facts,
             plan,
+            body: ex.text,
         });
     }
 
@@ -211,8 +214,9 @@ pub fn poll_folder(
 }
 
 /// The dedupe key of one message: hex `sha256(account|message-id)` (spec
-/// §12).
-fn seen_key(account: &str, message_id: &str) -> String {
+/// §12). Public so the runtime can recompute the key of a queued item from
+/// its [`MessageRef`] (for `seen` bookkeeping and audit hashes).
+pub fn seen_key(account: &str, message_id: &str) -> String {
     hex::encode(sha2::Sha256::digest(format!("{account}|{message_id}")))
 }
 
