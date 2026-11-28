@@ -66,6 +66,9 @@ impl Cache {
     }
 
     /// The classification stored under `k`, if any.
+    ///
+    /// A read does not refresh LRU recency; only [`put`](Self::put) updates
+    /// the order (the `&self` signature is the interface Task 8 builds on).
     pub fn get(&self, k: &str) -> Option<&Classification> {
         self.entries.get(k)
     }

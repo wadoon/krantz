@@ -4,11 +4,14 @@ expression: "serde_json::to_value(&e).unwrap()"
 ---
 {
   "attachments": [],
+  "cc": null,
   "date": "2026-12-01T09:30:00+01:00",
   "from": "Alice Example <alice@example.org>",
   "ics": null,
   "list_id": "announce.example.org",
   "message_id": "plain-001@example.org",
+  "reply_to": null,
   "subject": "Hello",
-  "text": "Hi,\nthis is a plain text mail.\nHello, world.\nRegards,\nAlice\n"
+  "text": "Hi,\nthis is a plain text mail.\nHello, world.\nRegards,\nAlice\n",
+  "to": "me@example.org"
 }

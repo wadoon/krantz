@@ -7,7 +7,7 @@
 //! [`MAX_ICS_BYTES`](crate::ics::MAX_ICS_BYTES).
 #![allow(dead_code)]
 
-use mail_parser::{MessageParser, MessagePart};
+use mail_parser::{AddressList, MessageParser, MessagePart};
 use sha2::Digest;
 
 use crate::ics::MAX_ICS_BYTES;
@@ -38,6 +38,9 @@ pub fn extract(raw: &[u8], max_body_chars: usize) -> anyhow::Result<Extracted> {
         .and_then(|list| list.first())
         .map(|mailbox| format_address(mailbox.name(), mailbox.address()))
         .unwrap_or_default();
+    let to = format_address_list(msg.to());
+    let cc = format_address_list_opt(msg.cc());
+    let reply_to = format_address_list_opt(msg.reply_to());
 
     let subject = msg.subject().unwrap_or_default().to_string();
     let date = msg.date().map(|date| date.to_string()).unwrap_or_default();
@@ -90,6 +93,9 @@ pub fn extract(raw: &[u8], max_body_chars: usize) -> anyhow::Result<Extracted> {
     Ok(Extracted {
         message_id,
         from,
+        to,
+        cc,
+        reply_to,
         subject,
         date,
         list_id,
@@ -103,6 +109,26 @@ pub fn extract(raw: &[u8], max_body_chars: usize) -> anyhow::Result<Extracted> {
 /// from other headers: `sha256:<hex of the raw message>`.
 fn synthesize_message_id(raw: &[u8]) -> String {
     format!("sha256:{}", hex::encode(sha2::Sha256::digest(raw)))
+}
+
+/// An address list rendered as comma-separated [`format_address`] entries,
+/// groups flattened to their members (spec §8). An absent or empty list
+/// yields the empty string.
+fn format_address_list(list: Option<AddressList>) -> String {
+    let Some(list) = list else {
+        return String::new();
+    };
+    list.mailboxes()
+        .map(|mailbox| format_address(mailbox.name(), mailbox.address()))
+        .filter(|entry| !entry.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// As [`format_address_list`], but `None` instead of the empty string.
+fn format_address_list_opt(list: Option<AddressList>) -> Option<String> {
+    let formatted = format_address_list(list);
+    (!formatted.is_empty()).then_some(formatted)
 }
 
 /// `Name <address>` when both are present, else whatever is available.
@@ -260,6 +286,29 @@ mod tests {
         assert!(raw.len() > MAX_ICS_BYTES);
         let e = extract(raw.as_bytes(), 6000).unwrap();
         assert!(e.ics.is_none());
+    }
+
+    #[test]
+    fn address_headers_flatten_groups_and_format_mailboxes() {
+        let raw = "From: x@example.org\r\n\
+                   To: Ann <ann@example.org>, bob@example.org\r\n\
+                   Cc: team: cy@example.org; dave@example.org\r\n\
+                   Reply-To: erin@example.org\r\n\
+                   Subject: t\r\n\r\nbody\r\n";
+        let e = extract(raw.as_bytes(), 6000).unwrap();
+        assert_eq!(e.to, "Ann <ann@example.org>, bob@example.org");
+        // The `team` group is flattened to its members, in document order.
+        assert_eq!(e.cc.as_deref(), Some("cy@example.org, dave@example.org"));
+        assert_eq!(e.reply_to.as_deref(), Some("erin@example.org"));
+    }
+
+    #[test]
+    fn absent_address_headers_are_empty_or_none() {
+        let raw = "From: x@example.org\r\nSubject: t\r\n\r\nbody\r\n";
+        let e = extract(raw.as_bytes(), 6000).unwrap();
+        assert_eq!(e.to, "");
+        assert_eq!(e.cc, None);
+        assert_eq!(e.reply_to, None);
     }
 
     #[test]

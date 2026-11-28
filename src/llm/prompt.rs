@@ -93,10 +93,19 @@ pub fn build_prompt(
     let system = SYSTEM_TEMPLATE.replace("{categories}", &cats.prompt_text());
     let mut user = String::from("<email>\n");
     user.push_str(&format!("From: {}\n", ex.from));
+    if !ex.to.is_empty() {
+        user.push_str(&format!("To: {}\n", ex.to));
+    }
+    if let Some(cc) = &ex.cc {
+        user.push_str(&format!("Cc: {cc}\n"));
+    }
     user.push_str(&format!("Subject: {}\n", ex.subject));
     user.push_str(&format!("Date: {}\n", ex.date));
     if let Some(list_id) = &ex.list_id {
         user.push_str(&format!("List-Id: {list_id}\n"));
+    }
+    if let Some(reply_to) = &ex.reply_to {
+        user.push_str(&format!("Reply-To: {reply_to}\n"));
     }
     if send_body {
         user.push('\n');
@@ -142,6 +151,9 @@ mod tests {
         Extracted {
             message_id: "<m1@example.org>".into(),
             from: "Alice <alice@example.org>".into(),
+            to: String::new(),
+            cc: None,
+            reply_to: None,
             subject: "Invoice 2026-11".into(),
             date: "Sun, 28 Nov 2026 09:00:00 +0100".into(),
             list_id: None,
@@ -214,17 +226,51 @@ mod tests {
         let (system, user) = build_prompt(&cats, &ex, true, 100);
         assert!(system.contains("invoice"), "system: {system}");
         assert!(system.contains("needs-review"), "system: {system}");
+        // Action blocks are stripped before the prompt (spec §7/§8): no action
+        // names or params may leak into what the model sees.
+        assert!(!system.contains("imap.move"), "system: {system}");
+        assert!(!system.contains("Receipts"), "system: {system}");
         assert!(user.starts_with("<email>\n"), "user: {user}");
         assert!(user.ends_with("</email>"), "user: {user}");
+    }
+
+    #[test]
+    fn prompt_renders_to_cc_and_reply_to_when_present() {
+        let cats = cats();
+        let mut ex = extracted();
+        ex.to = "me@example.org, Bob <bob@example.org>".into();
+        ex.cc = Some("carol@example.org".into());
+        ex.reply_to = Some("reply@example.org".into());
+        let (_, user) = build_prompt(&cats, &ex, true, 100);
+        assert!(
+            user.contains("To: me@example.org, Bob <bob@example.org>"),
+            "user: {user}"
+        );
+        assert!(user.contains("Cc: carol@example.org"), "user: {user}");
+        assert!(user.contains("Reply-To: reply@example.org"), "user: {user}");
+    }
+
+    #[test]
+    fn prompt_omits_empty_to_cc_and_reply_to() {
+        let cats = cats();
+        let ex = extracted(); // to = "", cc = None, reply_to = None
+        let (_, user) = build_prompt(&cats, &ex, true, 100);
+        assert!(!user.contains("To: "), "user: {user}");
+        assert!(!user.contains("Cc: "), "user: {user}");
+        assert!(!user.contains("Reply-To: "), "user: {user}");
     }
 
     // --- supplementary tests (beyond the brief) ---
 
     #[test]
-    fn rejects_nan_and_negative_confidence() {
+    fn rejects_non_finite_or_negative_confidence() {
         let cats = cats();
         let mut c = cls();
         c.confidence = f64::NAN;
+        assert!(validate(&c, &cats).is_err());
+        c.confidence = f64::INFINITY;
+        assert!(validate(&c, &cats).is_err());
+        c.confidence = f64::NEG_INFINITY;
         assert!(validate(&c, &cats).is_err());
         c.confidence = -0.1;
         assert!(validate(&c, &cats).is_err());
@@ -246,6 +292,18 @@ mod tests {
         let mut c = cls();
         c.reason = "x".repeat(200);
         validate(&c, &cats).unwrap();
+    }
+
+    #[test]
+    fn counts_reason_in_chars_not_bytes() {
+        // é is two bytes in UTF-8; the cap is on characters.
+        let cats = cats();
+        let mut c = cls();
+        c.reason = "é".repeat(200);
+        assert_eq!(c.reason.len(), 400);
+        validate(&c, &cats).unwrap();
+        c.reason = "é".repeat(201);
+        assert!(validate(&c, &cats).is_err());
     }
 
     #[test]

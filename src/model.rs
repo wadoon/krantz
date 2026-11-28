@@ -417,6 +417,12 @@ pub struct AttachmentMeta {
 pub struct Extracted {
     pub message_id: String,
     pub from: String,
+    /// Comma-separated recipients; empty when the message has no `To`.
+    pub to: String,
+    /// Comma-separated carbon-copy recipients, if any (groups flattened).
+    pub cc: Option<String>,
+    /// Comma-separated reply-to addresses, if any (groups flattened).
+    pub reply_to: Option<String>,
     pub subject: String,
     pub date: String,
     pub list_id: Option<String>,
