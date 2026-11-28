@@ -1,6 +1,7 @@
 //! Krantz binary: one process, one thread.
 
 mod cli;
+mod model;
 mod paths;
 
 use anyhow::{Result, bail};
