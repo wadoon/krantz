@@ -7,6 +7,7 @@
 //! The MVP never writes `ATTENDEE`, never sends iTIP, and never updates or
 //! deletes an event.
 
+pub mod vevent;
 pub mod xml;
 
 use chrono::{DateTime, Utc};
@@ -111,8 +112,36 @@ impl CalendarStore for CalDavClient {
         xml::parse_multistatus(&read_body(&mut response), &self.base)
     }
 
-    fn create(&mut self, _uid: &str, _ics: &str) -> Result<()> {
-        bail!("not implemented")
+    /// Store the ICS payload for `uid` without overwriting an existing
+    /// event: `PUT {base}{uid}.ics` with `If-None-Match: *`. A `412` means
+    /// the event already exists; the error says so explicitly so the caller
+    /// can treat it as a duplicate.
+    fn create(&mut self, uid: &str, ics: &str) -> Result<()> {
+        let url = self
+            .base
+            .join(&format!("{uid}.ics"))
+            .with_context(|| format!("building event url for uid {uid:?}"))?;
+        let request = http::Request::builder()
+            .method(http::Method::PUT)
+            .uri(url.as_str())
+            .header("If-None-Match", "*")
+            .header("Content-Type", "text/calendar; charset=utf-8")
+            .header("Authorization", self.auth.as_str())
+            .body(ics.to_string())
+            .map_err(|e| anyhow::anyhow!("building PUT request: {e}"))?;
+        let mut response = self
+            .agent
+            .run(request)
+            .with_context(|| format!("CalDAV PUT {url}"))?;
+        if response.status() == StatusCode::PRECONDITION_FAILED {
+            let _ = read_body(&mut response);
+            bail!("event already exists: {url} (412 Precondition Failed); treated as duplicate");
+        }
+        if !response.status().is_success() {
+            let detail = truncate_body(&read_body(&mut response));
+            bail!("CalDAV PUT {url} returned {}: {detail}", response.status());
+        }
+        Ok(())
     }
 }
 

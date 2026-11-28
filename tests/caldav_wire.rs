@@ -98,3 +98,48 @@ async fn search_rejects_non_207_with_truncated_body() {
         "error body was not truncated: {msg}"
     );
 }
+
+const UID: &str = "krantz-0123456789abcdef0123456789abcdef@krantz.local";
+
+const ICS: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//krantz//EN\r\n\
+BEGIN:VEVENT\r\nUID:krantz-0123456789abcdef0123456789abcdef@krantz.local\r\n\
+DTSTAMP:20261128T080000Z\r\nDTSTART:20261201T100000Z\r\nDTEND:20261201T110000Z\r\n\
+SUMMARY:Kickoff\r\nSTATUS:CONFIRMED\r\nTRANSP:OPAQUE\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+#[tokio::test]
+async fn create_put_has_if_none_match() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path(format!("/dav/personal/{UID}.ics")))
+        .and(header("if-none-match", "*"))
+        .and(header("content-type", "text/calendar; charset=utf-8"))
+        .and(body_string_contains("BEGIN:VCALENDAR"))
+        .and(body_string_contains(UID))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut client = client_for(&server);
+    client.create(UID, ICS).unwrap();
+}
+
+#[tokio::test]
+async fn create_412_reports_already_exists() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path(format!("/dav/personal/{UID}.ics")))
+        .respond_with(
+            ResponseTemplate::new(412)
+                .insert_header("content-type", "text/plain")
+                .set_body_string("already exists"),
+        )
+        .mount(&server)
+        .await;
+
+    let mut client = client_for(&server);
+    let err = client.create(UID, ICS).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("already exists"), "unexpected error: {msg}");
+    assert!(msg.contains(UID), "unexpected error: {msg}");
+}
