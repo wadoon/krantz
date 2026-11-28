@@ -11,6 +11,15 @@ expression: "serde_json::to_value(&e).unwrap()"
   "list_id": "announce.example.org",
   "message_id": "plain-001@example.org",
   "reply_to": null,
+  "smime": {
+    "decryption": "not_applicable",
+    "encrypted": false,
+    "error": null,
+    "signature": "none",
+    "signed": false,
+    "signer": null,
+    "trust": "not_applicable"
+  },
   "subject": "Hello",
   "text": "Hi,\nthis is a plain text mail.\nHello, world.\nRegards,\nAlice\n",
   "to": "me@example.org"

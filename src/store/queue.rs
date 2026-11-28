@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Facts, MessageRef, PlanItem};
+use crate::model::{Facts, MessageRef, PlanItem, SmimeFacts};
 
 const PENDING: &str = "pending";
 const FAILED: &str = "failed";
@@ -39,6 +39,10 @@ pub struct PendingItem {
     pub category: String,
     pub confidence: f64,
     pub facts: Facts,
+    /// S/MIME facts of the message (spec §5); `default` keeps queue files
+    /// written before S/MIME parseable.
+    #[serde(default)]
+    pub smime: SmimeFacts,
     pub plan: Vec<PlanItem>,
     pub reason: String,
 }
@@ -345,6 +349,7 @@ mod tests {
                 needs_reply: None,
                 language: None,
             },
+            smime: SmimeFacts::default(),
             plan: vec![PlanItem {
                 action: Action::ImapMove {
                     folder: "Receipts".into(),
@@ -579,6 +584,38 @@ mod tests {
         assert_eq!(controls[0].1, ControlCmd::Pause);
         assert!(!dir.join("bad.json").exists());
         assert!(dir.join("bad.json.bad").exists());
+    }
+
+    #[test]
+    fn old_pending_item_without_smime_parses() {
+        let (tmp, q) = queue();
+        let path = q.root.join("pending").join("abc123.json");
+        std::fs::create_dir_all(tmp.path().join("pending")).unwrap();
+        std::fs::write(
+            &path,
+            r#"{
+                "id": "abc123",
+                "created_at": "2026-11-28T09:00:00Z",
+                "msg": {
+                    "account": "work",
+                    "folder": "INBOX",
+                    "uid": 42,
+                    "uidvalidity": 7,
+                    "message_id": "<m1@example.org>"
+                },
+                "subject": "Invoice 7",
+                "from": "Alice <alice@example.org>",
+                "category": "invoice",
+                "confidence": 0.92,
+                "facts": {},
+                "plan": [],
+                "reason": "r"
+            }"#,
+        )
+        .unwrap();
+        let pending = q.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].smime, SmimeFacts::default());
     }
 
     #[test]

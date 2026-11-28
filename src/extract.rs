@@ -11,7 +11,7 @@ use mail_parser::{AddressList, MessageParser, MessagePart};
 use sha2::Digest;
 
 use crate::ics::MAX_ICS_BYTES;
-use crate::model::{AttachmentMeta, Extracted};
+use crate::model::{AttachmentMeta, Extracted, SmimeFacts};
 
 /// HTML → text conversion width, in characters.
 const HTML_WIDTH: usize = 80;
@@ -102,6 +102,7 @@ pub fn extract(raw: &[u8], max_body_chars: usize) -> anyhow::Result<Extracted> {
         text,
         ics,
         attachments,
+        smime: SmimeFacts::default(),
     })
 }
 

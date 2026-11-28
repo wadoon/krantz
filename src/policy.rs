@@ -24,6 +24,17 @@
 use crate::categories::CategorySet;
 use crate::model::{Action, Classification, Mode, PlanItem};
 
+/// S/MIME gating for one message (spec §6).
+///
+/// `bad_signature` records that the signature failed to verify;
+/// `queue_dangerous` records that this, or an untrusted signer, must queue
+/// dangerous actions. The default is "no S/MIME flag": the normal gate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SmimeGate {
+    pub bad_signature: bool,
+    pub queue_dangerous: bool,
+}
+
 /// Gating state evaluated per poll cycle (spec §9 steps 5/6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PolicyCtx {
@@ -36,6 +47,8 @@ pub struct PolicyCtx {
     pub max_actions_per_hour: u32,
     /// The burst breaker is tripped: queue everything except `notify`.
     pub burst_tripped: bool,
+    /// S/MIME gating for this message (spec §6).
+    pub smime_gate: SmimeGate,
 }
 
 /// The ordered action plan for one classified message (spec §9).
@@ -88,7 +101,7 @@ mod tests {
     use crate::categories::{Category, CategorySet};
     use crate::model::{Action, Classification, Facts, Mode, PlanItem, Urgency};
 
-    use super::{PolicyCtx, resolve};
+    use super::{PolicyCtx, SmimeGate, resolve};
 
     /// A confident, open context: nothing paused, empty budget window.
     fn ctx() -> PolicyCtx {
@@ -97,6 +110,7 @@ mod tests {
             actions_this_hour: 0,
             max_actions_per_hour: 60,
             burst_tripped: false,
+            smime_gate: SmimeGate::default(),
         }
     }
 
@@ -386,6 +400,16 @@ Fallback.
                 },
             ]
         );
+    }
+
+    // --- S/MIME gate (spec §6) ---
+
+    #[test]
+    fn policy_ctx_defaults_smime_gate_off() {
+        let gate = SmimeGate::default();
+        assert!(!gate.bad_signature);
+        assert!(!gate.queue_dangerous);
+        assert_eq!(ctx().smime_gate, SmimeGate::default());
     }
 
     // --- supplementary coverage for the spec §9 rules the brief tests do

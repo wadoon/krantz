@@ -414,6 +414,77 @@ pub struct AttachmentMeta {
     pub size: usize,
 }
 
+/// Whether an encrypted message was decrypted (spec §5).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmimeDecryption {
+    #[default]
+    NotApplicable,
+    Ok,
+    Failed,
+}
+
+/// The verified state of a message signature (spec §5).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmimeSignature {
+    #[default]
+    None,
+    Valid,
+    Invalid,
+    Unknown,
+}
+
+/// Whether the signer chains to a trusted CA (spec §5).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmimeTrust {
+    #[default]
+    NotApplicable,
+    Trusted,
+    Untrusted,
+    Unknown,
+}
+
+/// The S/MIME facts of one message (spec §5).
+///
+/// Set only by the extractor, never by the classifier. The default is "not
+/// S/MIME": no encryption, no signature, nothing to trust. `{}` parses to
+/// exactly that.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SmimeFacts {
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default)]
+    pub decryption: SmimeDecryption,
+    #[serde(default)]
+    pub signed: bool,
+    /// `"Alice <alice@example.org>"` or a bare CN.
+    #[serde(default)]
+    pub signer: Option<String>,
+    #[serde(default)]
+    pub signature: SmimeSignature,
+    #[serde(default)]
+    pub trust: SmimeTrust,
+    /// `"no_identity"`, `"bad_password"`, `"nested"`, ... (spec §5).
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// One S/MIME operation, for the audit trail (spec §7).
+///
+/// Carries no content and no key material.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmimeEvent {
+    pub kind: String,
+    pub result: String,
+    pub signer: Option<String>,
+    pub trust: Option<SmimeTrust>,
+    pub error: Option<String>,
+    pub duration_ms: u64,
+}
+
 /// Everything extracted from the raw message before classification.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Extracted {
@@ -431,6 +502,10 @@ pub struct Extracted {
     pub text: String,
     pub ics: Option<String>,
     pub attachments: Vec<AttachmentMeta>,
+    /// S/MIME facts (spec §5). `default` keeps pre-S/MIME extractions and
+    /// fixtures parseable; the default means "not S/MIME".
+    #[serde(default)]
+    pub smime: SmimeFacts,
 }
 
 #[cfg(test)]
@@ -574,6 +649,39 @@ mod tests {
         assert_eq!(facts.needs_reply, None);
         assert_eq!(facts.language, None);
         assert!(serde_json::from_str::<Facts>(r#"{"deadline":"2026-12-01","bogus":1}"#).is_err());
+    }
+
+    #[test]
+    fn facts_round_trip_and_defaults() {
+        // `{}` means "not S/MIME": every fact is off and unknown.
+        let facts: SmimeFacts = serde_json::from_str("{}").unwrap();
+        assert_eq!(facts, SmimeFacts::default());
+        assert!(!facts.encrypted);
+        assert_eq!(facts.decryption, SmimeDecryption::NotApplicable);
+        assert!(!facts.signed);
+        assert_eq!(facts.signer, None);
+        assert_eq!(facts.signature, SmimeSignature::None);
+        assert_eq!(facts.trust, SmimeTrust::NotApplicable);
+        assert_eq!(facts.error, None);
+
+        let facts = SmimeFacts {
+            encrypted: true,
+            decryption: SmimeDecryption::Ok,
+            signed: true,
+            signer: Some("Alice <alice@example.org>".into()),
+            signature: SmimeSignature::Valid,
+            trust: SmimeTrust::Trusted,
+            error: None,
+        };
+        let json = serde_json::to_string(&facts).unwrap();
+        assert!(
+            json.contains(r#""decryption":"ok""#) && json.contains(r#""signature":"valid""#),
+            "enums serialize snake_case: {json}"
+        );
+        assert_eq!(serde_json::from_str::<SmimeFacts>(&json).unwrap(), facts);
+
+        // Strict like the rest of the wire format.
+        assert!(serde_json::from_str::<SmimeFacts>(r#"{"bogus":1}"#).is_err());
     }
 
     #[test]

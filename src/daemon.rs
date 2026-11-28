@@ -45,13 +45,13 @@ use crate::config::{Config, NotifyBackend};
 use crate::folders;
 use crate::imapx::{ImapSession, MailSource};
 use crate::llm::{Classifier, LlmClient};
-use crate::model::{Action, Facts, MessageRef, Mode, PlanItem};
+use crate::model::{Action, Facts, MessageRef, Mode, PlanItem, SmimeFacts};
 use crate::notify::{
     CommandNotifier, DesktopNotifier, Notification, Notifier, NullNotifier, Service,
 };
 use crate::paths::Paths;
 use crate::pipeline::{self, ClassifiedMessage, PollDeps};
-use crate::policy::PolicyCtx;
+use crate::policy::{PolicyCtx, SmimeGate};
 use crate::secrets;
 use crate::store::queue::{ControlCmd, DecisionKind, PendingItem, Queue, new_id};
 use crate::store::state::{State, Undo};
@@ -659,6 +659,7 @@ impl Runtime {
                 category: "failed".into(),
                 confidence: 0.0,
                 facts: Facts::default(),
+                smime: SmimeFacts::default(),
                 plan: Vec::new(),
                 reason: notice.error.clone(),
             };
@@ -722,6 +723,7 @@ impl Runtime {
             category: cm.category.clone(),
             confidence: cm.confidence,
             facts: cm.facts.clone(),
+            smime: cm.smime.clone(),
             plan: vec![PlanItem {
                 action: action.clone(),
                 mode: Mode::Auto,
@@ -951,6 +953,7 @@ impl Runtime {
             category: cm.category.clone(),
             confidence: cm.confidence,
             facts: cm.facts.clone(),
+            smime: cm.smime.clone(),
             plan: vec![PlanItem {
                 action: action.clone(),
                 mode: Mode::Queue,
@@ -1251,6 +1254,7 @@ impl Runtime {
             actions_this_hour: self.state.counters.actions_this_hour,
             max_actions_per_hour: self.cfg.limits.max_actions_per_hour,
             burst_tripped,
+            smime_gate: SmimeGate::default(),
         }
     }
 
@@ -2182,6 +2186,8 @@ backend = "none"
             plan,
             reason: "test".into(),
             ics_override: false,
+            smime: SmimeFacts::default(),
+            smime_events: Vec::new(),
             body: String::new(),
         }
     }
@@ -2208,6 +2214,7 @@ backend = "none"
             category: "invoice".into(),
             confidence: 0.9,
             facts: Facts::default(),
+            smime: SmimeFacts::default(),
             plan,
             reason: "test".into(),
         }

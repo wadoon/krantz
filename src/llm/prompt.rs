@@ -160,6 +160,7 @@ mod tests {
             text: "Please find the attached invoice.".into(),
             ics: None,
             attachments: Vec::new(),
+            smime: Default::default(),
         }
     }
 

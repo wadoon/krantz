@@ -37,7 +37,9 @@ use crate::config::{AccountConfig, Config};
 use crate::extract;
 use crate::imapx::MailSource;
 use crate::llm::Classifier;
-use crate::model::{Action, Classification, Facts, MessageRef, Mode, PlanItem};
+use crate::model::{
+    Action, Classification, Facts, MessageRef, Mode, PlanItem, SmimeEvent, SmimeFacts,
+};
 use crate::policy::{self, PolicyCtx};
 use crate::store::state::{SeenEntry, State};
 use anyhow::{Context, Result};
@@ -166,6 +168,11 @@ pub struct ClassifiedMessage {
     /// True when a parsed `text/calendar` part replaced the model's event
     /// facts (the real invite wins over the LLM).
     pub ics_override: bool,
+    /// S/MIME facts of the message (spec §5); read-only for the classifier.
+    pub smime: SmimeFacts,
+    /// The S/MIME operations performed on this message (spec §7), for the
+    /// audit trail.
+    pub smime_events: Vec<SmimeEvent>,
     /// The extracted text body (used only for `log_message_bodies`).
     pub body: String,
 }
@@ -377,6 +384,8 @@ pub fn poll_folder(
             plan,
             reason: cls.reason,
             ics_override,
+            smime: ex.smime,
+            smime_events: Vec::new(),
             body: ex.text,
         });
     }
@@ -524,8 +533,11 @@ mod tests {
     use crate::config::Config;
     use crate::imapx::{Capabilities, MailSource};
     use crate::llm::Classifier;
-    use crate::model::{Action, Classification, EventFacts, Extracted, Facts, Mode, PlanItem};
-    use crate::policy::PolicyCtx;
+    use crate::model::{
+        Action, Classification, EventFacts, Extracted, Facts, Mode, PlanItem, SmimeEvent,
+        SmimeFacts, SmimeSignature, SmimeTrust,
+    };
+    use crate::policy::{PolicyCtx, SmimeGate};
     use crate::store::state::State;
 
     use super::*;
@@ -793,6 +805,7 @@ backend = "none"
             actions_this_hour: 0,
             max_actions_per_hour: 60,
             burst_tripped: false,
+            smime_gate: SmimeGate::default(),
         }
     }
 
@@ -1446,5 +1459,53 @@ backend = "none"
             }],
             "the force-queue loop must override the category's auto move"
         );
+    }
+
+    // --- S/MIME facts and events (spec §5) ---
+
+    #[test]
+    fn classified_message_carries_facts_and_events() {
+        let message = ClassifiedMessage {
+            seen_key: "abc".into(),
+            msg: MessageRef {
+                account: "work".into(),
+                folder: "INBOX".into(),
+                uid: 42,
+                uidvalidity: 1,
+                message_id: "<m1@example.org>".into(),
+            },
+            subject: "Signed invoice".into(),
+            from: "Alice <alice@example.org>".into(),
+            category: "invoice".into(),
+            confidence: 0.9,
+            facts: Facts::default(),
+            plan: Vec::new(),
+            reason: "r".into(),
+            ics_override: false,
+            body: String::new(),
+            smime: SmimeFacts {
+                signed: true,
+                signer: Some("Alice <alice@example.org>".into()),
+                signature: SmimeSignature::Valid,
+                trust: SmimeTrust::Trusted,
+                ..SmimeFacts::default()
+            },
+            smime_events: vec![SmimeEvent {
+                kind: "smime.verify".into(),
+                result: "ok".into(),
+                signer: Some("alice@example.org".into()),
+                trust: Some(SmimeTrust::Trusted),
+                error: None,
+                duration_ms: 12,
+            }],
+        };
+        assert!(message.smime.signed);
+        assert_eq!(message.smime.signature, SmimeSignature::Valid);
+        assert_eq!(message.smime_events.len(), 1);
+        let event = &message.smime_events[0];
+        assert_eq!(event.kind, "smime.verify");
+        assert_eq!(event.result, "ok");
+        assert_eq!(event.trust, Some(SmimeTrust::Trusted));
+        assert_eq!(event.duration_ms, 12);
     }
 }

@@ -306,6 +306,7 @@ fn check_message() -> Extracted {
         text: "Connectivity check. Classify this message with any category.".to_string(),
         ics: None,
         attachments: Vec::new(),
+        smime: Default::default(),
     }
 }
 

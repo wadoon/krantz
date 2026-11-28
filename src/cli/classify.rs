@@ -18,7 +18,7 @@ use crate::llm::{Classifier, LlmClient};
 use crate::model::{Classification, Extracted, Mode, PlanItem};
 use crate::paths::Paths;
 use crate::pipeline::{self, IcsOutcome};
-use crate::policy::{self, PolicyCtx};
+use crate::policy::{self, PolicyCtx, SmimeGate};
 use crate::store::state::State;
 
 /// The result of classifying one message: the model's answer plus the
@@ -69,6 +69,7 @@ fn policy_ctx(cfg: &Config, state: Option<&State>) -> PolicyCtx {
         actions_this_hour: rolled_actions_this_hour(state, Utc::now()),
         max_actions_per_hour: cfg.limits.max_actions_per_hour,
         burst_tripped: false,
+        smime_gate: SmimeGate::default(),
     }
 }
 

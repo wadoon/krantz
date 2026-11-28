@@ -41,6 +41,7 @@ fn seed_pending(tmp: &Path, id: &str, subject: &str) {
         category: "invoice".into(),
         confidence: 0.9,
         facts: Default::default(),
+        smime: Default::default(),
         plan: vec![PlanItem {
             action: Action::ImapMove {
                 folder: "Receipts".into(),
