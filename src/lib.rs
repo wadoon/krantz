@@ -24,4 +24,5 @@ pub mod paths;
 pub mod pipeline;
 pub mod policy;
 pub mod secrets;
+pub mod smime;
 pub mod store;

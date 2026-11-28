@@ -1,0 +1,12 @@
+From: Alice Example <alice@example.org>
+To: me@example.org
+Subject: Opaque signed message
+Date: Tue, 01 Dec 2026 09:32:00 +0100
+Message-ID: <smime-opaque-signed-001@example.org>
+MIME-Version: 1.0
+Content-Type: application/pkcs7-mime; smime-type=signed-data; name="smime.p7m"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="smime.p7m"
+
+MIAGCSqGSIb3DQEHAqCAMIACAQExDzANBgkqhkiG9w0BAQUFADCABgkqhkiG9w0BBwGg
+-----END PKCS7-----

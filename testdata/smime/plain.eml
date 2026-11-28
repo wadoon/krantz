@@ -1,0 +1,10 @@
+From: Alice Example <alice@example.org>
+To: me@example.org
+Subject: Plain message
+Date: Tue, 01 Dec 2026 09:30:00 +0100
+Message-ID: <smime-plain-001@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+This message has no S/MIME envelope.

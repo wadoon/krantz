@@ -1,0 +1,20 @@
+From: Alice Example <alice@example.org>
+To: me@example.org
+Subject: Signed message
+Date: Tue, 01 Dec 2026 09:33:00 +0100
+Message-ID: <smime-signed-001@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/signed; micalg=sha-256; protocol="application/pkcs7-signature"; boundary="signed-boundary"
+
+--signed-boundary
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+The signed content.
+--signed-boundary
+Content-Type: application/pkcs7-signature; name="smime.p7s"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="smime.p7s"
+
+ZHVtbXkgc2lnbmF0dXJlIGZvciBkZXRlY3Rpb24gb25seQ==
+--signed-boundary--
