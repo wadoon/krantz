@@ -3,6 +3,7 @@
 //! All functionality lives in this library; `src/main.rs` is a thin CLI over
 //! it (and the integration tests in `tests/` drive the public API).
 
+pub mod actions;
 pub mod caldav;
 pub mod categories;
 pub mod cli;

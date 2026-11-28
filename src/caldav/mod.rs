@@ -7,6 +7,7 @@
 //! The MVP never writes `ATTENDEE`, never sends iTIP, and never updates or
 //! deletes an event.
 
+pub mod similar;
 pub mod vevent;
 pub mod xml;
 

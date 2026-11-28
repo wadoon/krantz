@@ -83,7 +83,7 @@ pub fn build_event(
 /// Parse an RFC 3339 time with an explicit offset into UTC.
 ///
 /// Naive (offsetless) times are rejected, never guessed (design spec §11).
-pub(crate) fn parse_utc(field: &str, raw: &str) -> Result<DateTime<Utc>> {
+fn parse_utc(field: &str, raw: &str) -> Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(raw)
         .map(|dt| dt.with_timezone(&Utc))
         .map_err(|_| {
