@@ -29,7 +29,12 @@ pub struct PendingItem {
     /// Subject line, for `krantz review` titles. The body itself is never
     /// queued (privacy); command actions of an approved plan therefore run
     /// without a body even with `send_body = true`.
+    ///
+    /// `default` keeps queue files written before these fields existed
+    /// parseable (they show an empty title in `review`).
+    #[serde(default)]
     pub subject: String,
+    #[serde(default)]
     pub from: String,
     pub category: String,
     pub confidence: f64,
@@ -161,6 +166,23 @@ impl Queue {
     }
 
     /// All decision files, sorted by filename, with their paths.
+    ///
+    /// Malformed files are not fatal: each is logged and quarantined as
+    /// `<name>.json.bad`, and the remaining decisions are returned (a
+    /// corrupt file must never wedge the tick).
+    pub fn decisions_lossy(&self) -> Result<Vec<(PathBuf, Decision)>> {
+        list_json_lossy(&self.dir(DECISIONS))
+    }
+
+    /// All control files, sorted by filename, with their paths.
+    ///
+    /// Malformed files are logged and quarantined like
+    /// [`Queue::decisions_lossy`].
+    pub fn controls_lossy(&self) -> Result<Vec<(PathBuf, ControlCmd)>> {
+        list_json_lossy(&self.dir(CONTROL))
+    }
+
+    /// All decision files, sorted by filename, with their paths.
     pub fn decisions(&self) -> Result<Vec<(PathBuf, Decision)>> {
         list_json(&self.dir(DECISIONS))
     }
@@ -218,6 +240,69 @@ fn list_json<T: for<'de> Deserialize<'de>>(dir: &Path) -> Result<Vec<(PathBuf, T
         out.push((path, value));
     }
     Ok(out)
+}
+
+/// Like [`list_json`], but a malformed or unreadable file is logged and
+/// quarantined as `<name>.bad` instead of failing the whole listing.
+///
+/// The daemon uses this for `decisions/` and `control/`: one corrupt file
+/// must not wedge the tick or prevent the remaining files from being
+/// processed and the state from being saved.
+fn list_json_lossy<T: for<'de> Deserialize<'de>>(dir: &Path) -> Result<Vec<(PathBuf, T)>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading directory {}", dir.display()));
+        }
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".json"))
+        })
+        .collect();
+    paths.sort();
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                log::warn!("cannot read {}; quarantining it: {err}", path.display());
+                quarantine(&path);
+                continue;
+            }
+        };
+        match serde_json::from_str(&raw) {
+            Ok(value) => out.push((path, value)),
+            Err(err) => {
+                log::warn!("malformed file {}; quarantining it: {err}", path.display());
+                quarantine(&path);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Rename `path` to `<name>.bad` so the daemon stops retrying it while the
+/// bad input stays around for inspection. A failed quarantine is logged.
+fn quarantine(path: &Path) {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let bad = path.with_file_name(format!("{file_name}.bad"));
+    match fs::rename(path, &bad) {
+        Ok(()) => log::warn!("quarantined {} as {}", path.display(), bad.display()),
+        Err(err) => log::error!(
+            "failed to quarantine {} as {}: {err}",
+            path.display(),
+            bad.display()
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -443,5 +528,77 @@ mod tests {
         assert!(q.failed().unwrap().is_empty());
         assert!(q.decisions().unwrap().is_empty());
         assert!(q.controls().unwrap().is_empty());
+    }
+
+    #[test]
+    fn decisions_lossy_quarantines_a_corrupt_file_and_keeps_the_valid_one() {
+        let (_tmp, q) = queue();
+        let dir = q.root.join("decisions");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bad.json"), "{not json").unwrap();
+        std::fs::write(
+            dir.join("good.json"),
+            r#"{"id":"abc123","decision":"approve","at":"2026-11-28T10:00:00Z"}"#,
+        )
+        .unwrap();
+
+        let decisions = q.decisions_lossy().unwrap();
+
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].1.id, "abc123");
+        assert!(!dir.join("bad.json").exists());
+        assert!(dir.join("bad.json.bad").exists());
+        // The strict lister still reports corrupt input (used by read-only
+        // inspection paths).
+        std::fs::write(dir.join("bad2.json"), "{also bad").unwrap();
+        assert!(q.decisions().is_err());
+    }
+
+    #[test]
+    fn controls_lossy_quarantines_a_corrupt_file_and_keeps_the_valid_one() {
+        let (_tmp, q) = queue();
+        let dir = q.root.join("control");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bad.json"), "{not json").unwrap();
+        std::fs::write(dir.join("good.json"), r#"{"cmd":"pause"}"#).unwrap();
+
+        let controls = q.controls_lossy().unwrap();
+
+        assert_eq!(controls.len(), 1);
+        assert_eq!(controls[0].1, ControlCmd::Pause);
+        assert!(!dir.join("bad.json").exists());
+        assert!(dir.join("bad.json.bad").exists());
+    }
+
+    #[test]
+    fn old_pending_files_without_subject_or_from_still_parse() {
+        let (tmp, q) = queue();
+        let path = q.root.join("pending").join("abc123.json");
+        std::fs::create_dir_all(tmp.path().join("pending")).unwrap();
+        std::fs::write(
+            &path,
+            r#"{
+                "id": "abc123",
+                "created_at": "2026-11-28T09:00:00Z",
+                "msg": {
+                    "account": "work",
+                    "folder": "INBOX",
+                    "uid": 42,
+                    "uidvalidity": 7,
+                    "message_id": "<m1@example.org>"
+                },
+                "category": "invoice",
+                "confidence": 0.92,
+                "facts": {},
+                "plan": [{"action": {"action": "imap.move", "params": {"folder": "Receipts"}}, "mode": "queue"}],
+                "reason": "r"
+            }"#,
+        )
+        .unwrap();
+        let pending = q.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "abc123");
+        assert_eq!(pending[0].subject, "");
+        assert_eq!(pending[0].from, "");
     }
 }

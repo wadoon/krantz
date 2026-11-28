@@ -40,7 +40,7 @@ use crate::actions::{self, ActionCtx, Outcome, execute_action};
 use crate::audit::{Audit, message_id_hash};
 use crate::caldav::{CalDavClient, CalendarStore, vevent};
 use crate::categories::CategorySet;
-use crate::config::{Config, NotifyBackend};
+use crate::config::{AccountConfig, Config, NotifyBackend};
 use crate::imapx::{ImapSession, MailSource};
 use crate::llm::{Classifier, LlmClient};
 use crate::model::{Action, Facts, MessageRef, Mode, PlanItem};
@@ -150,11 +150,11 @@ impl Runtime {
         })
     }
 
-    /// Build the runtime with real clients (the `run` entry point): one
-    /// lazy `MailSource` per account, the CalDAV client when a calendar is
-    /// configured, the configured notification backend, and the LLM
-    /// classifier. Loads `state.json` (missing or corrupt starts empty,
-    /// spec §12) and opens the audit log.
+    /// Build the runtime with real clients (the `run` entry point): connect
+    /// and verify every account up front (fail-fast), the CalDAV client when
+    /// a calendar is configured, the configured notification backend, and
+    /// the LLM classifier. Loads `state.json` (missing or corrupt starts
+    /// empty, spec §12) and opens the audit log.
     pub fn new(cfg: Config, cats: CategorySet, paths: Paths) -> Result<Self> {
         paths.ensure()?;
         let state = match State::load(&paths.state_file) {
@@ -169,9 +169,21 @@ impl Runtime {
         let audit = Audit::open(&paths.audit_file, AUDIT_MAX_BYTES, AUDIT_GENERATIONS)
             .with_context(|| format!("opening audit log {}", paths.audit_file.display()))?;
 
-        let mut mail = BTreeMap::new();
-        for account in cfg.accounts.keys() {
-            mail.insert(account.clone(), None);
+        // Startup fail-fast (spec §6/§15): every configured account must
+        // authenticate, connect, and expose every watched folder. A typo in
+        // a folder name or a broken login must stop the daemon now, not
+        // surface as a poll error hours later. `with_deps` deliberately
+        // skips this (tests inject a `MailSource`).
+        let mut mail: BTreeMap<String, Option<Box<dyn MailSource>>> = BTreeMap::new();
+        for (account, acct) in &cfg.accounts {
+            let password = resolve_password(acct.password.as_deref(), &acct.password_cmd)
+                .with_context(|| format!("resolving the password for account {account:?}"))?;
+            let mut session = ImapSession::connect(acct, &password)
+                .with_context(|| format!("connecting and logging in to account {account:?}"))?;
+            verify_watched_folders(account, acct, &mut session)
+                .with_context(|| format!("checking account {account:?}"))?;
+            // Keep the verified session: the first poll reuses it.
+            mail.insert(account.clone(), Some(Box::new(session)));
         }
 
         // One calendar per daemon (spec §11): the first configured table.
@@ -220,6 +232,7 @@ impl Runtime {
     /// (pause/resume/undo), then `decisions/` files (approve/reject), then
     /// persist `state.json` once.
     pub fn tick(&mut self, now: DateTime<Utc>) -> Result<()> {
+        self.roll_hour(now);
         self.process_controls(now)?;
         self.process_decisions(now)?;
         self.save_state()
@@ -319,7 +332,7 @@ impl Runtime {
     /// Consume every `control/` file: `pause`/`resume` set the state flag,
     /// `undo` reverses one recorded undo entry on its account.
     fn process_controls(&mut self, now: DateTime<Utc>) -> Result<()> {
-        let controls = self.queue.controls()?;
+        let controls = self.queue.controls_lossy()?;
         for (path, cmd) in controls {
             match &cmd {
                 ControlCmd::Pause => {
@@ -389,7 +402,7 @@ impl Runtime {
     /// id is deleted and ignored; approving twice cannot execute twice
     /// (the `mark_inflight` rename is the single gate, spec §12).
     fn process_decisions(&mut self, now: DateTime<Utc>) -> Result<()> {
-        let decisions = self.queue.decisions()?;
+        let decisions = self.queue.decisions_lossy()?;
         for (path, decision) in decisions {
             let id = decision.id.clone();
             // Consume the decision first: a crash after this point leaves
@@ -424,9 +437,17 @@ impl Runtime {
     /// order, record undo entries and seen action ids, then `finish` (all
     /// items done or skipped) or `fail` (a queued outcome or an error).
     fn execute_pending(&mut self, item: &PendingItem, now: DateTime<Utc>) {
+        // Gate first: the rename is the double-approval guard, and it also
+        // makes `fail` valid on every later error path. The old order called
+        // `fail` (which reads `<id>.inflight`) while the item was still
+        // `pending/`, so an IMAP outage stranded the item with its decision
+        // already consumed.
+        if let Err(err) = self.queue.mark_inflight(&item.id) {
+            log::warn!("decision {}: item already consumed: {err:#}", item.id);
+            return;
+        }
         // The item's account must have a usable session before anything is
-        // executed (an IMAP error here fails the item without an inflight
-        // file, so there is nothing to reconcile).
+        // executed; a failure here now moves the inflight item to `failed/`.
         if let Err(err) = self.ensure_mail(&item.msg.account, now) {
             let msg = format!(
                 "no usable session for account {}: {err:#}",
@@ -435,10 +456,6 @@ impl Runtime {
             self.queue
                 .fail(&item.id, &msg)
                 .unwrap_or_else(|e| log::error!("failing item {}: {e:#}", item.id));
-            return;
-        }
-        if let Err(err) = self.queue.mark_inflight(&item.id) {
-            log::warn!("decision {}: item already consumed: {err:#}", item.id);
             return;
         }
 
@@ -483,7 +500,7 @@ impl Runtime {
                     if is_imap_action(&plan_item.action) {
                         self.mark_mail_down(&item.msg.account, now);
                     }
-                    failure = Some(err.to_string());
+                    failure = Some(format!("{err:#}"));
                     break;
                 }
             }
@@ -510,7 +527,7 @@ impl Runtime {
     // --- poll -------------------------------------------------------------
 
     /// Poll one folder once: fetch/classify via the pipeline, dispatch the
-    /// plan of every new message, and persist state once per message batch
+    /// plan of every new message, and persist state once per folder
     /// (spec §3, §12).
     fn poll_one_folder(&mut self, now: DateTime<Utc>, account: &str, folder: &str) -> Result<()> {
         self.ensure_mail(account, now)?;
@@ -550,28 +567,50 @@ impl Runtime {
 
         for cm in msgs {
             self.dispatch_message(&cm, now)?;
-            self.state.prune(now, PRUNE_DAYS);
-            self.state
-                .save(&self.paths.state_file)
-                .with_context(|| format!("saving state after {account}/{folder}"))?;
         }
+        self.state.prune(now, PRUNE_DAYS);
+        // Once per folder, not once per message: the whole batch (seen
+        // entries, action ids, counters) is durable in one atomic write.
+        self.state
+            .save(&self.paths.state_file)
+            .with_context(|| format!("saving state after {account}/{folder}"))?;
         Ok(())
     }
 
     /// Dispatch one new message: audit the classification, run the plan
     /// (auto now, queue for review), and record the executed action ids on
     /// the seen entry (spec §3).
+    ///
+    /// `dry_run` audits every plan item and executes nothing (no action, no
+    /// pending file, no notification); the message is still seen and
+    /// persisted, so the next poll does not reclassify it.
     fn dispatch_message(&mut self, cm: &ClassifiedMessage, now: DateTime<Utc>) -> Result<()> {
         self.recent_messages.push(now);
         self.audit_classification(cm, now)?;
         if self.cfg.general.log_message_bodies {
             self.log_body(cm, now);
         }
+        if self.cfg.general.dry_run {
+            for plan_item in &cm.plan {
+                let reason = self.dry_run_reason(cm, plan_item);
+                self.audit_dry_run(cm, plan_item, &reason, now)?;
+            }
+            return Ok(());
+        }
         let mut action_ids: Vec<String> = Vec::new();
         for plan_item in &cm.plan {
             let aid = actions::stable_action_id(&cm.msg, &plan_item.action);
             match plan_item.mode {
                 Mode::Auto => {
+                    // The policy snapshot is per folder; budget and burst
+                    // are re-checked per action so a batch cannot overrun
+                    // the limit midway through. `notify` is never gated.
+                    if !matches!(plan_item.action, Action::Notify { .. })
+                        && let Some(reason) = self.dispatch_hold(now)
+                    {
+                        self.enqueue_plan(cm, &plan_item.action, reason, &aid, now);
+                        continue;
+                    }
                     let exec = ExecMsg {
                         msg: &cm.msg,
                         subject: &cm.subject,
@@ -592,9 +631,9 @@ impl Runtime {
                             action_ids.push(aid);
                         }
                         Ok(Outcome::Queued { reason }) => {
-                            // The executor queued the item for review
-                            // (calendar conflict, ...): hold the whole
-                            // message's remaining plan.
+                            // This action is held for review. The rest of the
+                            // plan still runs (a later `notify` should fire),
+                            // so this arm deliberately does not `break`.
                             let why = format!("auto action held: {reason}");
                             self.enqueue_plan(cm, &plan_item.action, &why, &aid, now);
                         }
@@ -646,6 +685,16 @@ impl Runtime {
         Ok(())
     }
 
+    /// The intended disposition of one plan item in dry-run mode (recorded
+    /// in the audit so the operator can see what the daemon *would* do).
+    fn dry_run_reason(&self, cm: &ClassifiedMessage, plan_item: &PlanItem) -> String {
+        match plan_item.mode {
+            Mode::Auto => "dry run: auto action not executed".to_string(),
+            Mode::Queue => self.queue_reason(cm, plan_item),
+            Mode::Never => "dry run: dropped by policy (never)".to_string(),
+        }
+    }
+
     /// Run one plan item through the dispatcher on the message's account.
     fn run_plan_item(
         &mut self,
@@ -683,7 +732,7 @@ impl Runtime {
             execute_action(action, m.msg, &mut ctx)
         };
         if is_calendar_action(action) {
-            self.audit_calendar(m.msg, action, &outcome);
+            self.audit_calendar(m.msg, action, &outcome, now);
         }
         outcome
     }
@@ -856,8 +905,15 @@ impl Runtime {
                 }
             }
             Action::ImapFlag { .. } | Action::ImapUnflag { .. } | Action::ImapSeen { .. } => {
-                // The flag store is idempotent: when the message is still in
-                // its folder the store is presumed applied.
+                // Flags are idempotent but presence in the folder is not
+                // proof they were applied: select the folder and re-apply
+                // the intended value, then the item is genuinely done.
+                let (flag, add) = match action {
+                    Action::ImapFlag { flag } => (flag.as_str(), true),
+                    Action::ImapUnflag { flag } => (flag.as_str(), false),
+                    Action::ImapSeen { value } => ("\\Seen", *value),
+                    _ => unreachable!("matched above"),
+                };
                 let slot = match self.ensure_mail(&msg.account, now) {
                     Ok(slot) => slot,
                     Err(err) => {
@@ -867,23 +923,19 @@ impl Runtime {
                         ));
                     }
                 };
-                let still_there =
-                    slot.contains(&msg.folder, &msg.message_id)
-                        .unwrap_or_else(|err| {
-                            log::warn!(
-                                "reconcile {}: contains({}) failed: {err:#}",
-                                item.id,
-                                msg.folder
-                            );
-                            false
-                        });
-                if still_there {
-                    ReconcileVerdict::Done
-                } else {
-                    ReconcileVerdict::Failed(format!(
-                        "message {} no longer in {:?}: the flag state cannot be confirmed",
-                        msg.message_id, msg.folder
-                    ))
+                let applied = slot
+                    .select(&msg.folder)
+                    .with_context(|| format!("selecting {:?}", msg.folder))
+                    .and_then(|_| {
+                        slot.store_flag(msg.uid, flag, add)
+                            .with_context(|| format!("storing flag {flag:?} on uid {}", msg.uid))
+                    });
+                match applied {
+                    Ok(()) => ReconcileVerdict::Done,
+                    Err(err) => ReconcileVerdict::Failed(format!(
+                        "could not re-apply flag {flag:?} to uid {} in {:?}: {err:#}",
+                        msg.uid, msg.folder
+                    )),
                 }
             }
             Action::CalendarTentativeHold { .. } | Action::CalendarCreateEvent => {
@@ -1026,6 +1078,20 @@ impl Runtime {
         tripped
     }
 
+    /// Re-check the per-action gates at dispatch time (spec §9): the policy
+    /// snapshot was taken once per folder, so a batch of auto actions must
+    /// re-evaluate the hourly budget and the burst breaker for each one.
+    /// `notify` bypasses this (checked by the caller).
+    fn dispatch_hold(&mut self, now: DateTime<Utc>) -> Option<&'static str> {
+        if self.state.counters.actions_this_hour >= self.cfg.limits.max_actions_per_hour {
+            return Some("hourly action budget exhausted at dispatch: held by policy");
+        }
+        if self.burst_state(now) {
+            return Some("burst breaker tripped at dispatch: held by policy");
+        }
+        None
+    }
+
     /// Reset the hourly counter when the hour has rolled.
     fn roll_hour(&mut self, now: DateTime<Utc>) {
         let hour = |t: DateTime<Utc>| t.format("%Y%m%d%H").to_string();
@@ -1106,8 +1172,41 @@ impl Runtime {
         let _ = self.audit.log(&event);
     }
 
+    /// Audit one plan item in dry-run mode (spec §13): what the daemon
+    /// *would* have done, including the action, its policy mode, and the
+    /// reason. Nothing is executed or enqueued.
+    fn audit_dry_run(
+        &mut self,
+        cm: &ClassifiedMessage,
+        plan_item: &PlanItem,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.audit
+            .log(&json!({
+                "ts": rfc3339(now),
+                "kind": "dry_run",
+                "account": cm.msg.account,
+                "folder": cm.msg.folder,
+                "uid": cm.msg.uid,
+                "message_id_hash": message_id_hash(&cm.msg.account, &cm.msg.message_id),
+                "category": cm.category,
+                "confidence": cm.confidence,
+                "action": actions::wire_name(&plan_item.action),
+                "mode": mode_name(&plan_item.mode),
+                "reason": reason,
+            }))
+            .with_context(|| "auditing the dry-run plan")
+    }
+
     /// Audit one calendar action with its outcome (spec §13 `calendar` kind).
-    fn audit_calendar(&mut self, msg: &MessageRef, action: &Action, outcome: &Result<Outcome>) {
+    fn audit_calendar(
+        &mut self,
+        msg: &MessageRef,
+        action: &Action,
+        outcome: &Result<Outcome>,
+        now: DateTime<Utc>,
+    ) {
         let (result, extra) = match outcome {
             Ok(Outcome::Done { detail, .. }) => ("ok".to_string(), json!({ "detail": detail })),
             Ok(Outcome::Skipped { reason }) => (
@@ -1131,7 +1230,7 @@ impl Runtime {
             Err(err) => ("error".to_string(), json!({ "error": err.to_string() })),
         };
         let mut event = json!({
-            "ts": rfc3339(Utc::now()),
+            "ts": rfc3339(now),
             "kind": "calendar",
             "action": actions::wire_name(action),
             "message_id_hash": message_id_hash(&msg.account, &msg.message_id),
@@ -1189,6 +1288,15 @@ struct ExecMsg<'a> {
     body: Option<&'a str>,
 }
 
+/// The audit name of a policy mode.
+fn mode_name(mode: &Mode) -> &'static str {
+    match mode {
+        Mode::Auto => "auto",
+        Mode::Queue => "queue",
+        Mode::Never => "never",
+    }
+}
+
 fn is_imap_action(action: &Action) -> bool {
     matches!(
         action,
@@ -1228,6 +1336,29 @@ fn resolve_password(plain: Option<&str>, cmd: &[String]) -> Result<String> {
     }
 }
 
+/// Startup fail-fast helper (spec §6): LIST the account's folders once and
+/// verify every watched folder exists. Takes a [`MailSource`] so it is
+/// unit-testable without a network; `Runtime::new` calls it with a real
+/// `ImapSession` right after login.
+fn verify_watched_folders(
+    account: &str,
+    acct: &AccountConfig,
+    mail: &mut dyn MailSource,
+) -> Result<()> {
+    let folders = mail
+        .list()
+        .with_context(|| format!("listing folders for account {account:?}"))?;
+    for folder in &acct.watch {
+        if !folders.iter().any(|f| f == folder) {
+            bail!(
+                "account {account:?}: watched folder {folder:?} does not exist on the server \
+                 (LIST returned {folders:?})"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Build the configured notification backend wrapped in `Service` (spec
 /// §10). `backend = "command"` requires `command_path`.
 fn build_notifier(cfg: &Config) -> Result<Box<dyn Notifier>> {
@@ -1253,17 +1384,17 @@ fn append_0600(path: &Path, bytes: &[u8]) -> Result<()> {
         crate::paths::create_dir_all_0700(parent)
             .with_context(|| format!("creating parent directory {}", parent.display()))?;
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .with_context(|| format!("opening {}", path.display()))?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("setting 0600 on {}", path.display()))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        // The mode applies at creation; an existing file keeps its mode.
+        opts.mode(0o600);
     }
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
     file.write_all(bytes)
         .with_context(|| format!("writing {}", path.display()))
 }
@@ -1402,6 +1533,11 @@ mod tests {
         uidvalidity: u32,
         log: PathBuf,
         contains: BTreeMap<String, bool>,
+        /// The names returned by `list`.
+        folders: Vec<String>,
+        /// When set, every server operation returns this error (a simulated
+        /// IMAP outage).
+        fail: Option<String>,
     }
 
     impl FakeMail {
@@ -1411,6 +1547,15 @@ mod tests {
                 uidvalidity: 1,
                 log,
                 contains: BTreeMap::new(),
+                folders: vec!["INBOX".to_string()],
+                fail: None,
+            }
+        }
+
+        fn check(&self) -> Result<()> {
+            match &self.fail {
+                Some(msg) => anyhow::bail!("{msg}"),
+                None => Ok(()),
             }
         }
 
@@ -1435,10 +1580,12 @@ mod tests {
 
     impl MailSource for FakeMail {
         fn list(&mut self) -> Result<Vec<String>> {
-            Ok(vec!["INBOX".to_string()])
+            self.check()?;
+            Ok(self.folders.clone())
         }
         fn select(&mut self, folder: &str) -> Result<u32> {
             self.record(&format!("select {folder}"));
+            self.check()?;
             Ok(self.uidvalidity)
         }
         fn search_new(&mut self, last_uid: u32) -> Result<Vec<u32>> {
@@ -1468,16 +1615,16 @@ mod tests {
         }
         fn move_uid(&mut self, uid: u32, dest: &str) -> Result<()> {
             self.record(&format!("move {uid} -> {dest}"));
-            Ok(())
+            self.check()
         }
         fn copy_uid(&mut self, uid: u32, dest: &str) -> Result<()> {
             self.record(&format!("copy {uid} -> {dest}"));
-            Ok(())
+            self.check()
         }
         fn store_flag(&mut self, uid: u32, flag: &str, add: bool) -> Result<()> {
             let op = if add { "+" } else { "-" };
             self.record(&format!("store {uid} {op}{flag}"));
-            Ok(())
+            self.check()
         }
         fn expunge_uid(&mut self, uid: u32) -> Result<()> {
             self.record(&format!("expunge {uid}"));
@@ -2198,5 +2345,293 @@ backend = "none"
                 .any(|c| c.starts_with("move ")),
             "a failed item must not be executed by a late approval"
         );
+    }
+
+    // --- review fixes ---
+
+    #[test]
+    fn dry_run_audits_the_plan_and_touches_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mail = FakeMail::new(tmp.path().join("mail.log"));
+        mail.add(1, "<m1@example.org>", "Invoice 7", "Please pay.");
+        let (mut rt, paths) = make_runtime(&tmp, mail, FakeClassifier::new());
+        rt.cfg.general.dry_run = true;
+
+        rt.poll_due(now()).unwrap();
+
+        let log = calls(&tmp.path().join("mail.log"));
+        assert!(
+            !log.iter().any(|c| c.starts_with("move ")),
+            "dry run must execute no action: {log:?}"
+        );
+        assert!(
+            rt.queue.pending().unwrap().is_empty(),
+            "dry run must write no pending file"
+        );
+        assert!(
+            !tmp.path().join("notify.log").exists(),
+            "dry run must send no notification"
+        );
+        // The message is still recorded as seen (and persisted), so the
+        // next poll does not reclassify it.
+        assert!(
+            saved_state(tmp.path()).is_seen(&key("m1@example.org")),
+            "the dry-run message must still be seen"
+        );
+        let audit = std::fs::read_to_string(&paths.audit_file).unwrap();
+        let line = audit
+            .lines()
+            .find(|l| l.contains("\"kind\":\"dry_run\""))
+            .unwrap_or_else(|| panic!("no dry_run audit line: {audit}"));
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(v["action"], "imap.move", "{v}");
+        assert_eq!(v["mode"], "auto", "{v}");
+        assert!(v["reason"].as_str().unwrap().contains("dry run"), "{v}");
+    }
+
+    #[test]
+    fn approve_during_an_imap_outage_fails_the_item_instead_of_stranding_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mail = FakeMail::new(tmp.path().join("mail.log"));
+        mail.fail = Some("connection lost".into());
+        let (mut rt, paths) = make_runtime(&tmp, mail, FakeClassifier::new());
+        rt.queue
+            .enqueue(&pending_item(
+                "abc123",
+                4711,
+                "m1@example.org",
+                "Invoice 7",
+                move_plan("Receipts"),
+            ))
+            .unwrap();
+        write_decision(&paths, "d1.json", "abc123", DecisionKind::Approve);
+
+        rt.tick(now()).unwrap();
+
+        assert!(
+            !paths.pending_dir.join("abc123.json").exists(),
+            "the pending file must not be stranded"
+        );
+        assert!(
+            !paths.pending_dir.join("abc123.inflight").exists(),
+            "the inflight file must be consumed"
+        );
+        let failed = std::fs::read_to_string(paths.failed_dir.join("abc123.json"))
+            .expect("the item must land in failed/");
+        assert!(failed.contains("connection lost"), "{failed}");
+    }
+
+    #[test]
+    fn approve_without_a_session_fails_the_item_instead_of_stranding_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut rt, paths) = make_runtime(
+            &tmp,
+            FakeMail::new(tmp.path().join("mail.log")),
+            FakeClassifier::new(),
+        );
+        // No usable session for the account (an outage before reconnect).
+        rt.mail.remove("work");
+        rt.queue
+            .enqueue(&pending_item(
+                "abc123",
+                4711,
+                "m1@example.org",
+                "Invoice 7",
+                move_plan("Receipts"),
+            ))
+            .unwrap();
+        write_decision(&paths, "d1.json", "abc123", DecisionKind::Approve);
+
+        rt.tick(now()).unwrap();
+
+        assert!(!paths.pending_dir.join("abc123.json").exists());
+        assert!(!paths.pending_dir.join("abc123.inflight").exists());
+        let failed = std::fs::read_to_string(paths.failed_dir.join("abc123.json"))
+            .expect("the item must land in failed/");
+        assert!(failed.contains("no usable session"), "{failed}");
+    }
+
+    #[test]
+    fn inflight_flag_reapplies_the_flag_and_finishes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut rt, paths) = make_runtime(
+            &tmp,
+            FakeMail::new(tmp.path().join("mail.log")),
+            FakeClassifier::new(),
+        );
+        let item = pending_item(
+            "abc123",
+            4711,
+            "m1@example.org",
+            "Invoice 7",
+            vec![PlanItem {
+                action: Action::ImapFlag {
+                    flag: "\\Flagged".into(),
+                },
+                mode: Mode::Queue,
+            }],
+        );
+        std::fs::create_dir_all(&paths.pending_dir).unwrap();
+        std::fs::write(
+            paths.pending_dir.join("abc123.inflight"),
+            serde_json::to_string(&item).unwrap(),
+        )
+        .unwrap();
+
+        rt.reconcile().unwrap();
+
+        let log = calls(&tmp.path().join("mail.log"));
+        assert!(
+            log.iter().any(|c| c == "select INBOX"),
+            "the folder must be selected: {log:?}"
+        );
+        assert!(
+            log.iter().any(|c| c == "store 4711 +\\Flagged"),
+            "the intended flag must be re-applied: {log:?}"
+        );
+        assert!(!paths.pending_dir.join("abc123.inflight").exists());
+        assert!(
+            !paths.failed_dir.join("abc123.json").exists(),
+            "a re-applied flag must finish, not fail"
+        );
+    }
+
+    #[test]
+    fn inflight_seen_reapplies_seen_and_finishes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut rt, paths) = make_runtime(
+            &tmp,
+            FakeMail::new(tmp.path().join("mail.log")),
+            FakeClassifier::new(),
+        );
+        let item = pending_item(
+            "abc123",
+            4711,
+            "m1@example.org",
+            "Invoice 7",
+            vec![PlanItem {
+                action: Action::ImapSeen { value: true },
+                mode: Mode::Queue,
+            }],
+        );
+        std::fs::create_dir_all(&paths.pending_dir).unwrap();
+        std::fs::write(
+            paths.pending_dir.join("abc123.inflight"),
+            serde_json::to_string(&item).unwrap(),
+        )
+        .unwrap();
+
+        rt.reconcile().unwrap();
+
+        let log = calls(&tmp.path().join("mail.log"));
+        assert!(
+            log.iter().any(|c| c == "select INBOX"),
+            "the folder must be selected: {log:?}"
+        );
+        assert!(
+            log.iter().any(|c| c == "store 4711 +\\Seen"),
+            "the intended seen value must be re-applied: {log:?}"
+        );
+        assert!(!paths.pending_dir.join("abc123.inflight").exists());
+        assert!(!paths.failed_dir.join("abc123.json").exists());
+    }
+
+    #[test]
+    fn hourly_budget_is_enforced_per_auto_action() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mail = FakeMail::new(tmp.path().join("mail.log"));
+        mail.add(1, "<a@example.org>", "Invoice 7", "Please pay.");
+        mail.add(2, "<b@example.org>", "Invoice 8", "Please pay.");
+        let (mut rt, _paths) = make_runtime(&tmp, mail, FakeClassifier::new());
+        rt.cfg.limits.max_actions_per_hour = 1;
+
+        rt.poll_due(now()).unwrap();
+
+        let moves = calls(&tmp.path().join("mail.log"))
+            .iter()
+            .filter(|c| c.starts_with("move "))
+            .count();
+        assert_eq!(moves, 1, "only one auto action fits the hourly budget");
+        let pending = rt.queue.pending().unwrap();
+        assert_eq!(pending.len(), 1, "the second auto action must be queued");
+        assert_eq!(pending[0].msg.uid, 2);
+        assert_eq!(
+            saved_state(tmp.path()).counters.actions_this_hour,
+            1,
+            "the executed action must be counted"
+        );
+    }
+
+    #[test]
+    fn burst_breaker_is_rechecked_at_dispatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mail = FakeMail::new(tmp.path().join("mail.log"));
+        mail.add(1, "<a@example.org>", "Invoice 7", "Please pay.");
+        mail.add(2, "<b@example.org>", "Invoice 8", "Please pay.");
+        let (mut rt, _paths) = make_runtime(&tmp, mail, FakeClassifier::new());
+        rt.cfg.limits.burst_threshold = 1;
+
+        rt.poll_due(now()).unwrap();
+
+        let moves = calls(&tmp.path().join("mail.log"))
+            .iter()
+            .filter(|c| c.starts_with("move "))
+            .count();
+        assert_eq!(moves, 1, "the burst sends the second auto action to review");
+        assert_eq!(rt.queue.pending().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn corrupt_decision_is_quarantined_and_the_valid_one_executes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut rt, paths) = make_runtime(
+            &tmp,
+            FakeMail::new(tmp.path().join("mail.log")),
+            FakeClassifier::new(),
+        );
+        rt.queue
+            .enqueue(&pending_item(
+                "abc123",
+                4711,
+                "m1@example.org",
+                "Invoice 7",
+                move_plan("Receipts"),
+            ))
+            .unwrap();
+        write_decision(&paths, "d1.json", "abc123", DecisionKind::Approve);
+        std::fs::write(paths.decisions_dir.join("bad.json"), "{not json").unwrap();
+
+        // The tick must not abort on the corrupt file ...
+        rt.tick(now()).unwrap();
+
+        // ... the valid decision still executes ...
+        assert!(
+            calls(&tmp.path().join("mail.log"))
+                .iter()
+                .any(|c| c == "move 4711 -> Receipts"),
+            "the valid decision must execute"
+        );
+        assert!(!paths.pending_dir.join("abc123.json").exists());
+        assert!(!paths.decisions_dir.join("d1.json").exists());
+        // ... and the corrupt one is quarantined.
+        assert!(!paths.decisions_dir.join("bad.json").exists());
+        assert!(
+            paths.decisions_dir.join("bad.json.bad").exists(),
+            "the corrupt decision must be quarantined"
+        );
+    }
+
+    #[test]
+    fn startup_folder_verification_checks_every_watched_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mail = FakeMail::new(tmp.path().join("mail.log"));
+        let acct = cfg().accounts["work"].clone();
+        verify_watched_folders("work", &acct, &mut mail).unwrap();
+
+        let mut missing = acct.clone();
+        missing.watch = vec!["INBOX".into(), "Missing".into()];
+        let err = verify_watched_folders("work", &missing, &mut mail).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Missing"), "unexpected error: {msg}");
     }
 }

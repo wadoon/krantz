@@ -154,5 +154,30 @@ fn parse_age(spec: &str) -> Result<Duration> {
     let seconds: u64 = num.trim().parse().with_context(|| {
         format!("invalid age {spec:?}: {num:?} is not a whole number of seconds")
     })?;
-    Ok(Duration::from_secs(seconds * factor))
+    let seconds = seconds
+        .checked_mul(factor)
+        .with_context(|| format!("invalid age {spec:?}: the value is too large"))?;
+    Ok(Duration::from_secs(seconds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_age_accepts_each_unit() {
+        assert_eq!(parse_age("90s").unwrap(), Duration::from_secs(90));
+        assert_eq!(parse_age("45m").unwrap(), Duration::from_secs(45 * 60));
+        assert_eq!(parse_age("12h").unwrap(), Duration::from_secs(12 * 3600));
+        assert_eq!(parse_age("30d").unwrap(), Duration::from_secs(30 * 86400));
+    }
+
+    #[test]
+    fn parse_age_rejects_overflow_and_garbage() {
+        let huge = format!("{}d", u64::MAX);
+        let err = format!("{:#}", parse_age(&huge).unwrap_err());
+        assert!(err.contains("too large"), "unexpected error: {err}");
+        assert!(parse_age("10w").is_err());
+        assert!(parse_age("nope").is_err());
+    }
 }

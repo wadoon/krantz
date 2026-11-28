@@ -275,7 +275,9 @@ fn clean_deletes_only_stale_failed_items() {
         actime: past as libc::time_t,
         modtime: past as libc::time_t,
     };
-    let rc = unsafe { libc::utime(stale.to_str().unwrap().as_ptr().cast(), &buf) };
+    // `utime` takes a NUL-terminated C string; `str::as_ptr` is not one.
+    let stale_path = std::ffi::CString::new(stale.to_str().unwrap()).unwrap();
+    let rc = unsafe { libc::utime(stale_path.as_ptr(), &buf) };
     assert_eq!(rc, 0);
 
     let out = run(tmp.path(), &["clean", "--older-than", "1d"]);
