@@ -14,6 +14,7 @@ pub mod imapx;
 pub mod llm;
 pub mod model;
 pub mod paths;
+pub mod pipeline;
 pub mod policy;
 pub mod secrets;
 pub mod store;
