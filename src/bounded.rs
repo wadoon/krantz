@@ -127,7 +127,7 @@ pub fn run(
 
     if timed_out {
         return Err(anyhow!(
-            "{program} timed out after {timeout:?} and was killed\nstderr: {stderr}"
+            "{program} timed out after {timeout:?} and was killed"
         ));
     }
     let status = status.expect("exit status recorded in the wait loop above");
@@ -137,7 +137,7 @@ pub fn run(
             stdout,
             stderr,
         }),
-        None => Err(anyhow!("{program} killed by a signal\nstderr: {stderr}")),
+        None => Err(anyhow!("{program} killed by a signal")),
     }
 }
 
@@ -189,6 +189,16 @@ mod tests {
 
     const CAP: usize = 4096;
 
+    /// A process is dead when `/proc` is gone or its state is `Z` (SIGKILLed,
+    /// awaiting a reaper). Used to prove the background `sleep` was killed.
+    #[cfg(target_os = "linux")]
+    fn process_is_dead(pid: i32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat.split_whitespace().nth(2) == Some("Z"),
+        }
+    }
+
     #[test]
     fn captures_stdin_to_stdout() {
         let mut cmd = Command::new("/bin/cat");
@@ -201,10 +211,15 @@ mod tests {
 
     #[test]
     fn times_out_and_kills_the_group() {
+        // `sh` waits on a background `sleep`: killing only the direct child
+        // would leave the sleep holding the pipes and the group alive.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pidfile = dir.path().join("sleep.pid");
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pidfile.display());
         let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "sleep 30"]);
+        cmd.args(["-c", &script]);
         let started = Instant::now();
-        let err = run(&mut cmd, b"", Duration::from_millis(100), CAP)
+        let err = run(&mut cmd, b"", Duration::from_millis(300), CAP)
             .expect_err("a sleeping child must time out")
             .to_string();
         assert!(
@@ -218,6 +233,64 @@ mod tests {
         );
         assert!(
             !err.contains("sleep 30"),
+            "error must not leak argv[1..]: {err}"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let pid_text = std::fs::read_to_string(&pidfile).expect("background pid written");
+            let pid: i32 = pid_text.trim().parse().expect("numeric pid");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !process_is_dead(pid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                process_is_dead(pid),
+                "background sleep {pid} survived the process-group kill"
+            );
+        }
+    }
+
+    #[test]
+    fn non_zero_exit_is_ok_with_status() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "echo oops >&2; exit 7"]);
+        let out = run(&mut cmd, b"", Duration::from_secs(5), CAP)
+            .expect("a non-zero exit is captured, not an error");
+        assert_eq!(out.status, Some(7));
+        assert!(out.stdout.is_empty());
+        assert!(out.stderr.contains("oops"), "{}", out.stderr);
+    }
+
+    #[test]
+    fn signal_death_is_an_error() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "kill -TERM $$"]);
+        let err = run(&mut cmd, b"", Duration::from_secs(5), CAP)
+            .expect_err("a signalled child is an error")
+            .to_string();
+        assert!(
+            err.contains("/bin/sh"),
+            "error should name the program: {err}"
+        );
+        assert!(
+            !err.contains("kill -TERM"),
+            "error must not leak argv[1..]: {err}"
+        );
+    }
+
+    #[test]
+    fn spawn_failure_names_only_the_program() {
+        let mut cmd = Command::new("/nonexistent/krantz-bounded-missing");
+        cmd.args(["--secret-argument"]);
+        let err = run(&mut cmd, b"", Duration::from_secs(5), CAP)
+            .expect_err("a missing program must fail")
+            .to_string();
+        assert!(
+            err.contains("/nonexistent/krantz-bounded-missing"),
+            "error should name the program: {err}"
+        );
+        assert!(
+            !err.contains("--secret-argument"),
             "error must not leak argv[1..]: {err}"
         );
     }
