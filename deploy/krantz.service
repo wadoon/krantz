@@ -4,6 +4,7 @@ After=network-online.target
 
 [Service]
 ExecStart=%h/.local/bin/krantz run
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=10
 NoNewPrivileges=true

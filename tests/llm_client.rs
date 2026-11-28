@@ -339,7 +339,15 @@ async fn save_and_load_cache_round_trip() {
     let mut client = LlmClient::new(cfg(&server.uri()), cats()).unwrap();
     let ex = extracted();
     client.classify(&ex).unwrap();
+    assert!(
+        client.cache_changed(),
+        "a new classification dirties the cache"
+    );
     client.save_cache(&path).unwrap();
+    assert!(
+        !client.cache_changed(),
+        "saving clears the cache dirty flag"
+    );
 
     // A fresh client loads the snapshot and serves from cache: no new API call.
     let mut client2 = LlmClient::new(cfg(&server.uri()), cats()).unwrap();

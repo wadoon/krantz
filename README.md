@@ -29,12 +29,17 @@ krantz check     # verify config, IMAP, CalDAV, notify-send, and the LLM
 `krantz check` prints one `ok: …` or `fail: …` line per step and exits
 non-zero on the first failure. It checks, in order: configuration validity,
 category-file validity, state-directory read/write, the notification backend,
-every IMAP account (password resolution, login, `LIST`, watched folders),
-every CalDAV calendar (a search for today), and one minimal LLM request.
-Passwords and API keys are never printed.
+every IMAP account (password resolution, login, `LIST`, watched folders and
+action/trash destinations), every CalDAV calendar (a search for today), and
+one full classification request (the same request path real mail uses).
+Passwords and API keys are never printed: configuration errors report only a
+line/column and message, never the offending source line.
 
 `examples/config.toml` and `examples/categories.md` are complete, valid
-starting points.
+starting points. The example folders (`INBOX/Newsletters`, `Receipts`,
+`Archive`, `Trash`, ...) must exist on your server or be created first;
+`krantz check` names any that are missing, and `krantz run` warns about
+missing action destinations at startup.
 
 ### Paths
 
@@ -74,6 +79,15 @@ params = {}
 - `never` is dropped (and audited).
 - No block means `auto = [{ action = "notify" }]`.
 
+## IMAP connection bounds
+
+Implicit TLS (`tls = "implicit"`) resolves the host, bounds the TCP connect
+to 30 s, and sets 60 s read/write timeouts, so a black-holed server cannot
+stall the single-threaded daemon or `krantz check`. STARTTLS still uses the
+`imap` crate's helper; through imap 2.4 it exposes no hook for connect or
+read/write timeouts, so the whole STARTTLS session is unbounded. Prefer
+implicit TLS when a hard timeout guarantee matters.
+
 ## Run, review, approve, undo
 
 ```sh
@@ -87,7 +101,14 @@ krantz undo <undo-id>               # reverse one recorded move/flag
 krantz pause                        # hold all non-notify auto actions
 krantz resume
 krantz clean --older-than 30d       # delete stale failed/ items
+krantz classify --eml msg.eml       # classify one file; print category, facts, plan
+krantz classify --eml msg.eml --json
 ```
+
+`classify --eml` is stateless: it loads the normal config and categories,
+extracts the file, asks the configured classifier, and prints the category,
+confidence, reason, facts, and the resolved plan (action + mode). It executes
+nothing and writes no state.
 
 `approve` and `reject` only write decision files; the running daemon consumes
 them within a second. The CLI never executes mail actions and never edits
@@ -105,7 +126,17 @@ journalctl --user -u krantz -f
 
 The unit runs in the user manager, with `ProtectSystem=strict`,
 `ProtectHome=read-only`, and only `~/.local/state/krantz` writable;
-`MemoryMax=512M`. Logs go to the journal (stderr), not to a file.
+`MemoryMax=512M`. `PrivateTmp=true` gives the service a private, writable
+`/tmp`. Logs go to the journal (stderr), not to a file; `general.log_level`
+in `config.toml` controls the daemon's default filter, and setting
+`RUST_LOG` in the environment (or a systemd drop-in) overrides it manually.
+`systemctl --user reload krantz`
+sends `SIGHUP`; the daemon re-reads `config.toml` and `categories.md`
+atomically and keeps the previous version if either fails to load. The
+configuration, categories, LLM client, and notification backend are
+refreshed. IMAP sessions for accounts that still exist are kept; sessions for
+accounts removed by the reload are dropped. The CalDAV client stays until
+restart.
 
 ## Safety model
 
@@ -119,13 +150,21 @@ The unit runs in the user manager, with `ProtectSystem=strict`,
   silently enable them.
 - **Nothing is permanently deleted.** `imap.trash` moves a message to the
   account's trash folder. No message is hard-deleted, and no global `EXPUNGE`
-  is ever issued: every IMAP operation is UID-scoped.
+  is ever issued: every IMAP operation is UID-scoped, and the copy/store/
+  expunge move fallback is refused up front unless the server advertises
+  `UIDPLUS` (or native `MOVE`).
 - **No ATTENDEE, no RSVP.** krantz creates tentative holds or confirmed
   events in your own calendar. It never writes an `ATTENDEE` line, never sends
   iTIP invitations, and never updates or deletes events.
 - **Bounded execution.** Only commands declared in
-  `[actions.command.<name>]` can run, with a timeout and no shell. Hourly and
-  burst limits send excess actions to review instead of executing them.
+  `[actions.command.<name>]` can run, with a timeout, no shell, and a strict
+  environment allowlist (`PATH`, `HOME`, `LANG`, and only
+  `KRANTZ_ACCOUNT`/`KRANTZ_FOLDER`/`KRANTZ_CATEGORY`; every other `KRANTZ_*`
+  variable is dropped). `notify-send` and `password_cmd` keep the session
+  environment they need (D-Bus, keyring) but secret-looking `KRANTZ_*` names
+  containing KEY/TOKEN/SECRET/PASSWORD are removed. A timeout kills the whole
+  process group. Hourly and burst limits send excess actions to review
+  instead of executing them.
 - **Crash safety.** Actions are written to `pending/`, renamed to
   `.inflight` before execution, and reconciled at startup; an approved action
   cannot execute twice. `dry_run = true` audits the plan and executes
@@ -145,4 +184,10 @@ The unit runs in the user manager, with `ProtectSystem=strict`,
 - Queued items keep the subject and sender (for `review`) but never the body.
 - API keys are read from the environment variable named by
   `llm.api_key_env` and sent only as a `Bearer` header; they are never logged
-  or printed by `check`.
+  or printed by `check`. Command and notification-command children receive
+  only the strict allowlist, so they inherit no API-key variable.
+  `notify-send` and `password_cmd` keep the session environment they need
+  (D-Bus, keyring) and strip only `KRANTZ_*` names containing
+  KEY/TOKEN/SECRET/PASSWORD. A non-`KRANTZ_*` key name such as
+  `OPENAI_API_KEY` is therefore inherited by those two children; prefer a
+  `KRANTZ_*` name (as the example does) when that matters.

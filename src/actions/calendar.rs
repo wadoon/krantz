@@ -31,6 +31,7 @@ pub fn execute_calendar(
     cal: &mut dyn CalendarStore,
     cfg: &Config,
     now: DateTime<Utc>,
+    approved: bool,
 ) -> Result<Outcome> {
     let facts = facts
         .event
@@ -63,8 +64,14 @@ pub fn execute_calendar(
     let (start, end) = similar::range(&effective)?;
     let uid = vevent::derive_uid(&msg.account, &msg.message_id);
     let existing = cal.search(start - pad, end + pad)?;
+    let similarity = similar::compare(&uid, &effective, &existing)?;
+    // An explicit approval still never duplicates krantz's own event: the
+    // exact UID is checked before bypassing the conflict rules.
+    if approved && similarity != Similarity::Duplicate {
+        return create_event(cal, &effective, &uid, status, now);
+    }
 
-    match similar::compare(&uid, &effective, &existing)? {
+    match similarity {
         Similarity::Duplicate => Ok(Outcome::Skipped {
             reason: format!(
                 "duplicate: an event with uid {uid} (or the same summary at the same time) already exists"
@@ -92,15 +99,25 @@ pub fn execute_calendar(
                 ),
             })
         }
-        Similarity::Free => {
-            let ics = vevent::build_event(&effective, &uid, status, now)?;
-            cal.create(&uid, &ics)?;
-            Ok(Outcome::Done {
-                undo: None,
-                detail: json!({ "uid": uid }),
-            })
-        }
+        Similarity::Free => create_event(cal, &effective, &uid, status, now),
     }
+}
+
+/// Write the event through `cal`; a stable UID makes a re-run a no-op on the
+/// server even when the local search raced with another writer.
+fn create_event(
+    cal: &mut dyn CalendarStore,
+    effective: &EventFacts,
+    uid: &str,
+    status: EventStatus,
+    now: DateTime<Utc>,
+) -> Result<Outcome> {
+    let ics = vevent::build_event(effective, uid, status, now)?;
+    cal.create(uid, &ics)?;
+    Ok(Outcome::Done {
+        undo: None,
+        detail: json!({ "uid": uid }),
+    })
 }
 
 /// The existing event named by `compare` (rules 2/3); it must exist for a
@@ -256,6 +273,7 @@ backend = "none"
             &mut cal,
             &config(1),
             now(),
+            false,
         )
         .unwrap();
         let uid = vevent::derive_uid("work", MSG);
@@ -283,6 +301,7 @@ backend = "none"
             &mut cal,
             &config(1),
             now(),
+            false,
         )
         .unwrap();
         assert!(matches!(outcome, Outcome::Done { .. }));
@@ -307,6 +326,7 @@ backend = "none"
             &mut cal,
             &config(1),
             now(),
+            false,
         )
         .unwrap();
         assert!(matches!(outcome, Outcome::Skipped { .. }), "{outcome:?}");
@@ -327,6 +347,7 @@ backend = "none"
             &mut cal,
             &config(1),
             now(),
+            false,
         )
         .unwrap();
         assert!(matches!(outcome, Outcome::Skipped { .. }), "{outcome:?}");
@@ -347,6 +368,7 @@ backend = "none"
             &mut cal,
             &config(1),
             now(),
+            false,
         )
         .unwrap();
         match outcome {
@@ -373,6 +395,7 @@ backend = "none"
             &mut cal,
             &config(1),
             now(),
+            false,
         )
         .unwrap();
         match outcome {
@@ -405,6 +428,7 @@ backend = "none"
                 &mut cal,
                 &config(1),
                 now(),
+                false,
             )
             .is_err()
         );
@@ -425,6 +449,7 @@ backend = "none"
             &mut cal,
             &config(1),
             now(),
+            false,
         )
         .unwrap();
         assert_eq!(cal.search_windows.len(), 1);
@@ -458,8 +483,78 @@ backend = "none"
             &mut cal,
             &config(1),
             now(),
+            false,
         )
         .unwrap_err();
         assert!(err.to_string().contains("already exists"), "{err}");
+    }
+
+    // --- correctness-review regressions ---
+
+    #[test]
+    fn approved_conflict_creates_the_event() {
+        // Automatic execution queues the conflict ...
+        let conflict = || {
+            FakeStore::new(vec![existing(
+                "Dentist",
+                "2026-12-01T10:00:00Z",
+                "2026-12-01T11:00:00Z",
+            )])
+        };
+        let mut cal = conflict();
+        let auto = execute_calendar(
+            &Action::CalendarCreateEvent,
+            &msg(),
+            &facts("Re: Kickoff", "2026-12-01T10:15:00Z", None),
+            &mut cal,
+            &config(1),
+            now(),
+            false,
+        )
+        .unwrap();
+        assert!(matches!(auto, Outcome::Queued { .. }), "{auto:?}");
+        assert!(cal.created.is_empty());
+
+        // ... but the human explicitly approved this exact plan, so the
+        // approved execution must create it instead of re-queueing itself.
+        let mut cal = conflict();
+        let approved = execute_calendar(
+            &Action::CalendarCreateEvent,
+            &msg(),
+            &facts("Re: Kickoff", "2026-12-01T10:15:00Z", None),
+            &mut cal,
+            &config(1),
+            now(),
+            true,
+        )
+        .unwrap();
+        assert!(matches!(approved, Outcome::Done { .. }), "{approved:?}");
+        assert_eq!(cal.created.len(), 1, "an approved conflict must be created");
+    }
+
+    #[test]
+    fn approved_execution_still_dedupes_the_exact_uid() {
+        let uid = vevent::derive_uid("work", MSG);
+        let mut cal = FakeStore::new(vec![existing(
+            "Dentist",
+            "2026-12-01T10:00:00Z",
+            "2026-12-01T11:00:00Z",
+        )]);
+        cal.events[0].uid = uid.clone();
+        let outcome = execute_calendar(
+            &Action::CalendarCreateEvent,
+            &msg(),
+            &facts("Re: Kickoff", "2026-12-01T10:15:00Z", None),
+            &mut cal,
+            &config(1),
+            now(),
+            true,
+        )
+        .unwrap();
+        assert!(matches!(outcome, Outcome::Skipped { .. }), "{outcome:?}");
+        assert!(
+            cal.created.is_empty(),
+            "the same UID must never be created twice, even when approved"
+        );
     }
 }

@@ -2,9 +2,10 @@
 //! classification payload as a JSON object on stdin (spec §10).
 //!
 //! Security model: no shell (`Command::new(path).args(argv)` only), a
-//! scrubbed environment (`PATH`, `HOME`, `LANG`, `KRANTZ_*`), a hard timeout
-//! that kills the process, and stdout/stderr capped at 4 KiB. Log and error
-//! messages never include the command's `argv[1..]`.
+//! scrubbed environment (`PATH`, `HOME`, `LANG`, and only
+//! `KRANTZ_ACCOUNT`/`KRANTZ_FOLDER`/`KRANTZ_CATEGORY`), a hard timeout that
+//! kills the whole process group, and stdout/stderr capped at 4 KiB. Log and
+//! error messages never include the command's `argv[1..]`.
 #![allow(dead_code)]
 
 use std::io::{Read, Write};
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 
+use crate::child;
 use crate::config::CommandConfig;
 use crate::model::{Facts, MessageRef};
 
@@ -46,16 +48,9 @@ pub struct CommandOutput {
 const OUTPUT_CAP: usize = 4096;
 /// `try_wait` polling interval while the command runs.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
-
-/// The environment a user command runs with: `PATH`, `HOME`, `LANG`, and
-/// every `KRANTZ_*` variable (spec §10: no shell, scrubbed env).
-fn scrubbed_env() -> Vec<(String, String)> {
-    std::env::vars()
-        .filter(|(key, _)| {
-            key == "PATH" || key == "HOME" || key == "LANG" || key.starts_with("KRANTZ_")
-        })
-        .collect()
-}
+/// How long the output-drain threads get after the direct child exits before
+/// the process group is killed.
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// The stdin JSON of the command payload (spec §10).
 fn serialize_payload(payload: &Payload, send_body: bool) -> Result<String> {
@@ -93,7 +88,14 @@ pub fn run(cfg: &CommandConfig, payload: &Payload) -> Result<CommandOutput> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_clear();
-    for (key, value) in scrubbed_env() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // A new process group lets the timeout kill background grandchildren
+        // that would otherwise hold the stdout/stderr pipes open.
+        cmd.process_group(0);
+    }
+    for (key, value) in child::scrubbed_env() {
         cmd.env(key, value);
     }
     let mut child = cmd
@@ -130,9 +132,7 @@ pub fn run(cfg: &CommandConfig, payload: &Payload) -> Result<CommandOutput> {
             }
             None if started.elapsed() >= timeout => {
                 timed_out = true;
-                let _ = child
-                    .kill()
-                    .with_context(|| format!("killing timed-out command {}", cfg.path));
+                child::kill_process_group(&mut child);
                 child
                     .wait()
                     .with_context(|| format!("reaping killed command {}", cfg.path))?;
@@ -143,6 +143,19 @@ pub fn run(cfg: &CommandConfig, payload: &Payload) -> Result<CommandOutput> {
     }
     if let Some(t) = writer {
         let _ = t.join();
+    }
+    // The direct child is gone, but a background grandchild may still hold
+    // stdout/stderr open. Give the drain threads a short grace period, then
+    // kill the whole process group so joining cannot block forever.
+    let drain_deadline = Instant::now() + DRAIN_GRACE;
+    while Instant::now() < drain_deadline
+        && !(stdout_reader.is_finished() && stderr_reader.is_finished())
+    {
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    if !(stdout_reader.is_finished() && stderr_reader.is_finished()) {
+        // The direct child was reaped already: signal only its process group.
+        child::kill_process_group_only(&child);
     }
     let stdout = read_output(stdout_reader, "stdout")?;
     let stderr = read_output(stderr_reader, "stderr")?;
@@ -288,9 +301,14 @@ mod tests {
     }
 
     fn command_cfg(path: &std::path::Path, args: &[&str], send_body: bool) -> CommandConfig {
+        // Invoke fixtures through `/bin/sh` so the test never races with an
+        // exec of a just-written file (`ETXTBSY`); the production path is
+        // still executed directly.
+        let mut argv = vec![path.to_string_lossy().into_owned()];
+        argv.extend(args.iter().map(|s| s.to_string()));
         CommandConfig {
-            path: path.to_string_lossy().into_owned(),
-            args: args.iter().map(|s| s.to_string()).collect(),
+            path: "/bin/sh".into(),
+            args: argv,
             timeout_seconds: 20,
             send_body,
         }
@@ -364,28 +382,29 @@ mod tests {
     }
 
     #[test]
-    fn environment_is_scrubbed() {
+    fn environment_is_scrubbed_and_krantz_secrets_are_not_passed() {
         let tmp = tempfile::tempdir().unwrap();
         let script = write_script(
             tmp.path(),
             "env.sh",
-            "#!/bin/sh\nprintf 'SECRET=%s HOOK=%s\\n' \"${TEST_SECRET:-UNSET}\" \"${KRANTZ_SELFTEST_KEEP:-UNSET}\"\nexit 0\n",
+            "#!/bin/sh\nprintf 'SECRET=%s ACCOUNT=%s API=%s\\n' \"${TEST_SECRET:-UNSET}\" \"${KRANTZ_ACCOUNT:-UNSET}\" \"${KRANTZ_API_KEY:-UNSET}\"\nexit 0\n",
         );
         // SAFETY: unique variable names, restored right away; no other test
         // in this binary reads or writes them.
         unsafe {
             std::env::set_var("TEST_SECRET", "hunter2");
-            std::env::set_var("KRANTZ_SELFTEST_KEEP", "keep-me");
+            std::env::set_var("KRANTZ_ACCOUNT", "work");
+            std::env::set_var("KRANTZ_API_KEY", "sk-very-secret");
         }
         let (msg, facts, params) = fixture();
         let p = make_payload(&msg, &facts, &params, None);
         let output = run(&command_cfg(&script, &[], false), &p).unwrap();
         unsafe {
             std::env::remove_var("TEST_SECRET");
-            std::env::remove_var("KRANTZ_SELFTEST_KEEP");
+            std::env::remove_var("KRANTZ_ACCOUNT");
+            std::env::remove_var("KRANTZ_API_KEY");
         }
-        // The parent's TEST_SECRET is scrubbed; the KRANTZ_* variable passes.
-        assert_eq!(output.stdout.trim(), "SECRET=UNSET HOOK=keep-me");
+        assert_eq!(output.stdout.trim(), "SECRET=UNSET ACCOUNT=work API=UNSET");
     }
 
     #[test]
@@ -402,6 +421,57 @@ mod tests {
         assert!(
             err.to_string().contains("timed out"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn timeout_kills_a_background_child_holding_the_pipes() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The background child inherits stdout/stderr; without a process-group
+        // kill the drain threads would block until it exits.
+        let script = write_script(
+            tmp.path(),
+            "grandchild.sh",
+            "#!/bin/sh\n( sleep 30 ) &\nsleep 30\n",
+        );
+        let cfg = CommandConfig {
+            timeout_seconds: 1,
+            ..command_cfg(&script, &[], false)
+        };
+        let (msg, facts, params) = fixture();
+        let p = make_payload(&msg, &facts, &params, None);
+        let started = std::time::Instant::now();
+        let err = run(&cfg, &p).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the background child held the pipes: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn exiting_command_does_not_wait_for_a_pipe_holding_grandchild() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The direct child exits 0 immediately; its background child keeps
+        // stdout/stderr open. The drain grace + group kill must unblock.
+        let script = write_script(
+            tmp.path(),
+            "grandchild-holds-pipes.sh",
+            "#!/bin/sh\n( sleep 30 ) &\nexit 0\n",
+        );
+        let (msg, facts, params) = fixture();
+        let p = make_payload(&msg, &facts, &params, None);
+        let started = std::time::Instant::now();
+        let output = run(&command_cfg(&script, &[], false), &p).unwrap();
+        assert_eq!(output.status, Some(0));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "a grandchild held the pipes: {:?}",
+            started.elapsed()
         );
     }
 

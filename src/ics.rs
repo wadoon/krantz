@@ -28,14 +28,24 @@ pub const MAX_ICS_BYTES: usize = 262_144;
 /// Parse a `text/calendar` part into [`EventFacts`].
 ///
 /// Returns `Ok(None)` when the part holds no event, or when `METHOD` is
-/// absent or not `REQUEST`. Returns an error when the part cannot be parsed,
-/// or when `DTSTART`/`DTEND` is a floating local time whose `TZID` cannot be
-/// resolved to a `VTIMEZONE` — the error names the offending field. Time
-/// validation runs before the `METHOD` gate, so a broken invite is an error
-/// even if the method is not `REQUEST`.
+/// absent or not `REQUEST` (checked before any time validation: a malformed
+/// non-REQUEST calendar is not an invitation). Returns an error when a
+/// REQUEST part cannot be parsed, or when its `DTSTART`/`DTEND` is a floating
+/// local time whose `TZID` cannot be resolved to a `VTIMEZONE` — the error
+/// names the offending field.
 pub fn parse_invite(ics: &str) -> anyhow::Result<Option<EventFacts>> {
     let calendar =
         Calendar::from_str(ics).map_err(|e| anyhow::anyhow!("ics: parse failed: {e}"))?;
+
+    // Only a REQUEST is an invitation. Check this before any DTSTART/DTEND
+    // validation: a malformed PUBLISH/REPLY is not a broken invite, it is
+    // simply not something krantz acts on.
+    if calendar
+        .property_value("METHOD")
+        .is_none_or(|method| !method.eq_ignore_ascii_case("REQUEST"))
+    {
+        return Ok(None);
+    }
 
     let Some(event) = calendar
         .components
@@ -55,13 +65,6 @@ pub fn parse_invite(ics: &str) -> anyhow::Result<Option<EventFacts>> {
         Some(dtend) => Some(render_date_time(dtend, "DTEND", &zones)?),
         None => None,
     };
-
-    if calendar
-        .property_value("METHOD")
-        .is_none_or(|method| !method.eq_ignore_ascii_case("REQUEST"))
-    {
-        return Ok(None);
-    }
 
     Ok(Some(EventFacts {
         summary: event.get_summary().unwrap_or_default().to_string(),
@@ -277,8 +280,17 @@ mod tests {
 
     #[test]
     fn naive_ics_start_is_rejected() {
-        let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:x\nDTSTART:20261202T100000\nEND:VEVENT\nEND:VCALENDAR";
+        let ics = "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nSUMMARY:x\nDTSTART:20261202T100000\nEND:VEVENT\nEND:VCALENDAR";
         assert!(parse_invite(ics).is_err());
+    }
+
+    #[test]
+    fn malformed_non_request_is_not_an_invite() {
+        // METHOD is checked first: a PUBLISH with a floating DTSTART is not
+        // a broken invitation, it is simply not an invitation.
+        let ics = "BEGIN:VCALENDAR\nMETHOD:PUBLISH\nBEGIN:VEVENT\nSUMMARY:x\n\
+                   DTSTART:20261202T100000\nEND:VEVENT\nEND:VCALENDAR";
+        assert_eq!(parse_invite(ics).unwrap(), None);
     }
 
     // --- supplementary tests (beyond the brief) ---

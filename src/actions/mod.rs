@@ -66,6 +66,10 @@ pub struct ActionCtx<'a> {
     /// The extracted message body; handed to `command.<name>` actions whose
     /// config sets `send_body = true` (the executor enforces the flag).
     pub body: Option<&'a str>,
+    /// True when this execution is a human approval of a queued item:
+    /// calendar conflicts may then be created explicitly (exact-UID dedupe
+    /// still applies).
+    pub approved: bool,
 }
 
 /// The notification body: `From — Subject` (spec §10).
@@ -93,7 +97,15 @@ pub fn execute_action(action: &Action, msg: &MessageRef, ctx: &mut ActionCtx) ->
                     reason: "no [calendar.NAME] table configured".into(),
                 });
             };
-            calendar::execute_calendar(action, msg, ctx.facts, &mut **cal, ctx.cfg, ctx.now)
+            calendar::execute_calendar(
+                action,
+                msg,
+                ctx.facts,
+                &mut **cal,
+                ctx.cfg,
+                ctx.now,
+                ctx.approved,
+            )
         }
         Action::Notify { urgency } => {
             let title = ctx
@@ -227,6 +239,14 @@ mod tests {
         fn contains(&mut self, folder: &str, message_id: &str) -> Result<bool> {
             self.calls.push(format!("contains {folder} {message_id}"));
             Ok(false)
+        }
+        fn find_uid_by_message_id(
+            &mut self,
+            folder: &str,
+            message_id: &str,
+        ) -> Result<Option<u32>> {
+            self.calls.push(format!("find {folder} {message_id}"));
+            Ok(Some(4711))
         }
         fn caps(&self) -> Capabilities {
             Capabilities {
@@ -392,6 +412,7 @@ send_body = false
             confidence: 0.9,
             facts,
             body: Some("Please pay."),
+            approved: false,
         }
     }
 
@@ -414,7 +435,12 @@ send_body = false
         )
         .unwrap();
         assert!(matches!(outcome, Outcome::Done { undo: Some(_), .. }));
-        assert_eq!(mail.calls, vec!["move 4711 -> Receipts"]);
+        assert_eq!(mail.calls[0], "select INBOX");
+        assert!(
+            mail.calls.iter().any(|c| c == "move 4711 -> Receipts"),
+            "calls: {:?}",
+            mail.calls
+        );
         assert!(cal.created.is_empty());
         assert!(note.notes.is_empty());
     }

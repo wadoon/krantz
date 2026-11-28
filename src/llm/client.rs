@@ -48,9 +48,14 @@ pub trait Classifier {
     fn caps(&self) -> Option<ResponseFormat> {
         None
     }
+    /// Whether the cache changed since the last successful save.
+    fn cache_changed(&self) -> bool {
+        false
+    }
     /// Persist the classification cache to `path` (the runtime does this
-    /// after every poll cycle). Fakes and cache-less classifiers are no-ops.
-    fn save_cache(&self, _path: &Path) -> anyhow::Result<()> {
+    /// after a poll that changed it). Fakes and cache-less classifiers are
+    /// no-ops.
+    fn save_cache(&mut self, _path: &Path) -> anyhow::Result<()> {
         Ok(())
     }
 }
@@ -69,6 +74,8 @@ pub struct LlmClient {
     /// Bearer token from `cfg.api_key_env`, `None` when the variable is
     /// unset or empty. Never logged.
     api_key: Option<String>,
+    /// Whether a classification was inserted since the last `save_cache`.
+    cache_dirty: bool,
 }
 
 /// `Debug` must never leak the API key.
@@ -161,6 +168,7 @@ impl LlmClient {
             cache: Cache::new(CACHE_CAP),
             format: ResponseFormat::JsonSchema,
             api_key,
+            cache_dirty: false,
         })
     }
 
@@ -192,8 +200,15 @@ impl LlmClient {
     }
 
     /// Persist the cache snapshot to `path` (atomic, mode `0600`).
-    pub fn save_cache(&self, path: &Path) -> Result<()> {
-        self.cache.save(path)
+    pub fn save_cache(&mut self, path: &Path) -> Result<()> {
+        self.cache.save(path)?;
+        self.cache_dirty = false;
+        Ok(())
+    }
+
+    /// Whether a classification was cached since the last save.
+    pub fn cache_changed(&self) -> bool {
+        self.cache_dirty
     }
 
     /// One logical call to `model` with the given prompt.
@@ -357,6 +372,7 @@ impl Classifier for LlmClient {
         match self.request(&model, &system, &user) {
             Ok(cls) => {
                 self.cache.put(primary_key, cls.clone());
+                self.cache_dirty = true;
                 Ok(cls)
             }
             Err(RequestError::InvalidOutput(err)) => {
@@ -365,6 +381,7 @@ impl Classifier for LlmClient {
                 match self.request(&model, &system, &repaired) {
                     Ok(cls) => {
                         self.cache.put(primary_key, cls.clone());
+                        self.cache_dirty = true;
                         Ok(cls)
                     }
                     Err(second) => {
@@ -374,6 +391,7 @@ impl Classifier for LlmClient {
                                 Ok(cls) => {
                                     let key = Cache::key(&user, &prompt_version, &fb);
                                     self.cache.put(key, cls.clone());
+                                    self.cache_dirty = true;
                                     return Ok(cls);
                                 }
                                 Err(_) => bail!(
@@ -397,7 +415,11 @@ impl Classifier for LlmClient {
 
     /// The runtime persists the cache through the trait (it holds a
     /// `Box<dyn Classifier>`); delegate to the concrete method.
-    fn save_cache(&self, path: &Path) -> Result<()> {
+    fn cache_changed(&self) -> bool {
+        LlmClient::cache_changed(self)
+    }
+
+    fn save_cache(&mut self, path: &Path) -> Result<()> {
         LlmClient::save_cache(self, path)
     }
 }

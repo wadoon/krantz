@@ -20,6 +20,7 @@ use chrono::{DateTime, Utc};
 use crate::caldav::{CalDavClient, CalendarStore};
 use crate::categories::CategorySet;
 use crate::config::{Config, NotifyBackend};
+use crate::folders;
 use crate::imapx::{ImapSession, MailSource};
 use crate::llm::{Classifier, LlmClient};
 use crate::model::Extracted;
@@ -223,12 +224,13 @@ impl Probes for RealProbes<'_> {
     }
 
     /// Every account: resolve `password_cmd`, connect, `LIST`, and verify
-    /// every watched folder exists (spec §6).
+    /// every watched folder and action/trash destination exists (spec §6).
     fn accounts(&mut self) -> Result<String> {
         let cfg = self.cfg()?;
         if cfg.accounts.is_empty() {
             return Ok("no accounts configured".to_string());
         }
+        let cats = self.cats()?;
         let mut details = Vec::with_capacity(cfg.accounts.len());
         for (name, account) in &cfg.accounts {
             let password = resolve_password(account.password.as_deref(), &account.password_cmd)
@@ -238,15 +240,7 @@ impl Probes for RealProbes<'_> {
             let folders = session
                 .list()
                 .with_context(|| format!("account {name:?}: listing folders"))?;
-            for folder in &account.watch {
-                if !folders.iter().any(|f| f == folder) {
-                    bail!(
-                        "account {name:?}: watched folder {folder:?} does not exist \
-                         (LIST returned {} folder(s))",
-                        folders.len()
-                    );
-                }
-            }
+            verify_account_folders(name, cfg, cats, &folders)?;
             details.push(format!("{name}: {} folder(s)", folders.len()));
         }
         Ok(details.join("; "))
@@ -260,6 +254,7 @@ impl Probes for RealProbes<'_> {
         }
         let (start, end) = today(self.now);
         let mut details = Vec::with_capacity(cfg.calendars.len());
+        let warnings = insecure_calendar_warnings(cfg);
         for (name, calendar) in &cfg.calendars {
             let password = resolve_password(calendar.password.as_deref(), &calendar.password_cmd)
                 .with_context(|| format!("calendar {name:?}: resolving password_cmd"))?;
@@ -270,7 +265,12 @@ impl Probes for RealProbes<'_> {
                 .with_context(|| format!("calendar {name:?}: searching today"))?;
             details.push(format!("{name}: {} event(s) today", events.len()));
         }
-        Ok(details.join("; "))
+        let details = details.join("; ");
+        if warnings.is_empty() {
+            Ok(details)
+        } else {
+            Ok(format!("{}; {details}", warnings.join("; ")))
+        }
     }
 
     /// One minimal classification request: authentication, negotiation, and
@@ -307,6 +307,47 @@ fn check_message() -> Extracted {
         ics: None,
         attachments: Vec::new(),
     }
+}
+
+/// Non-HTTPS calendars accepted via `general.allow_insecure`; `check`
+/// reports them alongside the calendar result.
+fn insecure_calendar_warnings(cfg: &Config) -> Vec<String> {
+    cfg.calendars
+        .iter()
+        .filter(|(_, calendar)| cfg.general.allow_insecure && !calendar.url.starts_with("https://"))
+        .map(|(name, _)| {
+            format!("warning: calendar {name} uses a non-https url (general.allow_insecure = true)")
+        })
+        .collect()
+}
+
+/// Every folder the account needs — watched, trash, and action
+/// destinations — must exist for `check` to pass.
+fn verify_account_folders(
+    name: &str,
+    cfg: &Config,
+    cats: &CategorySet,
+    folders: &[String],
+) -> Result<()> {
+    let missing = folders::missing_folders(cfg, cats, name, folders);
+    if !missing.is_empty() {
+        let list = missing
+            .iter()
+            .map(|m| {
+                format!(
+                    "{:?} ({})",
+                    m.folder,
+                    if m.watched { "watched" } else { "action/trash" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "account {name:?}: missing folder(s) {list} (LIST returned {} folder(s))",
+            folders.len()
+        );
+    }
+    Ok(())
 }
 
 /// The UTC day containing `now`, as a `[start, end)` search window.
@@ -496,4 +537,115 @@ backend = "none"
 
 [limits]
 "#;
+
+    const WITH_ACCOUNT: &str = r#"
+[general]
+timezone = "UTC"
+dry_run = false
+log_level = "info"
+log_message_bodies = false
+
+[llm]
+base_url = "http://127.0.0.1:9/v1"
+model = "test"
+max_input_chars = 1000
+max_response_bytes = 1000
+temperature = 0.0
+fallback_models = []
+send_body = false
+
+[account.work]
+host = "imap.example.org"
+port = 993
+tls = "implicit"
+username = "me@example.org"
+password_cmd = ["true"]
+watch = ["INBOX"]
+trash_folder = "Trash"
+
+[notify]
+backend = "none"
+
+[limits]
+"#;
+
+    fn cats_with_move(folder: &str) -> CategorySet {
+        use crate::categories::Category;
+        use crate::model::Action;
+        CategorySet {
+            version: 1,
+            default_category: "invoice".into(),
+            confidence_threshold: 0.75,
+            model: None,
+            categories: vec![Category {
+                name: "Invoice".into(),
+                slug: "invoice".into(),
+                prose: String::new(),
+                auto: vec![Action::ImapMove {
+                    folder: folder.into(),
+                }],
+                queue: Vec::new(),
+                never: Vec::new(),
+                allow_dangerous_auto: false,
+            }],
+            prompt_version: "test".into(),
+        }
+    }
+
+    #[test]
+    fn account_folders_include_action_destinations() {
+        let cfg = Config::parse(WITH_ACCOUNT).unwrap();
+        let cats = cats_with_move("Missing");
+        let folders = vec!["INBOX".to_string(), "Trash".to_string()];
+        let err = verify_account_folders("work", &cfg, &cats, &folders).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Missing"), "unexpected error: {msg}");
+        assert!(msg.contains("action/trash"), "unexpected error: {msg}");
+
+        let folders = vec![
+            "INBOX".to_string(),
+            "Trash".to_string(),
+            "Missing".to_string(),
+        ];
+        verify_account_folders("work", &cfg, &cats, &folders).unwrap();
+    }
+
+    const INSECURE_CALENDAR: &str = r#"
+[general]
+timezone = "UTC"
+dry_run = false
+log_level = "info"
+log_message_bodies = false
+allow_insecure = true
+
+[llm]
+base_url = "http://127.0.0.1:9/v1"
+model = "test"
+max_input_chars = 1000
+max_response_bytes = 1000
+temperature = 0.0
+fallback_models = []
+send_body = false
+
+[calendar.personal]
+url = "http://127.0.0.1:9/dav/personal/"
+username = "me@example.org"
+password_cmd = ["true"]
+display_name = "Personal"
+search_pad_days = 1
+
+[notify]
+backend = "none"
+
+[limits]
+"#;
+
+    #[test]
+    fn check_reports_insecure_calendar_warnings() {
+        let cfg = Config::parse(INSECURE_CALENDAR).unwrap();
+        let warnings = insecure_calendar_warnings(&cfg);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("personal"), "{warnings:?}");
+        assert!(warnings[0].contains("non-https"), "{warnings:?}");
+    }
 }
