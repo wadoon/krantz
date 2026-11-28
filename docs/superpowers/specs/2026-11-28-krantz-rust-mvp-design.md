@@ -586,7 +586,7 @@ reporting the event count.
     "actions_this_hour": 3,
     "paused_until": null
   },
-  "llm_caps": { "response_format": "json_object" }
+  "llm_caps": "json_object"
 }
 ```
 
