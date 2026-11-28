@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Rust edition 2024, `rust-version = "1.99"`. `Cargo.lock` is committed.
-- Exactly one process and one thread. No `tokio`, `async-std`, `std::thread`, or channels in `[dependencies]`. (`tokio` may appear under `[dev-dependencies]` only, for `wiremock`.) Network calls are blocking with hard timeouts.
+- Exactly one process and one thread. No `tokio`, `async-std`, `std::thread`, or channels in `[dependencies]`. (`tokio` may appear under `[dev-dependencies]` only, for `wiremock`.) Network calls are blocking with hard timeouts. Exception: the external command action may use short-lived threads only to drain the child's stdin/stdout/stderr; they must end with the child.
 - No database. Mutable state is `state.json`, written temp→fsync→rename→fsync(dir). Queue items are files under `pending/`, `decisions/`, `control/`, `failed/`.
 - No shell anywhere. External programs run via `Command::new(program).args(argv)`; command actions receive JSON on stdin.
 - Secrets only via `password_cmd`. Directories are `0700`, files `0600`.

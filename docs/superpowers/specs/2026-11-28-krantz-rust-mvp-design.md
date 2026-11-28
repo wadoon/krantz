@@ -42,7 +42,10 @@ user-defined commands.
   file for its lifetime; a second instance exits with a clear error, and stale
   PID files are harmless.
 - The process runs a single-threaded loop. No `tokio`, no `std::thread`, no
-  channels, no rayon.
+  channels, no rayon. One documented exception: the external command action may
+  spawn short-lived threads solely to drain a child process's stdout/stderr and
+  stdin concurrently; that is subprocess I/O, not daemon concurrency, and the
+  threads end with the child.
 - All mutable in-memory state is owned by the loop. No mutex is needed because
   there is no concurrency inside the process.
 - Only the daemon writes `state.json`. The CLI mutates through immutable
