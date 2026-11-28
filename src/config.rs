@@ -28,7 +28,8 @@ pub enum TlsMode {
     Implicit,
     /// `tls = "starttls"`: plaintext connection upgraded with STARTTLS.
     Starttls,
-    /// `tls = "none"`: no encryption; only with `general.allow_insecure`.
+    /// `tls = "none"`: no encryption — rejected at validation; this build
+    /// supports only implicit TLS or STARTTLS.
     None,
 }
 
@@ -299,13 +300,10 @@ impl Config {
             }
         }
         if account.tls == TlsMode::None {
-            if self.general.allow_insecure {
-                log::warn!(
-                    "account {name}: tls = \"none\" allows unencrypted IMAP (general.allow_insecure = true)"
-                );
-            } else {
-                bail!("account {name}: tls = \"none\" requires general.allow_insecure = true");
-            }
+            bail!(
+                "account {name}: tls = \"none\" (plaintext IMAP) is not supported in this \
+                 build; use tls = \"implicit\" or tls = \"starttls\""
+            );
         }
         Ok(())
     }
@@ -478,19 +476,22 @@ mod tests {
     }
 
     #[test]
-    fn rejects_tls_none_without_optin() {
+    fn rejects_tls_none_plaintext_is_not_supported() {
+        // Plaintext IMAP is rejected outright ...
         let toml = full_toml().replace("tls = \"implicit\"", "tls = \"none\"");
         let err = parse_error(&toml);
-        assert!(err.contains("allow_insecure"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn allows_tls_none_with_optin() {
+        assert!(err.contains("not supported"), "unexpected error: {err}");
+        assert!(
+            err.contains("starttls"),
+            "error must name the supported modes: {err}"
+        );
+        // ... and `general.allow_insecure` does not change that (it only
+        // affects CalDAV URLs).
         let toml = full_toml()
             .replace("[general]\n", "[general]\nallow_insecure = true\n")
             .replace("tls = \"implicit\"", "tls = \"none\"");
-        let c = Config::parse(&toml).unwrap();
-        assert_eq!(c.accounts["work"].tls, TlsMode::None);
+        let err = parse_error(&toml);
+        assert!(err.contains("not supported"), "unexpected error: {err}");
     }
 
     #[test]

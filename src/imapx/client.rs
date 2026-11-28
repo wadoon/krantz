@@ -154,6 +154,8 @@ impl MailSource for ImapSession {
             .session
             .select(folder)
             .with_context(|| format!("selecting mailbox {folder:?}"))?;
+        // RFC 3501 §6.3.1: the SELECT response MUST include UIDVALIDITY
+        // when UIDs are supported — error, do not default to 0.
         let uidvalidity = mailbox
             .uid_validity
             .ok_or_else(|| anyhow!("mailbox {folder:?} did not report UIDVALIDITY"))?;

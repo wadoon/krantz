@@ -9,7 +9,8 @@
 //!    confidence below threshold → the `default_category`, with everything
 //!    except `notify` forced to `Queue`;
 //! 2. `never` actions are skipped (the caller audits them);
-//! 3. dangerous actions in `auto` are queued, unconditionally;
+//! 3. dangerous actions in `auto` are queued unless the category opts in
+//!    with `allow_dangerous_auto` (spec §7 hard floor, re-checked per §9);
 //! 4. paused / hourly budget exhausted / burst tripped → every non-notify
 //!    `auto` action is queued;
 //! 5. otherwise `auto`.
@@ -57,11 +58,13 @@ pub fn resolve(cats: &CategorySet, cls: &Classification, ctx: &PolicyCtx) -> Vec
 
     let mut plan = Vec::with_capacity(category.auto.len() + category.queue.len());
     for action in &category.auto {
-        // The hard floor is re-checked here, unconditionally (spec §9 step 4):
-        // even a category the parser allowed to keep a dangerous action in
-        // `auto` (via `allow_dangerous_auto`) gets it queued. Gating (forced
-        // queue, paused, budget, burst) queues every non-notify action.
-        let mode = if action.is_dangerous() || (gated && !matches!(action, Action::Notify { .. })) {
+        // Dangerous actions in `auto` are queued unless the category opts
+        // in with `allow_dangerous_auto` (spec §7 hard floor, re-checked per
+        // spec §9 step 4). Gating (forced queue, paused, budget, burst)
+        // queues every non-notify action.
+        let mode = if (action.is_dangerous() && !category.allow_dangerous_auto)
+            || (gated && !matches!(action, Action::Notify { .. }))
+        {
             Mode::Queue
         } else {
             Mode::Auto
@@ -316,7 +319,7 @@ Fallback.
     }
 
     #[test]
-    fn dangerous_auto_is_queued_even_if_parser_allowed_it() {
+    fn dangerous_auto_stays_auto_when_opted_in() {
         let cats = manual_set(
             &[Action::Notify {
                 urgency: Urgency::Normal,
@@ -330,6 +333,41 @@ Fallback.
                     },
                 ],
                 true,
+            )],
+        );
+        let plan = resolve(&cats, &cls("trash-bin", 0.9), &ctx());
+        assert_eq!(
+            plan,
+            vec![
+                PlanItem {
+                    action: Action::ImapTrash,
+                    mode: Mode::Auto,
+                },
+                PlanItem {
+                    action: Action::Notify {
+                        urgency: Urgency::Normal
+                    },
+                    mode: Mode::Auto,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn dangerous_auto_is_queued_by_default() {
+        let cats = manual_set(
+            &[Action::Notify {
+                urgency: Urgency::Normal,
+            }],
+            &[category(
+                "trash-bin",
+                vec![
+                    Action::ImapTrash,
+                    Action::Notify {
+                        urgency: Urgency::Normal,
+                    },
+                ],
+                false,
             )],
         );
         let plan = resolve(&cats, &cls("trash-bin", 0.9), &ctx());
