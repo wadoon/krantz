@@ -168,6 +168,14 @@ impl Notifier for NullNotifier {
     }
 }
 
+/// `Box` is transparent to `Notifier`: a boxed backend (and therefore
+/// `Service<Box<dyn Notifier>>`, which the runtime holds) is a backend.
+impl<T: Notifier + ?Sized> Notifier for Box<T> {
+    fn notify(&mut self, n: &Notification) -> Result<()> {
+        (**self).notify(n)
+    }
+}
+
 /// The fixed size of the rate window in seconds.
 const RATE_WINDOW_SECONDS: i64 = 60;
 /// The fixed size of the duplicate/burst window in seconds.

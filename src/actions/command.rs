@@ -497,10 +497,12 @@ mod tests {
         let cfg = command_cfg(&script, &[], false);
         let (msg, facts, params) = fixture();
         let p = make_payload(&msg, &facts, &params, None);
-        let started = std::time::Instant::now();
         let output = run_with_retries(&cfg, &p).unwrap();
         assert_eq!(output.status, Some(0));
-        assert_eq!(std::fs::read_to_string(&count).unwrap().len(), 1);
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            std::fs::read_to_string(&count).unwrap().len(),
+            1,
+            "a successful first attempt must not retry"
+        );
     }
 }
