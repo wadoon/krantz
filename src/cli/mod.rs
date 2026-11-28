@@ -1,13 +1,17 @@
 //! clap surface: all subcommands are declared up front; tasks add behavior.
 
 mod check;
+mod classify;
 mod inspect;
 mod mutate;
 mod setup;
 
+use std::path::PathBuf;
+
 use clap::{Args, Parser, Subcommand};
 
 pub use check::check;
+pub use classify::classify;
 pub use inspect::{review, status, why};
 pub use mutate::{approve, clean, pause, reject, resume, undo};
 pub use setup::init;
@@ -44,7 +48,7 @@ pub enum Cmd {
     /// Undo a previously executed action
     Undo(UndoArgs),
     /// Classify a single .eml file without a daemon
-    Classify,
+    Classify(ClassifyArgs),
     /// Verify IMAP, CalDAV, LLM, and category configuration
     Check,
     /// Delete stale state files
@@ -82,6 +86,16 @@ pub struct RejectArgs {
 pub struct UndoArgs {
     /// The undo entry id (from `krantz status` or the audit log)
     pub id: String,
+}
+
+#[derive(Args)]
+pub struct ClassifyArgs {
+    /// The message file to classify
+    #[arg(long)]
+    pub eml: PathBuf,
+    /// Print the classification and plan as JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args)]

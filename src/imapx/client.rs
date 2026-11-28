@@ -13,7 +13,8 @@
 //! The password is only ever sent to the server inside the `LOGIN` command;
 //! it never appears in any log line or error message.
 
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use native_tls::TlsStream;
@@ -22,9 +23,14 @@ use crate::config::{AccountConfig, TlsMode};
 use crate::imapx::MailSource;
 use crate::imapx::caps::Capabilities;
 
-/// The session type shared by both TLS modes: `imap::connect` (implicit TLS)
-/// and `imap::connect_starttls` both produce this concrete type.
+/// The session type shared by both TLS modes; both paths end in a native-tls
+/// stream over the same TCP type.
 type TlsSession = imap::Session<TlsStream<TcpStream>>;
+
+/// Bound on one TCP address attempt (implicit TLS).
+const IMAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound on every read/write on the IMAP stream.
+const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// One blocking IMAP connection with its capabilities cached at connect.
 pub struct ImapSession {
@@ -48,6 +54,12 @@ impl std::fmt::Debug for ImapSession {
 
 impl ImapSession {
     /// Connect, log in, and cache `CAPABILITY` (brief task 12).
+    ///
+    /// Implicit TLS resolves the address and bounds both the TCP connect and
+    /// every subsequent read/write, so a black-holed host cannot stall the
+    /// single-threaded loop forever. STARTTLS still uses
+    /// `imap::connect_starttls`, whose TCP connect is **not** bounded by this
+    /// crate; prefer implicit TLS for a hard timeout guarantee.
     pub fn connect(acct: &AccountConfig, password: &str) -> Result<Self> {
         if acct.tls == TlsMode::None {
             bail!(
@@ -60,12 +72,21 @@ impl ImapSession {
             .context("building the TLS connector")?;
         let client = match acct.tls {
             TlsMode::Implicit => {
-                imap::connect((acct.host.as_str(), acct.port), acct.host.as_str(), &tls)
-                    .with_context(|| {
-                        format!("connecting to {}:{} (implicit TLS)", acct.host, acct.port)
-                    })?
+                let tcp = connect_transport(acct)?;
+                let tls_stream = tls
+                    .connect(&acct.host, tcp)
+                    .with_context(|| format!("TLS handshake with {}:{}", acct.host, acct.port))?;
+                let mut client = imap::Client::new(tls_stream);
+                client
+                    .read_greeting()
+                    .context("reading the IMAP server greeting")?;
+                client
             }
             TlsMode::Starttls => {
+                // LIMITATION: the crate helper performs its own unbounded TCP
+                // connect (its greeting read also uses the socket's default
+                // timeout, which this layer cannot set before the helper
+                // returns). Use implicit TLS when a hard bound is required.
                 imap::connect_starttls((acct.host.as_str(), acct.port), acct.host.as_str(), &tls)
                     .with_context(|| {
                         format!("connecting to {}:{} (STARTTLS)", acct.host, acct.port)
@@ -94,6 +115,38 @@ impl ImapSession {
             caps,
             selected: None,
         })
+    }
+}
+
+/// Resolve `host:port` and open a TCP connection with bounded connect and
+/// I/O timeouts. Every resolved address is tried; the last error is returned.
+fn connect_transport(acct: &AccountConfig) -> Result<TcpStream> {
+    let addrs = (acct.host.as_str(), acct.port)
+        .to_socket_addrs()
+        .with_context(|| format!("resolving {}:{}", acct.host, acct.port))?;
+    let mut last_error = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, IMAP_CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                stream
+                    .set_read_timeout(Some(IMAP_IO_TIMEOUT))
+                    .with_context(|| format!("setting the read timeout on {addr}"))?;
+                stream
+                    .set_write_timeout(Some(IMAP_IO_TIMEOUT))
+                    .with_context(|| format!("setting the write timeout on {addr}"))?;
+                return Ok(stream);
+            }
+            Err(err) => last_error = Some(err),
+        }
+    }
+    match last_error {
+        Some(err) => Err(err).with_context(|| {
+            format!(
+                "connecting to {}:{} within {:?}",
+                acct.host, acct.port, IMAP_CONNECT_TIMEOUT
+            )
+        }),
+        None => bail!("{}:{} resolved to no addresses", acct.host, acct.port),
     }
 }
 
@@ -425,6 +478,14 @@ mod tests {
         set.insert(7);
         set.insert(120);
         assert_eq!(sorted(set), vec![7, 30, 120]);
+    }
+
+    #[test]
+    fn imap_timeouts_are_bounded() {
+        assert_eq!(IMAP_CONNECT_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(IMAP_IO_TIMEOUT, Duration::from_secs(60));
+        assert!(IMAP_CONNECT_TIMEOUT > Duration::ZERO);
+        assert!(IMAP_IO_TIMEOUT > Duration::ZERO);
     }
 
     #[test]

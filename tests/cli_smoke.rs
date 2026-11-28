@@ -42,3 +42,24 @@ fn check_without_a_config_fails_on_the_first_check() {
         "nothing may pass after a failure: {stdout}"
     );
 }
+
+#[test]
+fn classify_accepts_eml_and_reports_a_missing_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let eml = tmp.path().join("message.eml");
+    std::fs::write(&eml, "From: a@b\r\nSubject: x\r\n\r\nbody\r\n").unwrap();
+    let out = run(
+        tmp.path(),
+        &["classify", "--eml", eml.to_str().unwrap(), "--json"],
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("loading configuration"),
+        "clap must accept --eml and reach config loading: {stderr}"
+    );
+    assert!(
+        !stderr.contains("unexpected argument"),
+        "the CLI must accept --eml: {stderr}"
+    );
+}

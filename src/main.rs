@@ -1,14 +1,19 @@
 //! Krantz binary: one process, one thread.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::Parser;
 use krantz::cli::{
-    Cli, Cmd, approve, check, clean, init, pause, reject, resume, review, status, undo, why,
+    Cli, Cmd, approve, check, classify, clean, init, pause, reject, resume, review, status, undo,
+    why,
 };
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    env_logger::init();
+    // `run` initializes logging from the loaded config; every other verb
+    // uses the safe default so warnings/errors are visible.
+    if !matches!(&cli.cmd, Cmd::Run) {
+        krantz::logging::init("warn");
+    }
     dispatch(cli.cmd)
 }
 
@@ -25,12 +30,8 @@ fn dispatch(cmd: Cmd) -> Result<()> {
         Cmd::Approve(args) => approve(&paths, &args.id),
         Cmd::Reject(args) => reject(&paths, &args.id),
         Cmd::Undo(args) => undo(&paths, &args.id),
-        Cmd::Classify => not_implemented("classify"),
+        Cmd::Classify(args) => classify(&paths, &args.eml, args.json),
         Cmd::Check => check(&paths),
         Cmd::Clean(args) => clean(&paths, &args.older_than),
     }
-}
-
-fn not_implemented(name: &str) -> Result<()> {
-    bail!("{name} is not implemented yet");
 }

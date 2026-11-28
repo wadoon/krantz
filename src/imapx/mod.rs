@@ -55,9 +55,9 @@ pub trait MailSource {
     /// the target folder, restores the previous selection).
     fn contains(&mut self, folder: &str, message_id: &str) -> anyhow::Result<bool>;
 
-    /// The first UID in `folder` whose `Message-ID` header matches
-    /// (`UID SEARCH HEADER Message-ID`); selects the folder and restores the
-    /// previous selection.
+    /// The newest (highest) UID in `folder` whose `Message-ID` header
+    /// matches (`UID SEARCH HEADER Message-ID`); selects the folder and
+    /// restores the previous selection.
     fn find_uid_by_message_id(
         &mut self,
         folder: &str,

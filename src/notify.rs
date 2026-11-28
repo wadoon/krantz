@@ -14,10 +14,12 @@
 use std::io::Write;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 
+use crate::child;
 use crate::model::Urgency;
 
 /// The text of one notification.
@@ -67,20 +69,15 @@ fn urgency_flag(u: &Urgency) -> &'static str {
     }
 }
 
-/// The environment a user-configured program may see: `PATH`, `HOME`, `LANG`,
-/// and every `KRANTZ_*` variable (spec §10: no shell, scrubbed env).
-fn scrubbed_env() -> Vec<(String, String)> {
-    std::env::vars()
-        .filter(|(key, _)| {
-            key == "PATH" || key == "HOME" || key == "LANG" || key.starts_with("KRANTZ_")
-        })
-        .collect()
-}
-
 /// `notify-send` is unusable and the condition was logged already.
 static DESKTOP_MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
 /// The configured notify command is unusable and the condition was logged.
 static COMMAND_MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// A notification script must finish within this bound.
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
+/// `try_wait` polling interval while a notification script runs.
+const NOTIFY_POLL: Duration = Duration::from_millis(25);
 
 impl Notifier for DesktopNotifier {
     fn notify(&mut self, n: &Notification) -> Result<()> {
@@ -114,8 +111,9 @@ impl Notifier for DesktopNotifier {
     }
 }
 
-impl Notifier for CommandNotifier {
-    fn notify(&mut self, n: &Notification) -> Result<()> {
+impl CommandNotifier {
+    /// Deliver one notification, giving the script at most `timeout` to exit.
+    fn notify_with_timeout(&mut self, n: &Notification, timeout: Duration) -> Result<()> {
         let json = serde_json::json!({
             "title": n.title,
             "body": n.body,
@@ -127,7 +125,12 @@ impl Notifier for CommandNotifier {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .env_clear();
-        for (key, value) in scrubbed_env() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        for (key, value) in child::scrubbed_env() {
             cmd.env(key, value);
         }
         let mut child = match cmd.spawn() {
@@ -151,14 +154,37 @@ impl Notifier for CommandNotifier {
                 return Ok(());
             }
         }
-        match child.wait() {
-            Ok(status) if !status.success() => {
-                log::warn!("notify command {} exited with {status}", self.path)
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if !status.success() => {
+                    log::warn!("notify command {} exited with {status}", self.path);
+                    return Ok(());
+                }
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) if started.elapsed() >= timeout => {
+                    child::kill_process_group(&mut child);
+                    let _ = child.wait();
+                    log::warn!(
+                        "notify command {} timed out after {:?} and was killed",
+                        self.path,
+                        timeout
+                    );
+                    return Ok(());
+                }
+                Ok(None) => std::thread::sleep(NOTIFY_POLL),
+                Err(err) => {
+                    log::warn!("waiting on notify command {}: {err}", self.path);
+                    return Ok(());
+                }
             }
-            Ok(_) => {}
-            Err(err) => log::warn!("waiting on notify command {}: {err}", self.path),
         }
-        Ok(())
+    }
+}
+
+impl Notifier for CommandNotifier {
+    fn notify(&mut self, n: &Notification) -> Result<()> {
+        self.notify_with_timeout(n, NOTIFY_TIMEOUT)
     }
 }
 
@@ -421,6 +447,30 @@ mod tests {
         assert_eq!(v["title"], "Invoice");
         assert_eq!(v["body"], "Acme — payment due");
         assert_eq!(v["urgency"], "critical");
+    }
+
+    #[test]
+    fn hanging_notify_command_is_killed_at_the_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("hang.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&script).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&script, p).unwrap();
+        }
+        let mut notifier = CommandNotifier::new(script.to_string_lossy().into_owned());
+        let started = std::time::Instant::now();
+        notifier
+            .notify_with_timeout(&note("t", "b"), std::time::Duration::from_millis(100))
+            .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the hanging notifier was not killed: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

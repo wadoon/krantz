@@ -1,15 +1,28 @@
 //! Secret resolution utilities.
 
 use anyhow::{Result, anyhow, bail};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::child;
+
+/// A password command must finish within this bound.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// `try_wait` polling interval while a password command runs.
+const RESOLVE_POLL: Duration = Duration::from_millis(25);
 
 /// Runs the given command (without a shell) and returns its trimmed stdout.
 ///
 /// `cmd` – slice where the first element is the program and the rest are arguments.
 /// Returns an error if the command exits with a non‑zero status, its output is empty,
-/// or any I/O/UTF‑8 error occurs. The output is trimmed of trailing CR and LF characters.
+/// times out, or any I/O/UTF‑8 error occurs. The output is trimmed of trailing CR and LF characters.
 #[allow(dead_code)]
 pub fn resolve(cmd: &[String]) -> Result<String> {
+    resolve_with_timeout(cmd, RESOLVE_TIMEOUT)
+}
+
+/// [`resolve`] with an explicit bound (tests use a short one).
+fn resolve_with_timeout(cmd: &[String], timeout: Duration) -> Result<String> {
     if cmd.is_empty() {
         bail!("command slice is empty");
     }
@@ -17,9 +30,34 @@ pub fn resolve(cmd: &[String]) -> Result<String> {
     if cmd.len() > 1 {
         command.args(&cmd[1..]);
     }
-    let output = command
-        .output()
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .spawn()
         .map_err(|e| anyhow!("failed to run {}: {}", cmd[0], e))?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() >= timeout => {
+                child::kill_process_group(&mut child);
+                let _ = child.wait();
+                bail!("command timed out after {timeout:?}");
+            }
+            Ok(None) => std::thread::sleep(RESOLVE_POLL),
+            Err(err) => return Err(anyhow!("failed to wait for {}: {}", cmd[0], err)),
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| anyhow!("failed to read output of {}: {}", cmd[0], e))?;
     if !output.status.success() {
         bail!("command exited with non‑zero status");
     }
@@ -34,7 +72,7 @@ pub fn resolve(cmd: &[String]) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve;
+    use super::{resolve, resolve_with_timeout};
     #[test]
     fn returns_trimmed_stdout() {
         let cmd = vec!["printf".to_string(), "hunter2\n".to_string()];
@@ -66,5 +104,18 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("nonexistent_program"));
         assert!(!msg.contains("super-secret-arg"));
+    }
+
+    #[test]
+    fn hanging_password_command_is_killed_at_the_timeout() {
+        let cmd = vec!["sleep".to_string(), "30".to_string()];
+        let started = std::time::Instant::now();
+        let err = resolve_with_timeout(&cmd, std::time::Duration::from_millis(100)).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the hanging password command was not killed: {:?}",
+            started.elapsed()
+        );
     }
 }

@@ -20,6 +20,7 @@ use chrono::{DateTime, Utc};
 use crate::caldav::{CalDavClient, CalendarStore};
 use crate::categories::CategorySet;
 use crate::config::{Config, NotifyBackend};
+use crate::folders;
 use crate::imapx::{ImapSession, MailSource};
 use crate::llm::{Classifier, LlmClient};
 use crate::model::Extracted;
@@ -223,12 +224,13 @@ impl Probes for RealProbes<'_> {
     }
 
     /// Every account: resolve `password_cmd`, connect, `LIST`, and verify
-    /// every watched folder exists (spec §6).
+    /// every watched folder and action/trash destination exists (spec §6).
     fn accounts(&mut self) -> Result<String> {
         let cfg = self.cfg()?;
         if cfg.accounts.is_empty() {
             return Ok("no accounts configured".to_string());
         }
+        let cats = self.cats()?;
         let mut details = Vec::with_capacity(cfg.accounts.len());
         for (name, account) in &cfg.accounts {
             let password = resolve_password(account.password.as_deref(), &account.password_cmd)
@@ -238,15 +240,7 @@ impl Probes for RealProbes<'_> {
             let folders = session
                 .list()
                 .with_context(|| format!("account {name:?}: listing folders"))?;
-            for folder in &account.watch {
-                if !folders.iter().any(|f| f == folder) {
-                    bail!(
-                        "account {name:?}: watched folder {folder:?} does not exist \
-                         (LIST returned {} folder(s))",
-                        folders.len()
-                    );
-                }
-            }
+            verify_account_folders(name, cfg, cats, &folders)?;
             details.push(format!("{name}: {} folder(s)", folders.len()));
         }
         Ok(details.join("; "))
@@ -307,6 +301,35 @@ fn check_message() -> Extracted {
         ics: None,
         attachments: Vec::new(),
     }
+}
+
+/// Every folder the account needs — watched, trash, and action
+/// destinations — must exist for `check` to pass.
+fn verify_account_folders(
+    name: &str,
+    cfg: &Config,
+    cats: &CategorySet,
+    folders: &[String],
+) -> Result<()> {
+    let missing = folders::missing_folders(cfg, cats, name, folders);
+    if !missing.is_empty() {
+        let list = missing
+            .iter()
+            .map(|m| {
+                format!(
+                    "{:?} ({})",
+                    m.folder,
+                    if m.watched { "watched" } else { "action/trash" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "account {name:?}: missing folder(s) {list} (LIST returned {} folder(s))",
+            folders.len()
+        );
+    }
+    Ok(())
 }
 
 /// The UTC day containing `now`, as a `[start, end)` search window.
@@ -496,4 +519,76 @@ backend = "none"
 
 [limits]
 "#;
+
+    const WITH_ACCOUNT: &str = r#"
+[general]
+timezone = "UTC"
+dry_run = false
+log_level = "info"
+log_message_bodies = false
+
+[llm]
+base_url = "http://127.0.0.1:9/v1"
+model = "test"
+max_input_chars = 1000
+max_response_bytes = 1000
+temperature = 0.0
+fallback_models = []
+send_body = false
+
+[account.work]
+host = "imap.example.org"
+port = 993
+tls = "implicit"
+username = "me@example.org"
+password_cmd = ["true"]
+watch = ["INBOX"]
+trash_folder = "Trash"
+
+[notify]
+backend = "none"
+
+[limits]
+"#;
+
+    fn cats_with_move(folder: &str) -> CategorySet {
+        use crate::categories::Category;
+        use crate::model::Action;
+        CategorySet {
+            version: 1,
+            default_category: "invoice".into(),
+            confidence_threshold: 0.75,
+            model: None,
+            categories: vec![Category {
+                name: "Invoice".into(),
+                slug: "invoice".into(),
+                prose: String::new(),
+                auto: vec![Action::ImapMove {
+                    folder: folder.into(),
+                }],
+                queue: Vec::new(),
+                never: Vec::new(),
+                allow_dangerous_auto: false,
+            }],
+            prompt_version: "test".into(),
+        }
+    }
+
+    #[test]
+    fn account_folders_include_action_destinations() {
+        let cfg = Config::parse(WITH_ACCOUNT).unwrap();
+        let cats = cats_with_move("Missing");
+        let folders = vec!["INBOX".to_string(), "Trash".to_string()];
+        let err = verify_account_folders("work", &cfg, &cats, &folders).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Missing"), "unexpected error: {msg}");
+        assert!(msg.contains("action/trash"), "unexpected error: {msg}");
+
+        let folders = vec![
+            "INBOX".to_string(),
+            "Trash".to_string(),
+            "Missing".to_string(),
+        ];
+        verify_account_folders("work", &cfg, &cats, &folders).unwrap();
+    }
 }

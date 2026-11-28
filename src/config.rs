@@ -234,7 +234,7 @@ impl Config {
     ///
     /// `parse` is the testable entry point; `load` is for callers.
     pub fn parse(s: &str) -> Result<Config> {
-        let mut config: Config = toml::from_str(s).context("parsing configuration as TOML")?;
+        let mut config: Config = toml::from_str(s).map_err(|err| toml_error(s, &err))?;
         config.clamp_poll_interval();
         config.validate().context("validating configuration")?;
         Ok(config)
@@ -280,6 +280,10 @@ impl Config {
                 MIN_POLL_INTERVAL_SECONDS,
                 MAX_POLL_INTERVAL_SECONDS
             );
+        }
+        match self.general.log_level.as_str() {
+            "debug" | "info" | "warn" | "error" => {}
+            other => bail!("general.log_level {other:?} is not one of debug, info, warn, error"),
         }
         Ok(())
     }
@@ -340,10 +344,53 @@ impl Config {
     }
 }
 
+/// A TOML error with line/column and no source snippet.
+///
+/// `toml::de::Error`'s Display includes the offending source line, which
+/// can be `password = "..."`. The structured `message()` plus `span()` gives
+/// the same position information without echoing the source.
+fn toml_error(input: &str, err: &toml::de::Error) -> anyhow::Error {
+    let message = redact_sensitive_lines(err.message());
+    match err.span() {
+        Some(span) => {
+            let upto = input.get(..span.start.min(input.len())).unwrap_or(input);
+            let line = upto.matches('\n').count() + 1;
+            let column = upto
+                .rsplit('\n')
+                .next()
+                .map(|s| s.chars().count() + 1)
+                .unwrap_or(1);
+            anyhow::anyhow!(
+                "parsing configuration as TOML at line {line}, column {column}: {message}"
+            )
+        }
+        None => anyhow::anyhow!("parsing configuration as TOML: {message}"),
+    }
+}
+
+/// Defense in depth: even if a parser message carries a source line, hide
+/// lines naming a credential.
+fn redact_sensitive_lines(message: &str) -> String {
+    message
+        .lines()
+        .map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if ["password", "api_key", "token", "secret"]
+                .iter()
+                .any(|needle| lower.contains(needle))
+            {
+                "<redacted>"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn default_poll_interval_seconds() -> u64 {
     60
 }
-
 fn default_trash_folder() -> String {
     "Trash".into()
 }
@@ -432,6 +479,27 @@ mod tests {
         );
         let err = parse_error(&toml);
         assert!(err.contains("password"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn malformed_password_line_does_not_leak_the_secret() {
+        // The TOML parser's Display would echo this unterminated line; the
+        // mapped error must not.
+        let toml =
+            full_toml().replace("[account.work]\n", "[account.work]\npassword = \"hunter2\n");
+        let err = parse_error(&toml);
+        assert!(
+            !err.contains("hunter2"),
+            "secret leaked into TOML error: {err}"
+        );
+        assert!(err.contains("line "), "no position in error: {err}");
+    }
+
+    #[test]
+    fn rejects_unknown_log_level() {
+        let toml = full_toml().replace("log_level = \"info\"", "log_level = \"verbose\"");
+        let err = parse_error(&toml);
+        assert!(err.contains("log_level"), "unexpected error: {err}");
     }
 
     // --- supplementary coverage for the spec §6 rules the five brief tests

@@ -41,7 +41,8 @@ use crate::actions::{self, ActionCtx, Outcome, execute_action};
 use crate::audit::{Audit, message_id_hash};
 use crate::caldav::{CalDavClient, CalendarStore, vevent};
 use crate::categories::CategorySet;
-use crate::config::{AccountConfig, Config, NotifyBackend};
+use crate::config::{Config, NotifyBackend};
+use crate::folders;
 use crate::imapx::{ImapSession, MailSource};
 use crate::llm::{Classifier, LlmClient};
 use crate::model::{Action, Facts, MessageRef, Mode, PlanItem};
@@ -94,6 +95,8 @@ pub struct Runtime {
     recent_messages: Vec<DateTime<Utc>>,
     /// When the burst breaker last notified (at most once per window).
     burst_notified_at: Option<DateTime<Utc>>,
+    /// Whether in-memory state changed since the last durable save.
+    dirty: bool,
 }
 
 impl Runtime {
@@ -148,6 +151,7 @@ impl Runtime {
             next_poll: None,
             recent_messages: Vec::new(),
             burst_notified_at: None,
+            dirty: false,
         })
     }
 
@@ -181,7 +185,7 @@ impl Runtime {
                 .with_context(|| format!("resolving the password for account {account:?}"))?;
             let mut session = ImapSession::connect(acct, &password)
                 .with_context(|| format!("connecting and logging in to account {account:?}"))?;
-            verify_watched_folders(account, acct, &mut session)
+            verify_watched_folders(account, &cats, &cfg, &mut session)
                 .with_context(|| format!("checking account {account:?}"))?;
             // Keep the verified session: the first poll reuses it.
             mail.insert(account.clone(), Some(Box::new(session)));
@@ -224,6 +228,7 @@ impl Runtime {
             next_poll: None,
             recent_messages: Vec::new(),
             burst_notified_at: None,
+            dirty: false,
         })
     }
 
@@ -236,8 +241,10 @@ impl Runtime {
         self.roll_hour(now);
         self.process_controls(now)?;
         self.process_decisions(now)?;
-        self.save_state()
-            .context("persisting state at the end of the tick")?;
+        if self.dirty {
+            self.save_state()
+                .context("persisting state at the end of the tick")?;
+        }
         Ok(())
     }
 
@@ -274,10 +281,13 @@ impl Runtime {
                 }
             }
         }
-        // Persist the LLM cache once per poll cycle (spec §8).
-        self.classifier
-            .save_cache(&self.paths.cache_file)
-            .context("saving the LLM cache")?;
+        // Persist the LLM cache only when a classification was actually
+        // cached; most polls re-fetch nothing.
+        if self.classifier.cache_changed() {
+            self.classifier
+                .save_cache(&self.paths.cache_file)
+                .context("saving the LLM cache")?;
+        }
         Ok(())
     }
 
@@ -313,12 +323,37 @@ impl Runtime {
         Ok(())
     }
 
+    /// Replace the configuration and categories after a successful SIGHUP
+    /// reload.
+    ///
+    /// Dependent components (notifier and LLM client) are built before
+    /// anything is replaced, so a failure leaves the previous version fully
+    /// intact. Existing IMAP sessions, queue, state, and calendar stay in
+    /// place.
+    pub fn reload(&mut self, cfg: Config, cats: CategorySet) -> Result<()> {
+        let notifier = build_notifier(&cfg).context("rebuilding the notifier")?;
+        let mut classifier =
+            LlmClient::new(cfg.llm.clone(), cats.clone()).context("rebuilding the LLM client")?;
+        classifier.set_response_format(self.state.llm_caps.clone());
+        if let Err(err) = classifier.load_cache(&self.paths.cache_file) {
+            log::warn!("reload: starting with an empty LLM cache: {err:#}");
+        }
+        self.cfg = cfg;
+        self.cats = cats;
+        self.notifier = notifier;
+        self.classifier = Box::new(classifier);
+        self.dirty = true;
+        Ok(())
+    }
+
     /// Persist `state.json` (atomic) plus the LLM cache.
     pub fn persist(&mut self) -> Result<()> {
         self.save_state()?;
-        self.classifier
-            .save_cache(&self.paths.cache_file)
-            .context("saving the LLM cache")?;
+        if self.classifier.cache_changed() {
+            self.classifier
+                .save_cache(&self.paths.cache_file)
+                .context("saving the LLM cache")?;
+        }
         Ok(())
     }
 
@@ -346,6 +381,7 @@ impl Runtime {
                 }
                 ControlCmd::Undo { undo_id } => self.apply_undo(undo_id, now),
             }
+            self.dirty = true;
             self.queue.delete(&path)?;
         }
         Ok(())
@@ -410,6 +446,7 @@ impl Runtime {
             // the item in `inflight` (reconciled at startup), never a
             // decision that could re-execute.
             self.queue.delete(&path)?;
+            self.dirty = true;
 
             let item = match self.read_pending(&id) {
                 Some(Ok(item)) => item,
@@ -575,8 +612,7 @@ impl Runtime {
         self.state.prune(now, PRUNE_DAYS);
         // Once per folder, not once per message: the whole batch (seen
         // entries, action ids, counters) is durable in one atomic write.
-        self.state
-            .save(&self.paths.state_file)
+        self.save_state()
             .with_context(|| format!("saving state after {account}/{folder}"))?;
         Ok(())
     }
@@ -1190,6 +1226,7 @@ impl Runtime {
         if started.is_none_or(|t| hour(t) != hour(now)) {
             self.state.counters.hour_started = rfc3339(now);
             self.state.counters.actions_this_hour = 0;
+            self.dirty = true;
         }
     }
 
@@ -1197,6 +1234,7 @@ impl Runtime {
     fn counters_bump(&mut self) {
         self.state.counters.actions_this_hour =
             self.state.counters.actions_this_hour.saturating_add(1);
+        self.dirty = true;
     }
 
     // --- audit and logs ---------------------------------------------------
@@ -1204,7 +1242,9 @@ impl Runtime {
     fn save_state(&mut self) -> Result<()> {
         self.state
             .save(&self.paths.state_file)
-            .with_context(|| format!("saving state file {}", self.paths.state_file.display()))
+            .with_context(|| format!("saving state file {}", self.paths.state_file.display()))?;
+        self.dirty = false;
+        Ok(())
     }
 
     fn pending_path(&self, id: &str) -> std::path::PathBuf {
@@ -1436,24 +1476,34 @@ fn resolve_password(plain: Option<&str>, cmd: &[String]) -> Result<String> {
 }
 
 /// Startup fail-fast helper (spec §6): LIST the account's folders once and
-/// verify every watched folder exists. Takes a [`MailSource`] so it is
-/// unit-testable without a network; `Runtime::new` calls it with a real
-/// `ImapSession` right after login.
+/// verify every watched folder exists. Missing action/trash destinations are
+/// only warned about at startup (the action will fail later if used); watched
+/// folders remain fatal. Takes a [`MailSource`] so it is unit-testable without
+/// a network; `Runtime::new` calls it with a real `ImapSession` right after
+/// login.
 fn verify_watched_folders(
     account: &str,
-    acct: &AccountConfig,
+    cats: &CategorySet,
+    cfg: &Config,
     mail: &mut dyn MailSource,
 ) -> Result<()> {
     let folders = mail
         .list()
         .with_context(|| format!("listing folders for account {account:?}"))?;
-    for folder in &acct.watch {
-        if !folders.iter().any(|f| f == folder) {
+    for missing in folders::missing_folders(cfg, cats, account, &folders) {
+        if missing.watched {
             bail!(
-                "account {account:?}: watched folder {folder:?} does not exist on the server \
-                 (LIST returned {folders:?})"
+                "account {account:?}: watched folder {:?} does not exist on the server \
+                 (LIST returned {:?})",
+                missing.folder,
+                folders
             );
         }
+        log::warn!(
+            "account {account:?}: action/trash folder {:?} does not exist on the server \
+             (the action will fail if it runs)",
+            missing.folder
+        );
     }
     Ok(())
 }
@@ -1545,12 +1595,63 @@ impl PidLock {
     }
 }
 
+/// Re-emit the literal-password warning after logging is initialized.
+fn warn_plaintext_passwords(cfg: &Config) {
+    if !cfg.general.allow_plaintext {
+        return;
+    }
+    for name in cfg
+        .accounts
+        .iter()
+        .filter(|(_, account)| account.password.is_some())
+        .map(|(name, _)| name)
+    {
+        log::warn!(
+            "account {name}: using a literal plaintext password (general.allow_plaintext = true)"
+        );
+    }
+    for name in cfg
+        .calendars
+        .iter()
+        .filter(|(_, calendar)| calendar.password.is_some())
+        .map(|(name, _)| name)
+    {
+        log::warn!(
+            "calendar {name}: using a literal plaintext password (general.allow_plaintext = true)"
+        );
+    }
+}
+
+/// Re-read the config and categories from the normal paths for SIGHUP.
+/// Both are parsed before either is returned, so a bad file never yields a
+/// half-updated pair.
+fn reload_config(paths: &Paths) -> Result<(Config, CategorySet)> {
+    let cfg = Config::load(&paths.config_file)?;
+    let cats_src = fs::read_to_string(&paths.categories_file).with_context(|| {
+        format!(
+            "reading categories file {}",
+            paths.categories_file.display()
+        )
+    })?;
+    let cats = CategorySet::parse(&cats_src).with_context(|| {
+        format!(
+            "parsing categories file {}",
+            paths.categories_file.display()
+        )
+    })?;
+    Ok((cfg, cats))
+}
+
 /// The daemon entry point (spec §3): load config and categories, take the
 /// PID lock, install `SIGTERM`/`SIGINT`, reconcile crash leftovers, and run
 /// the 1 s loop until shutdown. Errors from a single iteration are logged
 /// and the loop continues (the daemon must not crash-loop, spec §12/§15).
 pub fn run(paths: Paths) -> Result<()> {
     let cfg = Config::load(&paths.config_file)?;
+    crate::logging::init(&cfg.general.log_level);
+    // Config validation ran before the logger existed; re-emit the one
+    // security-relevant warning so it is visible at the default level.
+    warn_plaintext_passwords(&cfg);
     let cats_src = fs::read_to_string(&paths.categories_file).with_context(|| {
         format!(
             "reading categories file {}",
@@ -1575,14 +1676,30 @@ pub fn run(paths: Paths) -> Result<()> {
         signal_hook::flag::register(sig, shutdown.clone())
             .with_context(|| "registering the shutdown signal")?;
     }
+    let reload = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::signal::SIGHUP, reload.clone())
+        .with_context(|| "registering the reload signal")?;
 
-    let mut rt = Runtime::new(cfg, cats, paths)?;
+    let mut rt = Runtime::new(cfg, cats, paths.clone())?;
     log::info!("krantz started; reconciling inflight items");
     if let Err(err) = rt.reconcile() {
         log::error!("reconcile failed: {err:#}");
     }
 
     while !shutdown.load(Ordering::Relaxed) {
+        if reload.swap(false, Ordering::Relaxed) {
+            match reload_config(&paths) {
+                Ok((cfg, cats)) => match rt.reload(cfg, cats) {
+                    Ok(()) => log::info!("configuration and categories reloaded"),
+                    Err(err) => {
+                        log::error!("reload failed; keeping the previous configuration: {err:#}")
+                    }
+                },
+                Err(err) => {
+                    log::error!("reload failed; keeping the previous configuration: {err:#}")
+                }
+            }
+        }
         let now = Utc::now();
         if let Err(err) = rt.tick(now) {
             log::error!("tick failed: {err:#}");
@@ -2734,14 +2851,27 @@ backend = "none"
     fn startup_folder_verification_checks_every_watched_folder() {
         let tmp = tempfile::tempdir().unwrap();
         let mut mail = FakeMail::new(tmp.path().join("mail.log"));
-        let acct = cfg().accounts["work"].clone();
-        verify_watched_folders("work", &acct, &mut mail).unwrap();
+        let mut config = cfg();
+        let cats = cats();
+        verify_watched_folders("work", &cats, &config, &mut mail).unwrap();
 
-        let mut missing = acct.clone();
-        missing.watch = vec!["INBOX".into(), "Missing".into()];
-        let err = verify_watched_folders("work", &missing, &mut mail).unwrap_err();
+        config.accounts.get_mut("work").unwrap().watch = vec!["INBOX".into(), "Missing".into()];
+        let err = verify_watched_folders("work", &cats, &config, &mut mail).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("Missing"), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn startup_warns_but_does_not_fail_on_a_missing_action_destination() {
+        // The fake LIST returns only INBOX; the categories move to Receipts
+        // and Unsorted and the trash folder is Trash, all absent. Startup
+        // warns (visible via logging) but keeps the watched folder check.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mail = FakeMail::new(tmp.path().join("mail.log"));
+        let config = cfg();
+        let cats = cats();
+        verify_watched_folders("work", &cats, &config, &mut mail)
+            .expect("a missing action destination must not block startup");
     }
 
     // --- correctness-review regressions ---
@@ -2897,4 +3027,67 @@ backend = "none"
             "one notification per distinct failure: {notes:?}"
         );
     }
+
+    #[test]
+    fn noop_tick_does_not_rewrite_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut rt, paths) = make_runtime(
+            &tmp,
+            FakeMail::new(tmp.path().join("mail.log")),
+            FakeClassifier::new(),
+        );
+        // Align the hour so `roll_hour` is also a no-op.
+        rt.state.counters.hour_started = rfc3339(now());
+        rt.tick(now()).unwrap();
+        assert!(
+            !paths.state_file.exists(),
+            "a tick with no changes must not write state.json"
+        );
+    }
+
+    #[test]
+    fn reload_config_parses_both_files_or_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        paths.ensure().unwrap();
+        std::fs::write(&paths.config_file, CONFIG_TOML).unwrap();
+        std::fs::write(&paths.categories_file, RELOAD_CATEGORIES).unwrap();
+        let (cfg, cats) = reload_config(&paths).unwrap();
+        assert_eq!(cfg.accounts.len(), 1);
+        assert!(cats.get("needs-review").is_some());
+
+        std::fs::write(&paths.categories_file, "+++\nversion = 2\n+++\n").unwrap();
+        assert!(
+            reload_config(&paths).is_err(),
+            "a bad categories file must fail the reload"
+        );
+    }
+
+    #[test]
+    fn reload_keeps_the_previous_configuration_on_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut rt, _paths) = make_runtime(
+            &tmp,
+            FakeMail::new(tmp.path().join("mail.log")),
+            FakeClassifier::new(),
+        );
+        let before = rt.cfg.clone();
+        let mut bad = cfg();
+        bad.notify.backend = NotifyBackend::Command;
+        bad.notify.command_path = None;
+
+        let err = rt.reload(bad, cats()).unwrap_err();
+
+        assert!(format!("{err:#}").contains("notify"), "{err:#}");
+        assert_eq!(rt.cfg, before, "a failed reload must keep the old config");
+    }
+
+    const RELOAD_CATEGORIES: &str = r#"+++
+version = 1
+default_category = "needs-review"
+confidence_threshold = 0.75
++++
+## Needs review
+Fallback.
+"#;
 }
