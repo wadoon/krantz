@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -71,7 +72,7 @@ pub struct LlmConfig {
 }
 
 /// One IMAP account (`[account.NAME]`).
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountConfig {
     pub host: String,
@@ -91,8 +92,26 @@ pub struct AccountConfig {
     pub max_message_bytes: usize,
 }
 
+/// Debug without the plaintext password: the field prints `Some("<redacted>")`
+/// when set and `None` otherwise, so a `{:?}` on `Config` never leaks it.
+impl fmt::Debug for AccountConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("tls", &self.tls)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("password_cmd", &self.password_cmd)
+            .field("watch", &self.watch)
+            .field("trash_folder", &self.trash_folder)
+            .field("max_message_bytes", &self.max_message_bytes)
+            .finish()
+    }
+}
+
 /// One CalDAV calendar (`[calendar.NAME]`).
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CalendarConfig {
     /// URL of the calendar collection; must end with `/` (event hrefs are
@@ -107,6 +126,21 @@ pub struct CalendarConfig {
     /// Search window padding around the event range, in days.
     #[serde(default = "default_search_pad_days")]
     pub search_pad_days: i64,
+}
+
+/// Debug without the plaintext password: the field prints `Some("<redacted>")`
+/// when set and `None` otherwise, so a `{:?}` on `Config` never leaks it.
+impl fmt::Debug for CalendarConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CalendarConfig")
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("password_cmd", &self.password_cmd)
+            .field("display_name", &self.display_name)
+            .field("search_pad_days", &self.search_pad_days)
+            .finish()
+    }
 }
 
 /// The notification backend (`[notify] backend`).
@@ -217,7 +251,8 @@ impl Config {
         for (name, calendar) in &self.calendars {
             self.validate_calendar(name, calendar)?;
         }
-        if !self.llm.base_url.starts_with("http") {
+        if !(self.llm.base_url.starts_with("http://") || self.llm.base_url.starts_with("https://"))
+        {
             bail!(
                 "llm.base_url must start with http:// or https://, got {:?}",
                 self.llm.base_url
@@ -292,10 +327,16 @@ impl Config {
                 );
             }
         }
-        if calendar.password.is_some() && !self.general.allow_plaintext {
-            bail!(
-                "calendar {name}: a literal password is not allowed; use password_cmd, or set general.allow_plaintext = true"
-            );
+        if calendar.password.is_some() {
+            if self.general.allow_plaintext {
+                log::warn!(
+                    "calendar {name}: using a literal plaintext password (general.allow_plaintext = true)"
+                );
+            } else {
+                bail!(
+                    "calendar {name}: a literal password is not allowed; use password_cmd, or set general.allow_plaintext = true"
+                );
+            }
         }
         Ok(())
     }
@@ -408,6 +449,32 @@ mod tests {
             );
         let c = Config::parse(&toml).unwrap();
         assert_eq!(c.accounts["work"].password.as_deref(), Some("hunter2"));
+    }
+
+    #[test]
+    fn debug_output_redacts_plaintext_password() {
+        let toml = full_toml()
+            .replace("[general]\n", "[general]\nallow_plaintext = true\n")
+            .replace(
+                "[account.work]\n",
+                "[account.work]\npassword = \"hunter2\"\n",
+            )
+            .replace(
+                "password_cmd = [\"secret-tool\", \"lookup\", \"service\", \"krantz\", \"calendar\", \"personal\"]",
+                "password = \"s3cret\"\npassword_cmd = [\"secret-tool\", \"lookup\", \"service\", \"krantz\", \"calendar\", \"personal\"]",
+            );
+        let c = Config::parse(&toml).unwrap();
+        let dbg = format!("{c:?}");
+        assert!(
+            !dbg.contains("hunter2") && !dbg.contains("s3cret"),
+            "secret leaked in Debug output: {dbg}"
+        );
+        assert!(
+            dbg.contains(r#"password: Some("<redacted>")"#),
+            "missing redaction in Debug output: {dbg}"
+        );
+        let plain = Config::parse(full_toml()).unwrap();
+        assert!(format!("{plain:?}").contains("password: None"));
     }
 
     #[test]
