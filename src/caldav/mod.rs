@@ -11,6 +11,8 @@ pub mod similar;
 pub mod vevent;
 pub mod xml;
 
+use std::fmt;
+
 use chrono::{DateTime, Utc};
 use url::Url;
 
@@ -39,11 +41,23 @@ pub trait CalendarStore {
 }
 
 /// A `ureq`-based CalDAV client bound to one calendar collection.
-#[derive(Debug)]
 pub struct CalDavClient {
     agent: ureq::Agent,
     base: Url,
     auth: String,
+}
+
+/// Debug without the Basic auth header: the field prints `"<redacted>"`,
+/// so a `{:?}` on the client never leaks the encoded credentials (they
+/// decode back to the password).
+impl fmt::Debug for CalDavClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CalDavClient")
+            .field("agent", &self.agent)
+            .field("base", &self.base)
+            .field("auth", &"<redacted>")
+            .finish()
+    }
 }
 
 /// HTTP timeout for every CalDAV request.
@@ -216,5 +230,20 @@ mod tests {
         let err = CalDavClient::new(&cal_cfg("https://cloud.example.org/dav/personal"), "pw")
             .unwrap_err();
         assert!(err.to_string().contains("slash"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn debug_redacts_auth() {
+        let client = CalDavClient::new(
+            &cal_cfg("https://cloud.example.org/dav/personal/"),
+            "hunter2",
+        )
+        .unwrap();
+        let dbg = format!("{client:?}");
+        let encoded = base64::engine::general_purpose::STANDARD.encode("me@example.org:hunter2");
+        assert!(dbg.contains("CalDavClient"), "got: {dbg}");
+        assert!(dbg.contains("<redacted>"), "got: {dbg}");
+        assert!(!dbg.contains(&encoded), "got: {dbg}");
+        assert!(!dbg.contains("hunter2"), "got: {dbg}");
     }
 }

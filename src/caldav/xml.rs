@@ -26,10 +26,11 @@ pub(crate) fn resolve_href(base: &Url, href: &str) -> Result<Url> {
 /// Parse a `207 Multi-Status` document into the events it lists.
 ///
 /// Responses without an `href` or without `calendar-data` are skipped;
-/// unparseable `calendar-data` is skipped with a warning. A VEVENT whose
-/// `DTSTART`/`DTEND` is a floating local time, or whose `TZID` does not
-/// resolve, is an error: skipping such an event could make an occupied
-/// slot look free.
+/// unparseable `calendar-data`, and events whose times are missing,
+/// floating/naive, or carry an unresolvable `TZID`, are skipped with a
+/// warning naming the href — one broken event never aborts the whole
+/// search. The *candidate* from an invite stays strict: `similar::range`
+/// and `vevent::build_event` still reject naive times.
 pub fn parse_multistatus(xml: &str, base: &Url) -> Result<Vec<ExistingEvent>> {
     let doc =
         Document::parse(xml).map_err(|e| anyhow!("caldav: multistatus is not valid XML: {e}"))?;
@@ -72,7 +73,14 @@ pub fn parse_multistatus(xml: &str, base: &Url) -> Result<Vec<ExistingEvent>> {
             log::debug!("caldav: VEVENT in {href:?} has no UID; skipped");
             continue;
         };
-        let (start, end) = event_times(&calendar, event, &href)?;
+        let (start, end) = match event_times(&calendar, event, &href) {
+            Ok(times) => times,
+            Err(e) => {
+                // The warning names the href, never the calendar-data body.
+                log::warn!("caldav: response {href:?} has unusable VEVENT times: {e}; skipped");
+                continue;
+            }
+        };
         events.push(ExistingEvent {
             uid: uid.to_string(),
             summary: event.get_summary().unwrap_or_default().to_string(),
@@ -96,7 +104,8 @@ fn first_text(element: &roxmltree::Node, local_name: &str) -> Option<String> {
 }
 
 /// `DTSTART`/`DTEND` of `event` as UTC. A missing `DTEND` defaults to
-/// `start + 30 min`. Floating or TZID-unresolvable times are errors.
+/// `start + 30 min`. Missing, floating/naive, or TZID-unresolvable times
+/// are errors; the caller skips such events with a warning.
 fn event_times(
     calendar: &Calendar,
     event: &Event,
@@ -215,7 +224,7 @@ END:VCALENDAR
     // --- supplementary tests ---
 
     #[test]
-    fn naive_dtstart_in_calendar_data_is_rejected() {
+    fn naive_dtstart_is_skipped_not_fatal() {
         let xml = r#"<?xml version="1.0" encoding="utf-8"?>
 <multistatus xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
   <response>
@@ -237,11 +246,55 @@ END:VCALENDAR
     </propstat>
   </response>
 </multistatus>"#;
-        let err = parse_multistatus(xml, &base()).unwrap_err();
-        assert!(
-            err.to_string().contains("DTSTART"),
-            "unexpected error: {err}"
-        );
+        let events = parse_multistatus(xml, &base()).unwrap();
+        assert!(events.is_empty(), "got: {events:?}");
+    }
+
+    #[test]
+    fn naive_event_is_skipped_and_good_event_returned() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<multistatus xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <response>
+    <href>naive.ics</href>
+    <propstat>
+      <prop>
+        <C:calendar-data>
+BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:naive@krantz.local
+DTSTART:20261201T100000
+SUMMARY:Naive
+END:VEVENT
+END:VCALENDAR
+</C:calendar-data>
+      </prop>
+      <status>HTTP/1.1 200 OK</status>
+    </propstat>
+  </response>
+  <response>
+    <href>good.ics</href>
+    <propstat>
+      <prop>
+        <C:calendar-data>
+BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:good@krantz.local
+DTSTART:20261201T120000Z
+SUMMARY:Good
+END:VEVENT
+END:VCALENDAR
+</C:calendar-data>
+      </prop>
+      <status>HTTP/1.1 200 OK</status>
+    </propstat>
+  </response>
+</multistatus>"#;
+        let events = parse_multistatus(xml, &base()).unwrap();
+        assert_eq!(events.len(), 1, "got: {events:?}");
+        assert_eq!(events[0].uid, "good@krantz.local");
+        assert_eq!(events[0].start, ts("2026-12-01T12:00:00Z"));
     }
 
     #[test]

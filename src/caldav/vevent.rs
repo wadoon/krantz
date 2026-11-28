@@ -153,9 +153,14 @@ mod tests {
     #[test]
     fn escapes_commas_semicolons_and_newlines() {
         let mut facts = base_facts();
-        facts.summary = "a,b;c\n".into();
+        // Includes a backslash: the most dangerous escape, since it would
+        // otherwise prefix a following comma/semicolon with a literal `\`.
+        facts.summary = "a\\b,c;d\n".into();
         let ics = build_event(&facts, "uid@krantz.local", EventStatus::Confirmed, now()).unwrap();
-        assert!(ics.contains("SUMMARY:a\\,b\\;c\\n\r\n"), "got: {ics:?}");
+        assert!(
+            ics.contains("SUMMARY:a\\\\b\\,c\\;d\\n\r\n"),
+            "got: {ics:?}"
+        );
     }
 
     #[test]
