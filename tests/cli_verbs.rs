@@ -1632,3 +1632,25 @@ fn journal_links_prints_selected_thread_links_or_the_full_record() {
 
     assert!(!state_dir(tmp.path()).join("state.json").exists());
 }
+
+#[test]
+fn setup_help_describes_the_wizard_flow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = run(tmp.path(), &["setup", "--help"]);
+    assert_success(&out);
+    let help = stdout(&out);
+    for needle in ["IMAP", "CalDAV", "LLM", "S/MIME", "journal"] {
+        assert!(
+            help.contains(needle),
+            "setup --help must mention {needle:?}: {help}"
+        );
+    }
+    assert!(
+        help.contains("krantz init"),
+        "setup --help must name the non-interactive alternative: {help}"
+    );
+    assert!(
+        help.contains("terminal"),
+        "setup --help must say it needs a terminal: {help}"
+    );
+}

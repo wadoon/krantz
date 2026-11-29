@@ -60,6 +60,15 @@ pub enum Cmd {
     /// Write starter config and category files
     Init(InitArgs),
     /// Interactively build a config and verify every connection
+    ///
+    /// Collects and live-tests an IMAP account (server, folders, trash), an
+    /// optional CalDAV calendar, the LLM classification endpoint,
+    /// notifications, optional S/MIME, and an optional journal with a first
+    /// project. Writes a config with dry_run = true and prints the systemd
+    /// user-unit commands; it never installs or starts the unit.
+    ///
+    /// Needs an interactive terminal. krantz init is the non-interactive
+    /// alternative that writes starter files.
     Setup {
         /// Replace an existing config without asking (a timestamped backup is
         /// still made)

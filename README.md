@@ -97,9 +97,12 @@ facts — a hallucinated date cannot create a calendar event.
 cargo build --release
 install -m0755 target/release/krantz ~/.local/bin/krantz
 
-krantz init                               # add --journal for a sample project
+krantz setup     # interactive first-run: collects, tests, writes dry_run = true
+# or, non-interactive:
+krantz init [--journal]                   # starter config and categories
 $EDITOR ~/.config/krantz/config.toml      # accounts, calendar, LLM endpoint
 $EDITOR ~/.config/krantz/categories.md    # categories and actions
+
 krantz check                              # verify everything before running
 krantz run                                # foreground daemon
 ```
@@ -119,6 +122,54 @@ The folders they reference (`INBOX/Newsletters`, `Receipts`, `Archive`,
 `Trash`, …) must exist on your server; `krantz check` names any that are
 missing.
 
+## Setup wizard
+
+`krantz setup` is the interactive first run. It needs a real terminal (stdin
+and stdout); without one it refuses and points at `krantz init`, which remains
+the non-interactive path for writing starter files.
+
+The wizard collects, and live-tests before accepting, each of:
+
+- one or more IMAP accounts: host, port, TLS mode, username, the folder list,
+  watched folders, and the trash folder;
+- optionally a CalDAV calendar;
+- the OpenAI-compatible LLM endpoint and a live classification;
+- notifications (desktop, a command, or disabled);
+- optionally S/MIME per account: tools, NSS database, and identity;
+- optionally the journal root and a first project.
+
+It cannot create IMAP folders. A watched folder that is absent from `LIST` is
+re-asked, and a missing trash folder or action destination produces a warning
+naming the folder to create, followed by a confirmation before continuing.
+
+**Secrets.** For each secret the wizard offers `secret-tool` (GNOME keyring),
+`pass`, or your own command. Only the resulting `password_cmd` / `api_key_cmd`
+argv is written to the config, and the secret value never appears in the file:
+the wizard runs the lookup to prove it works. For your own command,
+arguments are split on whitespace with no shell quoting, so an argument
+containing spaces cannot be expressed.
+
+**Existing configuration is never silently replaced.** If a config already
+exists, the wizard asks before going further (unless `--force`), and in every
+case copies the old file to `config.toml.bak.<UTC timestamp>` before writing
+the new one. `--force` skips the question, not the backup.
+
+**What it writes.** The config is mode `0600` with `dry_run = true` forced for
+the first day. `categories.md` is written only when it does not already exist,
+so an existing category file is never overwritten. If you asked for a first
+journal project, only its `PROJECT.md` is created; no `SUMMARY.md`, index, or
+thread pages.
+
+**After writing.** The wizard runs the full `krantz check` against the new
+config. A failure is printed as a warning and the config stays in place: fix
+the reported problem and re-run `krantz check`. The wizard then prints the
+systemd user-unit commands, but never installs or starts the unit itself.
+
+**Defaults and aborting.** Prompts with a default show it; an empty line takes
+it. Nothing is written — no config, backup, categories, or journal project —
+until the final `Write this configuration?` confirmation. Answering no at any
+point leaves existing files untouched (and says so).
+
 ## Configuration
 
 `config.toml` declares accounts, one calendar collection, the LLM endpoint,
@@ -126,6 +177,11 @@ notifications, and limits. Secrets are never stored in the file: `password_cmd`
 is an argv array run without a shell, whose trimmed stdout is the password, so
 `secret-tool`, `pass`, or a script works. A literal `password` key is rejected
 unless `general.allow_plaintext = true`.
+
+The LLM key is either `llm.api_key_env` (the name of an environment variable)
+or `llm.api_key_cmd` (an argv run without a shell), never both; `api_key_cmd`
+is resolved through the same secret-command path as `password_cmd`. Neither
+setting stores, prints, or logs the key value.
 
 ```toml
 [llm]
@@ -503,6 +559,7 @@ audited.
 | `krantz journal links <project> [--all\|--thread <id>]` | Selected links, or every extracted link record |
 | `krantz journal audit <project>` / `reindex [project]` | Tail `AUDIT.md`; rebuild generated indexes |
 | `krantz clean --older-than 30d` | Delete stale failed items |
+| `krantz setup [--force]` | Interactive first run: build, test, and write a config (TTY only) |
 | `krantz init [--journal]` | Write starter config, categories, and an optional sample journal project |
 
 `approve` and `reject` only write decision files; the daemon consumes them
@@ -551,8 +608,9 @@ within a second. The CLI never executes mail actions and never edits
   at the same endpoint (the body is empty when `send_body = false`; set
   `send_attachment_text = false` to omit attachment excerpts). The `PROJECT.md`
   notes body and the raw attachment bytes never leave the machine.
-- API keys are read from the environment variable named by `llm.api_key_env`
-  and sent only as a `Bearer` header. `check` never prints them. Command and
+- API keys come from the environment variable named by `llm.api_key_env` or
+  from `llm.api_key_cmd`, and are sent only as a `Bearer` header. `check`
+  never prints them. Command and
   notification-command children receive only
   `PATH`/`HOME`/`LANG`/`KRANTZ_ACCOUNT`/`KRANTZ_FOLDER`/`KRANTZ_CATEGORY`.
   `notify-send` and `password_cmd` inherit the session environment but strip
