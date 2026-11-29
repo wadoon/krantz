@@ -55,6 +55,15 @@ max_actions_per_hour = 60
 burst_threshold = 20
 burst_window_seconds = 60
 
+[journal]
+enabled = true
+root = "~/.local/share/krantz/journal"
+min_confidence = 0.6
+model = ""                         # empty = [llm] model
+max_file_bytes = 65536
+shrink_guard_percent = 40
+history_limit = 100
+
 [actions.command.cleanup]
 path = "/usr/local/bin/krantz-cleanup"
 args = []

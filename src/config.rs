@@ -240,6 +240,44 @@ pub struct ActionsConfig {
     pub command: BTreeMap<String, CommandConfig>,
 }
 
+/// `[journal]` settings (design §11).
+///
+/// Every field has a default, so an absent table keeps the journal off and a
+/// partial table fills the rest. Nothing here touches the filesystem; the
+/// `root` string is resolved at startup by `Paths::journal_root`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JournalConfig {
+    /// Opt-in: journal updates run only when true.
+    pub enabled: bool,
+    /// Journal directory; `~` is expanded at use, not during validation.
+    pub root: String,
+    /// A mail is journaled only at or above this classifier confidence.
+    pub min_confidence: f64,
+    /// Model override for journal calls; empty means `llm.model`.
+    pub model: String,
+    /// Largest journal file the model may produce.
+    pub max_file_bytes: usize,
+    /// A rewrite shrinking a page by more than this percent trips the guard.
+    pub shrink_guard_percent: u8,
+    /// Snapshots kept per thread.
+    pub history_limit: usize,
+}
+
+impl Default for JournalConfig {
+    fn default() -> Self {
+        JournalConfig {
+            enabled: false,
+            root: "~/.local/share/krantz/journal".into(),
+            min_confidence: 0.6,
+            model: String::new(),
+            max_file_bytes: 65536,
+            shrink_guard_percent: 40,
+            history_limit: 100,
+        }
+    }
+}
+
 /// The whole krantz configuration (`config.toml`).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -254,6 +292,9 @@ pub struct Config {
     pub calendars: BTreeMap<String, CalendarConfig>,
     pub notify: NotifyConfig,
     pub limits: LimitsConfig,
+    /// `[journal]` settings; absent means the journal is disabled.
+    #[serde(default)]
+    pub journal: JournalConfig,
     /// `[actions.command.NAME]` tables.
     #[serde(rename = "actions", default)]
     pub actions: ActionsConfig,
@@ -286,6 +327,7 @@ impl Config {
     /// memory.
     pub fn validate(&self) -> Result<()> {
         self.validate_general()?;
+        self.validate_journal()?;
         for (name, account) in &self.accounts {
             self.validate_account(name, account)?;
         }
@@ -324,6 +366,35 @@ impl Config {
         match self.general.log_level.as_str() {
             "debug" | "info" | "warn" | "error" => {}
             other => bail!("general.log_level {other:?} is not one of debug, info, warn, error"),
+        }
+        Ok(())
+    }
+
+    /// Check the `[journal]` ranges (design §11) without touching the
+    /// filesystem: `root` is only checked for emptiness here; `~` expansion
+    /// and existence checks happen at use.
+    fn validate_journal(&self) -> Result<()> {
+        let journal = &self.journal;
+        if journal.root.trim().is_empty() {
+            bail!("journal.root must not be empty");
+        }
+        if !(0.0..=1.0).contains(&journal.min_confidence) {
+            bail!(
+                "journal.min_confidence {} is outside [0; 1]",
+                journal.min_confidence
+            );
+        }
+        if journal.shrink_guard_percent > 100 {
+            bail!(
+                "journal.shrink_guard_percent {} is above 100",
+                journal.shrink_guard_percent
+            );
+        }
+        if journal.max_file_bytes == 0 {
+            bail!("journal.max_file_bytes must be greater than 0");
+        }
+        if journal.history_limit == 0 {
+            bail!("journal.history_limit must be greater than 0");
         }
         Ok(())
     }
@@ -784,5 +855,111 @@ mod tests {
             with_smime("[account.work.smime]\nenabled = false\nidentity = \"\"\nopenssl = \"\"\n");
         let c = Config::parse(&toml).unwrap();
         assert!(!c.accounts["work"].smime.as_ref().unwrap().enabled);
+    }
+
+    // --- journal configuration (design §11) ---
+
+    /// `full_toml()` without its trailing `[journal]` table.
+    fn without_journal() -> String {
+        let full = full_toml();
+        let start = full.find("[journal]").expect("journal block in full.toml");
+        format!("{}\n", full[..start].trim_end())
+    }
+
+    #[test]
+    fn parses_journal_block() {
+        let c = Config::parse(full_toml()).unwrap();
+        let journal = &c.journal;
+        assert!(journal.enabled);
+        assert_eq!(journal.root, "~/.local/share/krantz/journal");
+        assert_eq!(journal.min_confidence, 0.6);
+        assert_eq!(journal.model, "");
+        assert_eq!(journal.max_file_bytes, 65536);
+        assert_eq!(journal.shrink_guard_percent, 40);
+        assert_eq!(journal.history_limit, 100);
+    }
+
+    #[test]
+    fn journal_is_optional_and_disabled_by_default() {
+        let c = Config::parse(&without_journal()).unwrap();
+        assert!(!c.journal.enabled);
+        assert_eq!(c.journal.root, "~/.local/share/krantz/journal");
+        assert_eq!(c.journal.min_confidence, 0.6);
+        assert_eq!(c.journal.model, "");
+        assert_eq!(c.journal.max_file_bytes, 65536);
+        assert_eq!(c.journal.shrink_guard_percent, 40);
+        assert_eq!(c.journal.history_limit, 100);
+    }
+
+    #[test]
+    fn journal_defaults_fill_a_partial_block() {
+        let toml = format!("{}[journal]\nenabled = true\n", without_journal());
+        let c = Config::parse(&toml).unwrap();
+        assert!(c.journal.enabled);
+        assert_eq!(c.journal.root, "~/.local/share/krantz/journal");
+        assert_eq!(c.journal.min_confidence, 0.6);
+        assert_eq!(c.journal.max_file_bytes, 65536);
+        assert_eq!(c.journal.shrink_guard_percent, 40);
+        assert_eq!(c.journal.history_limit, 100);
+    }
+
+    #[test]
+    fn rejects_journal_confidence_out_of_range() {
+        for value in ["-0.1", "1.1", "nan"] {
+            let toml =
+                full_toml().replace("min_confidence = 0.6", &format!("min_confidence = {value}"));
+            let err = parse_error(&toml);
+            assert!(
+                err.contains("min_confidence"),
+                "unexpected error for {value}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_journal_shrink_guard_above_100() {
+        let toml = full_toml().replace("shrink_guard_percent = 40", "shrink_guard_percent = 101");
+        let err = parse_error(&toml);
+        assert!(
+            err.contains("shrink_guard_percent"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_journal_zero_sizes() {
+        for (field, current, zero) in [
+            (
+                "max_file_bytes",
+                "max_file_bytes = 65536",
+                "max_file_bytes = 0",
+            ),
+            ("history_limit", "history_limit = 100", "history_limit = 0"),
+        ] {
+            let toml = full_toml().replace(current, zero);
+            let err = parse_error(&toml);
+            assert!(err.contains(field), "unexpected error for {field}: {err}");
+        }
+    }
+
+    #[test]
+    fn rejects_empty_journal_root() {
+        for value in ["\"\"", "\"   \""] {
+            let toml = full_toml().replace(
+                "root = \"~/.local/share/krantz/journal\"",
+                &format!("root = {value}"),
+            );
+            let err = parse_error(&toml);
+            assert!(
+                err.contains("journal.root"),
+                "unexpected error for {value}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_journal_key() {
+        let toml = format!("{}[journal]\nbogus = 1\n", without_journal());
+        assert!(Config::parse(&toml).is_err());
     }
 }

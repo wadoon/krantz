@@ -6,7 +6,9 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
+
+use crate::config::JournalConfig;
 
 /// Every file location krantz reads or writes, resolved from one layout.
 #[derive(Clone)]
@@ -41,12 +43,7 @@ impl Paths {
     /// Falls back to `~/.config` / `~/.local/state` when `XDG_CONFIG_HOME` or
     /// `XDG_STATE_HOME` is unset or empty.
     pub fn from_env() -> Result<Paths> {
-        let home = || {
-            std::env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .map(PathBuf::from)
-                .context("HOME is not set and no XDG directory is configured")
-        };
+        let home = || home_dir().context("HOME is not set and no XDG directory is configured");
         let config_base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
             Some(v) => PathBuf::from(v),
             None => home()?.join(".config"),
@@ -87,6 +84,26 @@ impl Paths {
         }
     }
 
+    /// Resolve `[journal] root` to a concrete directory, expanding `~`.
+    ///
+    /// Called at startup, never from config validation: it reads `HOME` but
+    /// creates and stats nothing.
+    pub fn journal_root(&self, journal: &JournalConfig) -> Result<PathBuf> {
+        let root = journal.root.as_str();
+        if root.trim().is_empty() {
+            bail!("journal.root must not be empty");
+        }
+        if root == "~" {
+            return home_dir().context("journal.root is \"~\" but HOME is not set");
+        }
+        if let Some(rest) = root.strip_prefix("~/") {
+            return Ok(home_dir()
+                .context("journal.root starts with \"~/\" but HOME is not set")?
+                .join(rest));
+        }
+        Ok(PathBuf::from(root))
+    }
+
     /// Create every directory in the layout with mode `0700`. Idempotent.
     pub fn ensure(&self) -> Result<()> {
         for dir in [
@@ -102,6 +119,13 @@ impl Paths {
         }
         Ok(())
     }
+}
+
+/// `HOME` as a path, or `None` when it is unset or empty.
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Create `dir` and any missing parents, each with mode `0700`.
@@ -275,5 +299,47 @@ mod tests {
             leftovers.is_empty(),
             "temp files left behind: {leftovers:?}"
         );
+    }
+
+    // --- journal root (design §11) ---
+
+    fn journal_with_root(root: &str) -> JournalConfig {
+        JournalConfig {
+            root: root.into(),
+            ..JournalConfig::default()
+        }
+    }
+
+    #[test]
+    fn journal_root_uses_a_concrete_path() {
+        let paths = Paths::under(Path::new("/tmp/krantz-test"));
+        assert_eq!(
+            paths
+                .journal_root(&journal_with_root("/var/lib/krantz/journal"))
+                .unwrap(),
+            PathBuf::from("/var/lib/krantz/journal")
+        );
+    }
+
+    #[test]
+    fn journal_root_expands_tilde_via_home() {
+        let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+            return;
+        };
+        let paths = Paths::under(Path::new("/tmp/krantz-test"));
+        assert_eq!(
+            paths.journal_root(&journal_with_root("~/journal")).unwrap(),
+            PathBuf::from(&home).join("journal")
+        );
+        assert_eq!(
+            paths.journal_root(&journal_with_root("~")).unwrap(),
+            PathBuf::from(&home)
+        );
+    }
+
+    #[test]
+    fn journal_root_rejects_empty_root() {
+        let paths = Paths::under(Path::new("/tmp/krantz-test"));
+        assert!(paths.journal_root(&journal_with_root("   ")).is_err());
     }
 }
