@@ -62,7 +62,10 @@ impl FromStr for ThreadStatus {
 /// One parsed thread file.
 ///
 /// `markdown` is the complete file text, front matter included; `path` is the
-/// file the text came from. `id` equals the path's file stem.
+/// file the text came from when the store parsed it. The guard parses without
+/// the filesystem and returns a synthetic `<id>.md` placeholder, so callers
+/// must never write through `path`: the store builds the real journal path
+/// from the project slug and a validated relative path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadMeta {
     pub id: String,
@@ -863,5 +866,23 @@ IMAP timeouts.
         let markdown = format!("{markdown}\n```\n## Links\n``` not a closing fence\n```\n");
         let msg = error(&markdown);
         assert!(msg.contains("## Links"), "{msg}");
+    }
+
+    #[test]
+    fn a_tilde_fence_is_not_closed_by_a_backtick_fence() {
+        let markdown = without_line(THREAD, "## Links");
+        let markdown = format!("{markdown}\n~~~\n```\n## Links\n```\n~~~\n");
+        let msg = error(&markdown);
+        assert!(msg.contains("## Links"), "{msg}");
+    }
+
+    #[test]
+    fn a_closing_fence_may_be_followed_by_whitespace() {
+        let markdown = without_line(THREAD, "## Links");
+        let markdown = format!("{markdown}\n```\nhidden\n```   \n\n## Links\n");
+        assert!(
+            parse(&markdown).is_ok(),
+            "a closing fence followed by whitespace must close the fence"
+        );
     }
 }

@@ -128,7 +128,7 @@ fn map_failure(failure: ParseFailure) -> GuardFailure {
 }
 
 /// A thread id must be one safe filename component.
-fn is_safe_thread_id(id: &str) -> bool {
+pub(crate) fn is_safe_thread_id(id: &str) -> bool {
     !id.is_empty()
         && !id.contains('/')
         && !id.contains('\\')
