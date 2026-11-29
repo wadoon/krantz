@@ -20,7 +20,9 @@ use chrono::{DateTime, Utc};
 
 use crate::caldav::{CalDavClient, CalendarStore};
 use crate::categories::CategorySet;
-use crate::config::{Config, NotifyBackend};
+use crate::config::{
+    AccountConfig, CalendarConfig, Config, JournalConfig, LlmConfig, NotifyBackend, NotifyConfig,
+};
 use crate::folders;
 use crate::imapx::{ImapSession, MailSource};
 use crate::journal::{JournalRegistry, JournalStore, ProjectSummary};
@@ -84,7 +86,6 @@ struct RealProbes<'a> {
     paths: &'a Paths,
     cfg: Option<Config>,
     cats: Option<CategorySet>,
-    now: DateTime<Utc>,
 }
 
 impl<'a> RealProbes<'a> {
@@ -93,7 +94,6 @@ impl<'a> RealProbes<'a> {
             paths,
             cfg: None,
             cats: None,
-            now: Utc::now(),
         }
     }
 
@@ -142,34 +142,7 @@ impl Probes for RealProbes<'_> {
     /// discovery or thread failure names the offending path. Nothing is
     /// written.
     fn journal(&mut self) -> Result<String> {
-        let cfg = self.cfg()?;
-        if !cfg.journal.enabled {
-            return Ok(String::new());
-        }
-        let root = self
-            .paths
-            .journal_root(&cfg.journal)
-            .context("resolving journal.root")?;
-        let registry = JournalRegistry::discover(&root)
-            .with_context(|| format!("discovering journal projects under {}", root.display()))?;
-        let store = JournalStore::new(root);
-        let mut threads = 0;
-        for project in registry.projects.values() {
-            threads += store
-                .validate_threads(&project.slug)
-                .with_context(|| format!("validating journal project {:?}", project.slug))?;
-        }
-        let projects = registry.projects.len();
-        let enabled = registry
-            .projects
-            .values()
-            .filter(|project| project.enabled)
-            .count();
-        let project_noun = if projects == 1 { "project" } else { "projects" };
-        let thread_noun = if threads == 1 { "thread" } else { "threads" };
-        Ok(format!(
-            "{projects} {project_noun} ({enabled} enabled), {threads} {thread_noun}"
-        ))
+        probe_journal(&self.cfg()?.journal, self.paths)
     }
 
     /// Create, read back, and remove a `0600` probe file in the state
@@ -228,41 +201,7 @@ impl Probes for RealProbes<'_> {
     /// for `desktop`, an existing program for `command`, nothing for
     /// `none`.
     fn notifications(&mut self) -> Result<String> {
-        let cfg = self.cfg()?;
-        match cfg.notify.backend {
-            NotifyBackend::Desktop => {
-                let output = std::process::Command::new("notify-send")
-                    .arg("--version")
-                    .output()
-                    .context("running notify-send --version")?;
-                if !output.status.success() {
-                    bail!("notify-send --version exited with {}", output.status);
-                }
-                let version = String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                Ok(if version.is_empty() {
-                    "notify-send".to_string()
-                } else {
-                    version
-                })
-            }
-            NotifyBackend::Command => {
-                let path = cfg
-                    .notify
-                    .command_path
-                    .as_deref()
-                    .context("notify.backend = \"command\" requires notify.command_path")?;
-                if !Path::new(path).is_file() {
-                    bail!("notify.command_path {path:?} is not a file");
-                }
-                Ok(format!("command backend {path}"))
-            }
-            NotifyBackend::None => Ok("disabled (backend = none)".to_string()),
-        }
+        probe_notifications(&self.cfg()?.notify)
     }
 
     /// Every account: resolve `password_cmd`, connect, `LIST`, and verify
@@ -275,15 +214,7 @@ impl Probes for RealProbes<'_> {
         let cats = self.cats()?;
         let mut details = Vec::with_capacity(cfg.accounts.len());
         for (name, account) in &cfg.accounts {
-            let password = resolve_password(account.password.as_deref(), &account.password_cmd)
-                .with_context(|| format!("account {name:?}: resolving password_cmd"))?;
-            let mut session = ImapSession::connect(account, &password)
-                .with_context(|| format!("account {name:?}: connecting to {}", account.host))?;
-            let folders = session
-                .list()
-                .with_context(|| format!("account {name:?}: listing folders"))?;
-            verify_account_folders(name, cfg, cats, &folders)?;
-            details.push(format!("{name}: {} folder(s)", folders.len()));
+            details.push(probe_account(name, account, cfg, cats)?);
         }
         Ok(details.join("; "))
     }
@@ -296,45 +227,10 @@ impl Probes for RealProbes<'_> {
         let cfg = self.cfg()?;
         let mut details = Vec::new();
         for (name, account) in &cfg.accounts {
-            let Some(smime_cfg) = account.smime.as_ref().filter(|smime| smime.enabled) else {
-                continue;
-            };
-            let tools = smime::tool_version(smime_cfg).with_context(|| {
-                format!(
-                    "account {name:?}: probing the S/MIME tools \
-                     (install nss-tools for certutil and pk12util)"
-                )
-            })?;
-            let identity = smime::resolve_identity(smime_cfg).with_context(|| {
-                format!(
-                    "account {name:?}: resolving the S/MIME identity {:?}",
-                    smime_cfg.identity
-                )
-            })?;
-            let key = smime::key_present(smime_cfg, &identity)
-                .with_context(|| format!("account {name:?}: checking the S/MIME private key"))?;
-            let key_note = match key {
-                Some(true) => "private key present".to_string(),
-                Some(false) => bail!(
-                    "account {name:?}: the S/MIME private key for {:?} is missing from {}",
-                    identity.nickname,
-                    smime::expand_path(&smime_cfg.nss_db).display()
-                ),
-                None => "key not verified".to_string(),
-            };
-            let openssl = smime::version(smime_cfg)
-                .with_context(|| format!("account {name:?}: probing OpenSSL"))?;
-            let trust = smime::trusted_ca_bundle(smime_cfg)
-                .with_context(|| format!("account {name:?}: loading the S/MIME trust bundle"))?;
-            let tools = tools.lines().collect::<Vec<_>>().join(", ");
-            let trust = match trust {
-                Some(bundle) => format!("{} bytes of trusted signer certs", bundle.len()),
-                None => "no trusted signer certs".to_string(),
-            };
-            details.push(format!(
-                "{name}: identity {:?}; {tools}; openssl {}: {openssl}; {key_note}; {trust}",
-                identity.nickname, smime_cfg.openssl
-            ));
+            let detail = probe_smime(account).with_context(|| format!("account {name:?}"))?;
+            if !detail.is_empty() {
+                details.push(format!("{name}: {detail}"));
+            }
         }
         Ok(details.join("; "))
     }
@@ -345,18 +241,14 @@ impl Probes for RealProbes<'_> {
         if cfg.calendars.is_empty() {
             return Ok("no calendars configured".to_string());
         }
-        let (start, end) = today(self.now);
         let mut details = Vec::with_capacity(cfg.calendars.len());
         let warnings = insecure_calendar_warnings(cfg);
         for (name, calendar) in &cfg.calendars {
             let password = resolve_password(calendar.password.as_deref(), &calendar.password_cmd)
                 .with_context(|| format!("calendar {name:?}: resolving password_cmd"))?;
-            let mut client = CalDavClient::new(calendar, &password)
-                .with_context(|| format!("calendar {name:?}: building the CalDAV client"))?;
-            let events = client
-                .search(start, end)
-                .with_context(|| format!("calendar {name:?}: searching today"))?;
-            details.push(format!("{name}: {} event(s) today", events.len()));
+            let detail = probe_calendar(calendar, &password)
+                .with_context(|| format!("calendar {name:?}"))?;
+            details.push(format!("{name}: {detail}"));
         }
         let details = details.join("; ");
         if warnings.is_empty() {
@@ -371,20 +263,178 @@ impl Probes for RealProbes<'_> {
     /// journal is enabled the prompt and schema carry the same project
     /// summaries as production, so this cannot green-light a broken registry.
     fn llm(&mut self) -> Result<String> {
-        let model = self.cfg()?.llm.model.clone();
         let cfg = self.cfg()?;
         let cats = self.cats()?;
         let projects = llm_projects(cfg, self.paths)?;
-        let mut client = LlmClient::new(cfg.llm.clone(), cats.clone(), projects)
-            .context("building the LLM client")?;
-        let classification = client
-            .classify(&check_message())
-            .with_context(|| format!("classifying a check message with model {model:?}"))?;
-        Ok(format!(
-            "model {model:?} answered {:?} ({:.2})",
-            classification.category, classification.confidence
-        ))
+        probe_llm(&cfg.llm, cats, &projects)
     }
+}
+
+/// Connect to one account and return its IMAP `LIST` result.
+///
+/// The wizard uses this to offer watch folders; both probes below share it so
+/// no caller has to reconnect just to list folders.
+pub(crate) fn imap_folders(acct: &AccountConfig, password: &str) -> Result<Vec<String>> {
+    let mut session = ImapSession::connect(acct, password)
+        .with_context(|| format!("connecting to {}", acct.host))?;
+    session.list().context("listing folders")
+}
+
+/// One account's connectivity probe: resolve the password, connect, and
+/// `LIST`. Folder verification is [`probe_account`]'s job; the wizard needs
+/// the list before it can choose watch folders.
+#[allow(dead_code)] // Task 5 (setup IMAP step) is the first non-test caller.
+pub(crate) fn probe_imap(acct: &AccountConfig, password: &str) -> Result<String> {
+    let folders = imap_folders(acct, password)?;
+    Ok(format!("{} folder(s)", folders.len()))
+}
+
+/// One configured account: resolve `password_cmd`, connect, `LIST`, and
+/// verify every watched folder and action/trash destination exists (spec §6).
+pub(crate) fn probe_account(
+    name: &str,
+    acct: &AccountConfig,
+    cfg: &Config,
+    cats: &CategorySet,
+) -> Result<String> {
+    let password = resolve_password(acct.password.as_deref(), &acct.password_cmd)
+        .with_context(|| format!("account {name:?}: resolving password_cmd"))?;
+    let folders = imap_folders(acct, &password).with_context(|| format!("account {name:?}"))?;
+    verify_account_folders(name, cfg, cats, &folders)?;
+    Ok(format!("{name}: {} folder(s)", folders.len()))
+}
+
+/// One calendar: build the real client and search today's window. The
+/// insecure-URL warning stays with the caller because it is a config-wide
+/// concern, not a calendar result.
+pub(crate) fn probe_calendar(cal: &CalendarConfig, password: &str) -> Result<String> {
+    let (start, end) = today(Utc::now());
+    let mut client = CalDavClient::new(cal, password).context("building the CalDAV client")?;
+    let events = client.search(start, end).context("searching today")?;
+    Ok(format!("{} event(s) today", events.len()))
+}
+
+/// One minimal classification request through the production client: the
+/// same authentication, negotiation, prompt, and schema as real mail.
+pub(crate) fn probe_llm(
+    cfg: &LlmConfig,
+    cats: &CategorySet,
+    projects: &[ProjectSummary],
+) -> Result<String> {
+    let model = cfg.model.clone();
+    let mut client = LlmClient::new(cfg.clone(), cats.clone(), projects.to_vec())
+        .context("building the LLM client")?;
+    let classification = client
+        .classify(&check_message())
+        .with_context(|| format!("classifying a check message with model {model:?}"))?;
+    Ok(format!(
+        "model {model:?} answered {:?} ({:.2})",
+        classification.category, classification.confidence
+    ))
+}
+
+/// The configured notification backend must be runnable: `notify-send` for
+/// `desktop`, an existing program for `command`, nothing for `none`.
+pub(crate) fn probe_notifications(cfg: &NotifyConfig) -> Result<String> {
+    match cfg.backend {
+        NotifyBackend::Desktop => {
+            let output = std::process::Command::new("notify-send")
+                .arg("--version")
+                .output()
+                .context("running notify-send --version")?;
+            if !output.status.success() {
+                bail!("notify-send --version exited with {}", output.status);
+            }
+            let version = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            Ok(if version.is_empty() {
+                "notify-send".to_string()
+            } else {
+                version
+            })
+        }
+        NotifyBackend::Command => {
+            let path = cfg
+                .command_path
+                .as_deref()
+                .context("notify.backend = \"command\" requires notify.command_path")?;
+            if !Path::new(path).is_file() {
+                bail!("notify.command_path {path:?} is not a file");
+            }
+            Ok(format!("command backend {path}"))
+        }
+        NotifyBackend::None => Ok("disabled (backend = none)".to_string()),
+    }
+}
+
+/// One S/MIME-enabled account: the OpenSSL and NSS tools must run, the
+/// configured identity must resolve to one certificate with a private key,
+/// and the trust bundle must load. Nothing is decrypted and no password or
+/// key is printed. A plain or disabled account yields the empty string.
+pub(crate) fn probe_smime(acct: &AccountConfig) -> Result<String> {
+    let Some(smime_cfg) = acct.smime.as_ref().filter(|smime| smime.enabled) else {
+        return Ok(String::new());
+    };
+    let tools = smime::tool_version(smime_cfg)
+        .context("probing the S/MIME tools (install nss-tools for certutil and pk12util)")?;
+    let identity = smime::resolve_identity(smime_cfg)
+        .with_context(|| format!("resolving the S/MIME identity {:?}", smime_cfg.identity))?;
+    let key =
+        smime::key_present(smime_cfg, &identity).context("checking the S/MIME private key")?;
+    let key_note = match key {
+        Some(true) => "private key present".to_string(),
+        Some(false) => bail!(
+            "the S/MIME private key for {:?} is missing from {}",
+            identity.nickname,
+            smime::expand_path(&smime_cfg.nss_db).display()
+        ),
+        None => "key not verified".to_string(),
+    };
+    let openssl = smime::version(smime_cfg).context("probing OpenSSL")?;
+    let trust = smime::trusted_ca_bundle(smime_cfg).context("loading the S/MIME trust bundle")?;
+    let tools = tools.lines().collect::<Vec<_>>().join(", ");
+    let trust = match trust {
+        Some(bundle) => format!("{} bytes of trusted signer certs", bundle.len()),
+        None => "no trusted signer certs".to_string(),
+    };
+    Ok(format!(
+        "identity {:?}; {tools}; openssl {}: {openssl}; {key_note}; {trust}",
+        identity.nickname, smime_cfg.openssl
+    ))
+}
+
+/// Discover every journal project and validate each thread file. A disabled
+/// journal is an empty, filesystem-free success; when it is enabled a
+/// discovery or thread failure names the offending path. Nothing is written.
+pub(crate) fn probe_journal(cfg: &JournalConfig, paths: &Paths) -> Result<String> {
+    if !cfg.enabled {
+        return Ok(String::new());
+    }
+    let root = paths.journal_root(cfg).context("resolving journal.root")?;
+    let registry = JournalRegistry::discover(&root)
+        .with_context(|| format!("discovering journal projects under {}", root.display()))?;
+    let store = JournalStore::new(root);
+    let mut threads = 0;
+    for project in registry.projects.values() {
+        threads += store
+            .validate_threads(&project.slug)
+            .with_context(|| format!("validating journal project {:?}", project.slug))?;
+    }
+    let projects = registry.projects.len();
+    let enabled = registry
+        .projects
+        .values()
+        .filter(|project| project.enabled)
+        .count();
+    let project_noun = if projects == 1 { "project" } else { "projects" };
+    let thread_noun = if threads == 1 { "thread" } else { "threads" };
+    Ok(format!(
+        "{projects} {project_noun} ({enabled} enabled), {threads} {thread_noun}"
+    ))
 }
 
 /// The enabled project summaries the production classifier prompt carries.
@@ -1091,6 +1141,193 @@ exit 0"#,
         probes.cfg = Some(Config::parse(NOTIFY_NONE).unwrap());
 
         assert_eq!(probes.notifications().unwrap(), "disabled (backend = none)");
+    }
+
+    /// A config with the command notification backend and the given path.
+    fn command_notify(command_path: Option<&str>) -> Config {
+        let mut cfg = Config::parse(NOTIFY_NONE).unwrap();
+        cfg.notify.backend = NotifyBackend::Command;
+        cfg.notify.command_path = command_path.map(str::to_string);
+        cfg
+    }
+
+    #[test]
+    fn probe_notifications_none_is_disabled() {
+        let cfg = Config::parse(NOTIFY_NONE).unwrap();
+        assert_eq!(
+            probe_notifications(&cfg.notify).unwrap(),
+            "disabled (backend = none)"
+        );
+    }
+
+    #[test]
+    fn notifications_delegates_to_the_free_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let cfg = Config::parse(NOTIFY_NONE).unwrap();
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(cfg.clone());
+
+        assert_eq!(
+            probes.notifications().unwrap(),
+            probe_notifications(&cfg.notify).unwrap()
+        );
+    }
+
+    #[test]
+    fn probe_notifications_command_requires_a_path() {
+        let cfg = command_notify(None);
+        let err = probe_notifications(&cfg.notify).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("requires notify.command_path"),
+            "unexpected error: {err:#}"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(cfg);
+        let delegated = probes.notifications().unwrap_err();
+        assert_eq!(format!("{delegated:#}"), format!("{err:#}"));
+    }
+
+    #[test]
+    fn probe_notifications_command_rejects_a_missing_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing-notifier");
+        let cfg = command_notify(missing.to_str());
+        let err = probe_notifications(&cfg.notify).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("is not a file"),
+            "unexpected error: {err:#}"
+        );
+
+        let paths = Paths::under(tmp.path());
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(cfg);
+        let delegated = probes.notifications().unwrap_err();
+        assert_eq!(format!("{delegated:#}"), format!("{err:#}"));
+    }
+
+    /// The `PATH` mutation runs in a child test process for the same reason
+    /// as `notify::tests::missing_notify_send_is_logged_not_fatal`: a
+    /// process-global `PATH` change would race with parallel tests.
+    #[test]
+    fn probe_notifications_reports_the_fake_notify_send_version() {
+        if std::env::var_os("KRANTZ_SELFTEST_NOTIFY_PROBE").is_none() {
+            let _lock = crate::smime::test_support::lock_fake_tools();
+            let dir = tempfile::tempdir().unwrap();
+            let fake = script(
+                dir.path(),
+                "notify-send",
+                "printf '%s\\n' 'notify-send 9.9.9' 'ignored'",
+            );
+            assert!(Path::new(&fake).is_file());
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("KRANTZ_SELFTEST_NOTIFY_PROBE", "1")
+                .env("KRANTZ_FAKE_NOTIFY_DIR", dir.path())
+                .args([
+                    "--exact",
+                    "check::tests::probe_notifications_reports_the_fake_notify_send_version",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "child test process failed: {status}");
+            return;
+        }
+
+        let dir = std::env::var_os("KRANTZ_FAKE_NOTIFY_DIR").unwrap();
+        // SAFETY: this is a dedicated child test process; nothing else here
+        // reads PATH concurrently.
+        unsafe { std::env::set_var("PATH", &dir) };
+        let cfg = Config::parse(NOTIFY_NONE).unwrap();
+        let mut desktop = cfg.notify.clone();
+        desktop.backend = NotifyBackend::Desktop;
+
+        let detail = probe_notifications(&desktop).unwrap();
+        assert_eq!(detail, "notify-send 9.9.9");
+
+        let paths = Paths::under(std::path::Path::new(&dir));
+        let mut probes = RealProbes::new(&paths);
+        let mut real_cfg = cfg;
+        real_cfg.notify = desktop;
+        probes.cfg = Some(real_cfg);
+        assert_eq!(probes.notifications().unwrap(), detail);
+    }
+
+    #[test]
+    fn probe_journal_is_empty_when_the_journal_is_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let cfg = Config::parse(NOTIFY_NONE).unwrap();
+
+        assert_eq!(probe_journal(&cfg.journal, &paths).unwrap(), "");
+        assert!(
+            !journal_root(&paths).exists(),
+            "a disabled journal must not touch the filesystem"
+        );
+
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(cfg);
+        assert_eq!(probes.journal().unwrap(), "");
+    }
+
+    #[test]
+    fn journal_probe_delegates_to_the_free_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let root = journal_root(&paths);
+        let project = journal_project(&root, "krantz", JOURNAL_PROJECT);
+        journal_project(&root, "side", JOURNAL_DISABLED_PROJECT);
+        journal_thread(&project, "2026-11-28-imap-timeouts", JOURNAL_THREAD);
+        let cfg = Config::parse(JOURNAL_ENABLED).unwrap();
+
+        let free = probe_journal(&cfg.journal, &paths).unwrap();
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(cfg);
+        assert_eq!(probes.journal().unwrap(), free);
+    }
+
+    #[test]
+    fn probe_smime_is_empty_when_absent_or_disabled() {
+        let absent = Config::parse(WITH_ACCOUNT).unwrap();
+        let account = absent.accounts.get("work").unwrap();
+        assert_eq!(probe_smime(account).unwrap(), "");
+
+        let mut disabled = Config::parse(WITH_SMIME_ACCOUNT).unwrap();
+        disabled
+            .accounts
+            .get_mut("work")
+            .unwrap()
+            .smime
+            .as_mut()
+            .unwrap()
+            .enabled = false;
+        let account = disabled.accounts.get("work").unwrap();
+        assert_eq!(probe_smime(account).unwrap(), "");
+
+        let paths = Paths::under(tempfile::tempdir().unwrap().path());
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(disabled);
+        assert_eq!(probes.smime().unwrap(), "");
+    }
+
+    #[test]
+    fn smime_probe_delegates_to_the_free_probe() {
+        let _fake_tool_lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let certutil = script(dir.path(), "certutil", &certutil_script(KEY_LISTING_ALICE));
+        let openssl = script(dir.path(), "openssl", OPENSSL_VERSION_SCRIPT);
+        let cfg = smime_config(dir.path(), certutil, openssl);
+        let account = cfg.accounts.get("work").unwrap();
+
+        let free = probe_smime(account).unwrap();
+        assert!(free.starts_with("identity "), "detail: {free}");
+
+        let paths = Paths::under(dir.path());
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(cfg);
+        assert_eq!(probes.smime().unwrap(), format!("work: {free}"));
     }
 
     const NOTIFY_NONE: &str = r#"
