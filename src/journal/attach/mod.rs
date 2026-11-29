@@ -7,10 +7,14 @@
 
 pub mod collect;
 pub mod pdf;
+pub mod store;
 pub mod text;
 
 pub use collect::{
     AttachmentCaps, AttachmentData, MAX_NAME_CHARS, collect, is_storable, safe_name,
 };
 pub use pdf::pdf_text;
+pub use store::{
+    AttachmentSource, FiledVersion, file_attachment, normalize_doc_stem, stage_unfiled,
+};
 pub use text::{TextExtract, extract_docx, extract_odt, extract_text};
