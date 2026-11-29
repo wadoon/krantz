@@ -18,7 +18,7 @@ pub use inspect::{review, status, why};
 pub use journal::journal;
 pub use mutate::{approve, clean, pause, reject, resume, undo};
 pub use setup::init;
-pub use setup_wizard::{Prompter, TerminalPrompter, setup};
+pub use setup_wizard::{Prompter, RealWizardProbes, TerminalPrompter, WizardProbes, setup};
 
 use anyhow::{Result, bail};
 use chrono::{SecondsFormat, Utc};

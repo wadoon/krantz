@@ -1,12 +1,13 @@
 //! `krantz setup`: the interactive setup wizard (design §3).
 
 mod draft;
+mod imap_step;
 mod prompt;
 mod secrets;
 
 pub use prompt::{Prompter, TerminalPrompter};
-// Consumed by the IMAP, calendar, and LLM steps in the later tasks; until then
-// the wizard flow does not reference these items.
+// Consumed by the IMAP, calendar, LLM, S/MIME, and journal steps. The
+// `verify_choice` re-export has no caller in the wizard yet.
 #[allow(unused_imports)]
 pub use secrets::{
     SecretBackend, SecretChoice, ask_backend, resolve_choice, store_with_terminal, verify_choice,
@@ -16,7 +17,68 @@ use std::io::IsTerminal;
 
 use anyhow::{Result, bail};
 
+use crate::categories::CategorySet;
+use crate::config::{AccountConfig, CalendarConfig, JournalConfig, LlmConfig, NotifyConfig};
+use crate::journal::ProjectSummary;
 use crate::paths::Paths;
+
+/// The connection checks the wizard shares with `krantz check` (design §6).
+///
+/// Object-safe on purpose: every step takes `&mut dyn WizardProbes`, so tests
+/// can script failures and successes without touching the network.
+pub trait WizardProbes {
+    fn probe_imap(&mut self, acct: &AccountConfig, password: &str) -> Result<String>;
+    fn imap_folders(&mut self, acct: &AccountConfig, password: &str) -> Result<Vec<String>>;
+    fn probe_calendar(&mut self, cal: &CalendarConfig, password: &str) -> Result<String>;
+    fn probe_llm(
+        &mut self,
+        cfg: &LlmConfig,
+        cats: &CategorySet,
+        projects: &[ProjectSummary],
+    ) -> Result<String>;
+    fn probe_notifications(&mut self, cfg: &NotifyConfig) -> Result<String>;
+    fn probe_smime(&mut self, acct: &AccountConfig) -> Result<String>;
+    fn probe_journal(&mut self, cfg: &JournalConfig, paths: &Paths) -> Result<String>;
+}
+
+/// The production adapter: each method delegates to the matching `check`
+/// probe, so the wizard and `krantz check` cannot disagree.
+pub struct RealWizardProbes;
+
+impl WizardProbes for RealWizardProbes {
+    fn probe_imap(&mut self, acct: &AccountConfig, password: &str) -> Result<String> {
+        crate::cli::check::probe_imap(acct, password)
+    }
+
+    fn imap_folders(&mut self, acct: &AccountConfig, password: &str) -> Result<Vec<String>> {
+        crate::cli::check::imap_folders(acct, password)
+    }
+
+    fn probe_calendar(&mut self, cal: &CalendarConfig, password: &str) -> Result<String> {
+        crate::cli::check::probe_calendar(cal, password)
+    }
+
+    fn probe_llm(
+        &mut self,
+        cfg: &LlmConfig,
+        cats: &CategorySet,
+        projects: &[ProjectSummary],
+    ) -> Result<String> {
+        crate::cli::check::probe_llm(cfg, cats, projects)
+    }
+
+    fn probe_notifications(&mut self, cfg: &NotifyConfig) -> Result<String> {
+        crate::cli::check::probe_notifications(cfg)
+    }
+
+    fn probe_smime(&mut self, acct: &AccountConfig) -> Result<String> {
+        crate::cli::check::probe_smime(acct)
+    }
+
+    fn probe_journal(&mut self, cfg: &JournalConfig, paths: &Paths) -> Result<String> {
+        crate::cli::check::probe_journal(cfg, paths)
+    }
+}
 
 /// Run the interactive wizard. Task 1 only establishes the TTY guard; the
 /// flow is added by later tasks and nothing is written here.
@@ -41,6 +103,26 @@ fn require_tty(interactive: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{JournalConfig, NotifyConfig};
+
+    #[test]
+    fn real_wizard_probes_delegate_to_the_check_functions() {
+        let mut probes = RealWizardProbes;
+        // The trait must be object-safe: every step receives this form.
+        let probes: &mut dyn WizardProbes = &mut probes;
+
+        let notify = NotifyConfig::default();
+        let expected = crate::cli::check::probe_notifications(&notify).unwrap();
+        assert_eq!(probes.probe_notifications(&notify).unwrap(), expected);
+        assert_eq!(expected, "disabled (backend = none)");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let journal = JournalConfig::default();
+        let expected = crate::cli::check::probe_journal(&journal, &paths).unwrap();
+        assert_eq!(probes.probe_journal(&journal, &paths).unwrap(), expected);
+        assert_eq!(expected, "");
+    }
 
     #[test]
     fn setup_without_a_tty_errors_and_names_krantz_init() {

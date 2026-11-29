@@ -283,7 +283,6 @@ pub(crate) fn imap_folders(acct: &AccountConfig, password: &str) -> Result<Vec<S
 /// One account's connectivity probe: resolve the password, connect, and
 /// `LIST`. Folder verification is [`probe_account`]'s job; the wizard needs
 /// the list before it can choose watch folders.
-#[allow(dead_code)] // Task 5 (setup IMAP step) is the first non-test caller.
 pub(crate) fn probe_imap(acct: &AccountConfig, password: &str) -> Result<String> {
     let folders = imap_folders(acct, password)?;
     Ok(format!("{} folder(s)", folders.len()))
