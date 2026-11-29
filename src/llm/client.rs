@@ -8,8 +8,10 @@
 //! and then tries the first configured fallback model once. Results are kept
 //! in the LRU [`Cache`].
 //!
-//! The API key (resolved from `LlmConfig::api_key_env` at construction) is
-//! only ever sent as a `Bearer` header and never logged.
+//! The API key (resolved from `LlmConfig::api_key_env`, or from
+//! `LlmConfig::api_key_cmd` via [`crate::secrets::resolve`] when the env name
+//! is absent, at construction) is only ever sent as a `Bearer` header and
+//! never logged.
 
 use std::fmt;
 use std::io::Read;
@@ -135,8 +137,8 @@ pub struct LlmClient {
     /// The richest `response_format` the endpoint accepted so far; a 400
     /// that rejects `response_format` steps this down (sticky).
     format: ResponseFormat,
-    /// Bearer token from `cfg.api_key_env`, `None` when the variable is
-    /// unset or empty. Never logged.
+    /// Bearer token from `cfg.api_key_env` or `cfg.api_key_cmd`, `None` when
+    /// neither supplies one. Never logged.
     api_key: Option<String>,
     /// Whether a classification was inserted since the last `save_cache`.
     cache_dirty: bool,
@@ -207,8 +209,9 @@ enum PromptKind {
 impl LlmClient {
     /// Build a client for `cfg`'s endpoint.
     ///
-    /// The API key is read from `cfg.api_key_env` once, here: an unset or
-    /// empty variable means the request goes out without an
+    /// The API key is read once, here: from `cfg.api_key_env` when set, or
+    /// otherwise from `cfg.api_key_cmd`. An unset or empty environment
+    /// variable (with no command) means the request goes out without an
     /// `Authorization` header (allowed for local endpoints, spec §6).
     pub fn new(cfg: LlmConfig, cats: CategorySet, projects: Vec<ProjectSummary>) -> Result<Self> {
         let url = format!(
@@ -235,6 +238,17 @@ impl LlmClient {
                     log::debug!("using API key from env {var}");
                     Some(key)
                 }
+            }
+            None if !cfg.api_key_cmd.is_empty() => {
+                let key = crate::secrets::resolve(&cfg.api_key_cmd)
+                    .with_context(|| "resolving llm.api_key_cmd")?;
+                let key = key.trim();
+                if key.is_empty() {
+                    bail!("llm.api_key_cmd produced an empty API key");
+                }
+                // Log only that a command supplied the key; never its output.
+                log::debug!("using API key from llm.api_key_cmd");
+                Some(key.to_owned())
             }
             None => None,
         };
@@ -815,5 +829,132 @@ mod tests {
     fn circuit_marker_is_detected_through_context() {
         let err = anyhow::anyhow!("{}", CIRCUIT_UNAVAILABLE).context("classification failed");
         assert!(is_temporarily_unavailable(&err));
+    }
+
+    // --- API key from a secret command ---
+
+    fn test_cats() -> CategorySet {
+        CategorySet::parse(include_str!("../../testdata/categories/basic.md")).unwrap()
+    }
+
+    fn test_cfg(base_url: &str) -> LlmConfig {
+        LlmConfig {
+            base_url: base_url.into(),
+            model: "test-model".into(),
+            api_key_env: None,
+            api_key_cmd: Vec::new(),
+            timeout_seconds: 5,
+            max_input_chars: 1000,
+            max_response_bytes: 65536,
+            temperature: 0.0,
+            fallback_models: vec![],
+            send_body: true,
+        }
+    }
+
+    fn extracted() -> Extracted {
+        Extracted {
+            message_id: "<m1@example.org>".into(),
+            from: "Alice <alice@example.org>".into(),
+            to: String::new(),
+            cc: None,
+            reply_to: None,
+            subject: "Invoice 2026-11".into(),
+            date: "Sun, 28 Nov 2026 09:00:00 +0100".into(),
+            list_id: None,
+            text: "Please find the attached invoice.".into(),
+            ics: None,
+            attachments: Vec::new(),
+            smime: Default::default(),
+        }
+    }
+
+    fn fake_command(dir: &std::path::Path, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("api-key.sh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn completion(content: &str) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "cmpl-1",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "test-model",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": content },
+                "finish_reason": "stop",
+            }],
+        }))
+    }
+
+    #[tokio::test]
+    // The fake-tool lock is a std mutex by design (the documented guard shared
+    // with the S/MIME unit tests); it must stay held for the whole test.
+    #[allow(clippy::await_holding_lock)]
+    async fn api_key_from_command_is_sent_as_bearer() {
+        let _lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_command(dir.path(), "printf 'cmd-secret\\n'");
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(completion(
+                r#"{"category":"invoice","confidence":0.9,"reason":"r"}"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let mut cfg = test_cfg(&server.uri());
+        cfg.api_key_cmd = vec![script];
+        let mut client = LlmClient::new(cfg, test_cats(), vec![]).unwrap();
+        client.classify(&extracted()).unwrap();
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0]
+                .headers
+                .get("Authorization")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "Bearer cmd-secret"
+        );
+    }
+
+    #[tokio::test]
+    async fn whitespace_only_command_output_is_an_error() {
+        let _lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_command(dir.path(), "printf '   \\n'");
+        let mut cfg = test_cfg("http://127.0.0.1:1");
+        cfg.api_key_cmd = vec![script];
+        let err = LlmClient::new(cfg, test_cats(), vec![]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("empty"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failing_command_is_contextual_and_does_not_leak_output() {
+        let _lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_command(dir.path(), "printf 'leaky-secret\\n'; exit 7");
+        let mut cfg = test_cfg("http://127.0.0.1:1");
+        cfg.api_key_cmd = vec![script];
+        let err = LlmClient::new(cfg, test_cats(), vec![]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("resolving llm.api_key_cmd"), "{msg}");
+        assert!(
+            !msg.contains("leaky-secret"),
+            "command output leaked: {msg}"
+        );
     }
 }

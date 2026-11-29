@@ -46,6 +46,7 @@ impl Draft {
                 base_url: "http://127.0.0.1:11434/v1".into(),
                 model: "qwen2.5:7b-instruct".into(),
                 api_key_env: None,
+                api_key_cmd: Vec::new(),
                 timeout_seconds: 60,
                 max_input_chars: 6000,
                 max_response_bytes: 65536,

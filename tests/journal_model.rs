@@ -31,6 +31,7 @@ fn cfg(base_url: &str) -> LlmConfig {
         base_url: base_url.into(),
         model: "test-model".into(),
         api_key_env: None,
+        api_key_cmd: Vec::new(),
         timeout_seconds: 5,
         max_input_chars: 1000,
         max_response_bytes: 1_000_000,

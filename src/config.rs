@@ -67,6 +67,10 @@ pub struct LlmConfig {
     /// allowed for local endpoints.
     #[serde(default)]
     pub api_key_env: Option<String>,
+    /// Program + argv whose stdout is the API key; empty means none. Mutually
+    /// exclusive with `api_key_env`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_key_cmd: Vec<String>,
     #[serde(default = "default_llm_timeout_seconds")]
     pub timeout_seconds: u64,
     pub max_input_chars: usize,
@@ -390,6 +394,11 @@ impl Config {
                 self.llm.base_url
             );
         }
+        if self.llm.api_key_env.is_some() && !self.llm.api_key_cmd.is_empty() {
+            bail!(
+                "llm.api_key_env and llm.api_key_cmd are mutually exclusive; set only one of them"
+            );
+        }
         Ok(())
     }
 
@@ -671,6 +680,53 @@ mod tests {
         let c = Config::parse(full_toml()).unwrap();
         assert_eq!(c.accounts["work"].port, 993);
         assert_eq!(c.general.poll_interval_seconds, 60);
+    }
+
+    #[test]
+    fn parses_and_round_trips_api_key_cmd() {
+        let toml = full_toml().replace(
+            "api_key_env = \"KRANTZ_API_KEY\"     # empty allowed for local endpoints",
+            "api_key_cmd = [\"secret-tool\", \"lookup\", \"service\", \"krantz\", \"llm\"]",
+        );
+        let c = Config::parse(&toml).unwrap();
+        assert_eq!(c.llm.api_key_env, None);
+        assert_eq!(
+            c.llm.api_key_cmd,
+            vec!["secret-tool", "lookup", "service", "krantz", "llm"]
+        );
+
+        let serialized = toml::to_string(&c).unwrap();
+        assert!(serialized.contains("api_key_cmd"), "{serialized}");
+        assert_eq!(Config::parse(&serialized).unwrap(), c);
+    }
+
+    #[test]
+    fn empty_api_key_cmd_is_omitted_from_serialized_toml() {
+        let c = Config::parse(full_toml()).unwrap();
+        assert!(c.llm.api_key_cmd.is_empty());
+        let serialized = toml::to_string(&c).unwrap();
+        assert!(
+            !serialized.contains("api_key_cmd"),
+            "empty api_key_cmd must be omitted: {serialized}"
+        );
+    }
+
+    #[test]
+    fn rejects_both_api_key_sources() {
+        let toml = full_toml().replace(
+            "api_key_env = \"KRANTZ_API_KEY\"     # empty allowed for local endpoints",
+            "api_key_env = \"KRANTZ_API_KEY\"\napi_key_cmd = [\"secret-tool\", \"lookup\"]",
+        );
+        let err = parse_error(&toml);
+        assert!(err.contains("api_key_env"), "unexpected error: {err}");
+        assert!(err.contains("api_key_cmd"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn env_only_api_key_config_still_parses() {
+        let c = Config::parse(full_toml()).unwrap();
+        assert_eq!(c.llm.api_key_env.as_deref(), Some("KRANTZ_API_KEY"));
+        assert!(c.llm.api_key_cmd.is_empty());
     }
 
     #[test]
