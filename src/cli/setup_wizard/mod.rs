@@ -44,6 +44,7 @@ pub(crate) trait WizardProbes {
     ) -> Result<String>;
     fn probe_notifications(&mut self, cfg: &NotifyConfig) -> Result<String>;
     fn probe_smime(&mut self, acct: &AccountConfig) -> Result<String>;
+    fn probe_smime_tools(&mut self, cfg: &SmimeConfig) -> Result<String>;
     fn list_smime_identities(&mut self, cfg: &SmimeConfig) -> Result<Vec<String>>;
     fn probe_journal(&mut self, cfg: &JournalConfig, paths: &Paths) -> Result<String>;
 }
@@ -81,6 +82,12 @@ impl WizardProbes for RealWizardProbes {
 
     fn probe_smime(&mut self, acct: &AccountConfig) -> Result<String> {
         crate::cli::check::probe_smime(acct)
+    }
+
+    fn probe_smime_tools(&mut self, cfg: &SmimeConfig) -> Result<String> {
+        let tools = crate::smime::tool_version(cfg)?;
+        let openssl = crate::smime::version(cfg)?;
+        Ok(format!("{tools}\nopenssl: {openssl}"))
     }
 
     fn list_smime_identities(&mut self, cfg: &SmimeConfig) -> Result<Vec<String>> {
@@ -181,6 +188,46 @@ mod tests {
         assert_eq!(
             probes.probe_smime(&account).unwrap(),
             crate::cli::check::probe_smime(&account).unwrap()
+        );
+    }
+
+    #[test]
+    fn real_wizard_probes_list_smime_identities_delegates() {
+        use crate::config::SmimeConfig;
+
+        let _lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let certutil = dir.path().join("certutil");
+        std::fs::write(
+            &certutil,
+            "#!/bin/sh\ncat <<'LIST'\n\
+             Certificate Nickname                                         Trust Attributes\n\
+             \x20                                                            SSL,S/MIME,JAR/XPI\n\
+             \n\
+             Alice                                                        u,u,u\n\
+             Root CA                                                      C,C,C\n\
+             LIST\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&certutil).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&certutil, perms).unwrap();
+        }
+        let cfg = SmimeConfig {
+            certutil: certutil.to_string_lossy().into_owned(),
+            ..SmimeConfig::default()
+        };
+
+        let mut probes = RealWizardProbes;
+        let identities = probes.list_smime_identities(&cfg).unwrap();
+        assert_eq!(identities, ["Alice"]);
+        assert_eq!(
+            crate::smime::list_identities(&cfg).unwrap(),
+            identities,
+            "the adapter must delegate to the shared listing"
         );
     }
 

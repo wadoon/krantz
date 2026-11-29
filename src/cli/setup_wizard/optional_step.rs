@@ -1,8 +1,9 @@
 //! The optional S/MIME and project-journal steps (design §3, §6, §7).
 //!
 //! Both steps collect settings and prove them with the same probes
-//! `krantz check` runs. Neither writes anything: Task 8 calls [`install`] and
-//! then [`write_journal_project`] after the final confirmation.
+//! `krantz check` runs. Neither writes config or journal files: Task 8 calls
+//! [`install`] and then [`write_journal_project`] after the final confirmation.
+//! The S/MIME step does store a keyring/pass entry for the NSS password.
 //!
 //! [`install`]: super::draft::install
 
@@ -39,8 +40,16 @@ pub fn smime(p: &mut dyn Prompter, probes: &mut dyn WizardProbes, draft: &mut Dr
         return Ok(());
     }
 
-    let account_name = choose_account(p, draft)?;
+    // Design §3 gates the whole step on the tools. Check before the account,
+    // DB path, or secret prompts so a missing nss-tools/openssl leaves no
+    // keyring entry behind.
     let defaults = SmimeConfig::default();
+    if let Err(err) = probes.probe_smime_tools(&defaults) {
+        println!("Skipping S/MIME: {err:#}");
+        return Ok(());
+    }
+
+    let account_name = choose_account(p, draft)?;
     let nss_db = p.ask("NSS database path", Some(&defaults.nss_db))?;
     let mut cfg = SmimeConfig {
         enabled: true,
@@ -48,34 +57,13 @@ pub fn smime(p: &mut dyn Prompter, probes: &mut dyn WizardProbes, draft: &mut Dr
         ..defaults
     };
 
+    // Identity before secret: the account's identity must exist before any
+    // keyring/pass entry is created.
+    cfg.identity = ask_identity(p, probes, &mut cfg)?;
+
     let backend = ask_backend(p)?;
     let choice = store_with_terminal(backend, "nss", &account_name, p)?;
     cfg.password_cmd = choice.password_cmd;
-
-    // A successful listing may still be empty: no personal certificate is a
-    // failure with the same retry/edit/abort menu as a tool error.
-    let identity = loop {
-        match probes.list_smime_identities(&cfg) {
-            Ok(identities) if identities.is_empty() => {
-                let err = anyhow!(
-                    "no personal S/MIME certificate was found in the NSS database {}",
-                    cfg.nss_db
-                );
-                match failure_choice(p, "S/MIME identity", &err)? {
-                    FailureChoice::Retry => continue,
-                    FailureChoice::Edit => cfg.nss_db = ask_nss_db(p, &cfg.nss_db)?,
-                    FailureChoice::Abort => return Err(err),
-                }
-            }
-            Ok(identities) => break choose_identity(p, identities)?,
-            Err(err) => match failure_choice(p, "listing S/MIME identities", &err)? {
-                FailureChoice::Retry => continue,
-                FailureChoice::Edit => cfg.nss_db = ask_nss_db(p, &cfg.nss_db)?,
-                FailureChoice::Abort => return Err(err),
-            },
-        }
-    };
-    cfg.identity = identity;
 
     // Probe a clone of the account; the draft is assigned only after success.
     loop {
@@ -89,6 +77,7 @@ pub fn smime(p: &mut dyn Prompter, probes: &mut dyn WizardProbes, draft: &mut Dr
             Err(err) => match failure_choice(p, "S/MIME", &err)? {
                 FailureChoice::Retry => continue,
                 FailureChoice::Edit => {
+                    cfg.nss_db = ask_nss_db(p, &cfg.nss_db)?;
                     cfg.identity = ask_identity(p, probes, &mut cfg)?;
                 }
                 FailureChoice::Abort => return Err(err),
@@ -131,23 +120,34 @@ fn choose_identity(p: &mut dyn Prompter, mut identities: Vec<String>) -> Result<
     Ok(identities.swap_remove(index))
 }
 
-/// Re-read the identity from a fresh listing after the user edits the NSS DB.
+/// List identities until one is chosen; a failed or empty listing offers the
+/// shared retry/edit/abort menu. Edit re-asks the NSS DB path.
 fn ask_identity(
     p: &mut dyn Prompter,
     probes: &mut dyn WizardProbes,
     cfg: &mut SmimeConfig,
 ) -> Result<String> {
     loop {
-        cfg.nss_db = ask_nss_db(p, &cfg.nss_db)?;
         match probes.list_smime_identities(cfg) {
             Ok(identities) if !identities.is_empty() => {
                 return choose_identity(p, identities);
             }
-            Ok(_) => println!(
-                "No personal S/MIME certificate was found in the NSS database {}",
-                cfg.nss_db
-            ),
-            Err(err) => println!("fail: listing S/MIME identities: {err:#}"),
+            Ok(_) => {
+                let err = anyhow!(
+                    "no personal S/MIME certificate was found in the NSS database {}",
+                    cfg.nss_db
+                );
+                match failure_choice(p, "S/MIME identity", &err)? {
+                    FailureChoice::Retry => continue,
+                    FailureChoice::Edit => cfg.nss_db = ask_nss_db(p, &cfg.nss_db)?,
+                    FailureChoice::Abort => return Err(err),
+                }
+            }
+            Err(err) => match failure_choice(p, "listing S/MIME identities", &err)? {
+                FailureChoice::Retry => continue,
+                FailureChoice::Edit => cfg.nss_db = ask_nss_db(p, &cfg.nss_db)?,
+                FailureChoice::Abort => return Err(err),
+            },
         }
     }
 }
@@ -166,28 +166,31 @@ pub fn journal(
     draft.journal.root = ask_journal_root(p, &draft.journal.root)?;
     draft.journal.enabled = true;
 
-    let root = paths.journal_root(&draft.journal)?;
-    if root.exists() {
-        loop {
-            match probes.probe_journal(&draft.journal, paths) {
-                Ok(detail) => {
-                    println!("ok: journal: {detail}");
-                    break;
-                }
-                Err(err) => match failure_choice(p, "journal", &err)? {
-                    FailureChoice::Retry => continue,
-                    FailureChoice::Edit => {
-                        draft.journal.root = ask_journal_root(p, &draft.journal.root)?;
-                    }
-                    FailureChoice::Abort => return Err(err),
-                },
-            }
+    // Re-resolve after every edit: a new root may be missing and must not be
+    // probed, while an existing one is.
+    let mut root = paths.journal_root(&draft.journal)?;
+    loop {
+        if !root.exists() {
+            println!(
+                "The journal root {} does not exist yet; it will be created at the final confirmation.",
+                root.display()
+            );
+            break;
         }
-    } else {
-        println!(
-            "The journal root {} does not exist yet; it will be created at the final confirmation.",
-            root.display()
-        );
+        match probes.probe_journal(&draft.journal, paths) {
+            Ok(detail) => {
+                println!("ok: journal: {detail}");
+                break;
+            }
+            Err(err) => match failure_choice(p, "journal", &err)? {
+                FailureChoice::Retry => continue,
+                FailureChoice::Edit => {
+                    draft.journal.root = ask_journal_root(p, &draft.journal.root)?;
+                    root = paths.journal_root(&draft.journal)?;
+                }
+                FailureChoice::Abort => return Err(err),
+            },
+        }
     }
 
     if !p.confirm("Create a first project now?", true)? {
@@ -219,14 +222,16 @@ pub fn journal(
     Ok(())
 }
 
-/// An absolute path or one starting with `~/`.
+/// An absolute path, `~`, or one starting with `~/`.
 fn ask_journal_root(p: &mut dyn Prompter, default: &str) -> Result<String> {
     loop {
         let root = p.ask("Journal root", Some(default))?;
-        if root.starts_with("~/") || Path::new(&root).is_absolute() {
+        if root == "~" || root.starts_with("~/") || Path::new(&root).is_absolute() {
             return Ok(root);
         }
-        println!("The journal root must be an absolute path or start with \"~/\": {root:?}");
+        println!(
+            "The journal root must be an absolute path, \"~\", or start with \"~/\": {root:?}"
+        );
     }
 }
 
@@ -276,14 +281,18 @@ pub fn write_journal_project(paths: &Paths, draft: &Draft) -> Result<Option<Path
     if !draft.journal.enabled {
         return Ok(None);
     }
+    let root = paths.journal_root(&draft.journal)?;
     let Some(project) = draft.journal_project.as_ref() else {
+        // An enabled journal with no first project still needs its root: an
+        // empty existing root is valid, a missing one is not.
+        create_dir_all_0700(&root)
+            .with_context(|| format!("creating the journal root {}", root.display()))?;
         return Ok(None);
     };
     if !is_valid_slug(&project.slug) {
         bail!("project slug {:?} must match [a-z0-9-]+", project.slug);
     }
 
-    let root = paths.journal_root(&draft.journal)?;
     let dir = root.join(&project.slug);
     let path = dir.join("PROJECT.md");
     if path.exists() {
@@ -330,6 +339,10 @@ mod tests {
         smime_accounts: Vec<AccountConfig>,
         smime_failures: usize,
 
+        tools_calls: usize,
+        tools_configs: Vec<SmimeConfig>,
+        tools_error: Option<String>,
+
         journal_calls: usize,
         journal_configs: Vec<JournalConfig>,
         journal_failures: usize,
@@ -372,6 +385,15 @@ mod tests {
                 bail!("simulated S/MIME probe failure");
             }
             Ok("certutil: fake, pk12util: fake".into())
+        }
+
+        fn probe_smime_tools(&mut self, cfg: &SmimeConfig) -> Result<String> {
+            self.tools_calls += 1;
+            self.tools_configs.push(cfg.clone());
+            if let Some(message) = &self.tools_error {
+                bail!("{message}");
+            }
+            Ok("certutil: fake\npk12util: fake\nopenssl: fake".into())
         }
 
         fn list_smime_identities(&mut self, cfg: &SmimeConfig) -> Result<Vec<String>> {
@@ -428,8 +450,7 @@ mod tests {
         (lock, path.to_string_lossy().into_owned())
     }
 
-    /// The prompts through the `command` secret backend, up to the identity
-    /// listing.
+    /// The prompts after the identity step: the `command` secret backend.
     fn smime_answers(program: &str) -> Vec<Answer> {
         vec![
             Answer::Text("y".into()),     // Configure S/MIME?
@@ -471,6 +492,7 @@ mod tests {
 
         assert_eq!(probes.listing_calls, 0);
         assert_eq!(probes.smime_calls, 0);
+        assert_eq!(probes.tools_calls, 0);
         assert!(draft.accounts.is_empty());
     }
 
@@ -483,8 +505,29 @@ mod tests {
         smime(&mut p, &mut probes, &mut draft).unwrap();
 
         assert!(draft.accounts["work"].smime.is_none());
+        assert_eq!(probes.tools_calls, 0);
         assert_eq!(probes.listing_calls, 0);
         assert_eq!(probes.smime_calls, 0);
+    }
+
+    #[test]
+    fn missing_smime_tools_skip_without_any_prompt_or_secret() {
+        // Only the consent answer is scripted: any further prompt would make
+        // the scripted prompter fail the test.
+        let mut p = ScriptedPrompter::new([Answer::Text("y".into())]);
+        let mut probes = FakeProbes {
+            tools_error: Some("certutil: No such file or directory".into()),
+            ..Default::default()
+        };
+        let mut draft = draft_with_account("work");
+
+        smime(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(probes.tools_calls, 1);
+        assert_eq!(probes.tools_configs[0], SmimeConfig::default());
+        assert_eq!(probes.listing_calls, 0);
+        assert_eq!(probes.smime_calls, 0);
+        assert!(draft.accounts["work"].smime.is_none());
     }
 
     #[test]
@@ -558,7 +601,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_lock, program) = secret_script(dir.path(), "nss-secret");
         let mut answers = smime_answers(&program);
-        answers.push(Answer::Index(1)); // Bob
+        answers.insert(2, Answer::Index(1)); // Bob
         let mut p = ScriptedPrompter::new(answers);
         let mut probes = FakeProbes {
             identities: vec!["Alice".into(), "Bob".into()],
@@ -578,9 +621,15 @@ mod tests {
     fn a_failed_identity_listing_offers_edit_and_reasks_the_db_path() {
         let dir = tempfile::tempdir().unwrap();
         let (_lock, program) = secret_script(dir.path(), "nss-secret");
-        let mut answers = smime_answers(&program);
-        answers.push(Answer::Index(1)); // Edit
-        answers.push(Answer::Text("/srv/nssdb".into()));
+        let answers = vec![
+            Answer::Text("y".into()),
+            Answer::Text(String::new()), // NSS DB path: default
+            Answer::Index(1),            // Edit
+            Answer::Text("/srv/nssdb".into()),
+            Answer::Index(2),              // secret backend: command
+            Answer::Text(program.clone()), // secret program
+            Answer::Text(String::new()),   // secret arguments
+        ];
         let mut p = ScriptedPrompter::new(answers);
         let mut probes = FakeProbes {
             listing_results: vec![Err("simulated certutil failure".into())],
@@ -601,9 +650,15 @@ mod tests {
     fn an_empty_identity_listing_is_a_failure_that_can_be_edited() {
         let dir = tempfile::tempdir().unwrap();
         let (_lock, program) = secret_script(dir.path(), "nss-secret");
-        let mut answers = smime_answers(&program);
-        answers.push(Answer::Index(1)); // Edit
-        answers.push(Answer::Text("/srv/nssdb".into()));
+        let answers = vec![
+            Answer::Text("y".into()),
+            Answer::Text(String::new()), // NSS DB path: default
+            Answer::Index(1),            // Edit
+            Answer::Text("/srv/nssdb".into()),
+            Answer::Index(2),              // secret backend: command
+            Answer::Text(program.clone()), // secret program
+            Answer::Text(String::new()),   // secret arguments
+        ];
         let mut p = ScriptedPrompter::new(answers);
         let mut probes = FakeProbes {
             listing_results: vec![Ok(Vec::new())],
@@ -622,12 +677,14 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_identity_listing_can_abort_without_assigning() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_lock, program) = secret_script(dir.path(), "nss-secret");
-        let mut answers = smime_answers(&program);
-        answers.push(Answer::Index(2)); // Abort
-        let mut p = ScriptedPrompter::new(answers);
+    fn an_empty_identity_listing_can_abort_before_any_secret() {
+        // No secret-backend answers are scripted: storing one now would fail
+        // the scripted prompter before the asserted abort error.
+        let mut p = ScriptedPrompter::new([
+            Answer::Text("y".into()),
+            Answer::Text(String::new()),
+            Answer::Index(2), // Abort
+        ]);
         let mut probes = FakeProbes {
             listing_results: vec![Ok(Vec::new())],
             ..Default::default()
@@ -638,6 +695,29 @@ mod tests {
 
         assert!(
             format!("{err:#}").contains("no personal S/MIME certificate"),
+            "{err:#}"
+        );
+        assert!(draft.accounts["work"].smime.is_none());
+        assert_eq!(probes.smime_calls, 0);
+    }
+
+    #[test]
+    fn a_failed_identity_listing_can_abort_before_any_secret() {
+        let mut p = ScriptedPrompter::new([
+            Answer::Text("y".into()),
+            Answer::Text(String::new()),
+            Answer::Index(2), // Abort
+        ]);
+        let mut probes = FakeProbes {
+            listing_results: vec![Err("simulated certutil failure".into())],
+            ..Default::default()
+        };
+        let mut draft = draft_with_account("work");
+
+        let err = smime(&mut p, &mut probes, &mut draft).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("simulated certutil failure"),
             "{err:#}"
         );
         assert!(draft.accounts["work"].smime.is_none());
@@ -685,6 +765,34 @@ mod tests {
         assert_eq!(smime.nss_db, "/other/nssdb");
         assert_eq!(smime.identity, "Bob");
         assert_eq!(probes.smime_calls, 2);
+    }
+
+    #[test]
+    fn a_failed_smime_probe_edit_can_abort_on_a_listing_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "nss-secret");
+        let mut answers = smime_answers(&program);
+        answers.push(Answer::Index(1)); // Edit
+        answers.push(Answer::Text("/other/nssdb".into()));
+        answers.push(Answer::Index(2)); // Abort on the listing failure
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes {
+            listing_results: vec![
+                Ok(vec!["Alice".into()]),
+                Err("simulated certutil failure".into()),
+            ],
+            smime_failures: 1,
+            ..Default::default()
+        };
+        let mut draft = draft_with_account("work");
+
+        let err = smime(&mut p, &mut probes, &mut draft).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("simulated certutil failure"),
+            "{err:#}"
+        );
+        assert!(draft.accounts["work"].smime.is_none());
     }
 
     #[test]
@@ -833,6 +941,44 @@ mod tests {
     }
 
     #[test]
+    fn a_journal_probe_edit_to_a_missing_root_skips_the_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let root = tmp.path().join("journal");
+        fs::create_dir(&root).unwrap();
+        let missing = tmp.path().join("new-journal");
+        let missing_text = missing.to_string_lossy().into_owned();
+        let mut p = ScriptedPrompter::new([
+            Answer::Text("y".into()),
+            Answer::Text(root.to_string_lossy().into_owned()),
+            Answer::Index(1), // Edit
+            Answer::Text(missing_text.clone()),
+            Answer::Text("n".into()),
+        ]);
+        let mut probes = FakeProbes {
+            journal_failures: 1,
+            ..Default::default()
+        };
+        let mut draft = Draft::new();
+
+        journal(&mut p, &mut probes, &mut draft, &paths).unwrap();
+
+        assert_eq!(
+            probes.journal_calls, 1,
+            "the edited-to missing root must not be probed"
+        );
+        assert_eq!(draft.journal.root, missing_text);
+        assert!(!missing.exists());
+        assert!(draft.journal_project.is_none());
+    }
+
+    #[test]
+    fn a_bare_home_journal_root_is_accepted() {
+        let mut p = ScriptedPrompter::new([Answer::Text("~".into())]);
+        assert_eq!(ask_journal_root(&mut p, "/fallback").unwrap(), "~");
+    }
+
+    #[test]
     fn the_first_project_collects_slug_name_and_description() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::under(tmp.path());
@@ -953,7 +1099,7 @@ mod tests {
     }
 
     #[test]
-    fn write_journal_project_is_none_when_disabled_or_empty() {
+    fn write_journal_project_is_none_when_disabled() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::under(tmp.path());
         let root = tmp.path().join("journal");
@@ -962,16 +1108,27 @@ mod tests {
         disabled.journal.root = root.to_string_lossy().into_owned();
         disabled.journal_project = Some(project());
         assert_eq!(write_journal_project(&paths, &disabled).unwrap(), None);
-        assert!(!root.exists());
+        assert!(!root.exists(), "a disabled journal must not create a root");
+    }
 
-        let mut without_project = Draft::new();
-        without_project.journal.enabled = true;
-        without_project.journal.root = root.to_string_lossy().into_owned();
-        assert_eq!(
-            write_journal_project(&paths, &without_project).unwrap(),
-            None
-        );
-        assert!(!root.exists());
+    #[test]
+    fn write_journal_project_creates_an_empty_private_root_without_a_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let root = tmp.path().join("journal");
+        let mut draft = Draft::new();
+        draft.journal.enabled = true;
+        draft.journal.root = root.to_string_lossy().into_owned();
+
+        assert_eq!(write_journal_project(&paths, &draft).unwrap(), None);
+
+        assert!(root.is_dir(), "an enabled journal needs its root");
+        assert_mode(&root, 0o700);
+        let entries: Vec<PathBuf> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert!(entries.is_empty(), "no project file without a project");
     }
 
     #[test]

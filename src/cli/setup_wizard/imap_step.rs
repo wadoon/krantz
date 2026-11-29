@@ -373,6 +373,10 @@ mod tests {
             unreachable!("the IMAP step must not probe S/MIME")
         }
 
+        fn probe_smime_tools(&mut self, _cfg: &SmimeConfig) -> Result<String> {
+            unreachable!("the IMAP step must not probe the S/MIME tools")
+        }
+
         fn list_smime_identities(&mut self, _cfg: &SmimeConfig) -> Result<Vec<String>> {
             unreachable!("the IMAP step must not list S/MIME identities")
         }
