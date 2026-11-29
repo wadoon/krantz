@@ -1,13 +1,12 @@
 //! The optional S/MIME and project-journal steps (design §3, §6, §7).
 //!
 //! Both steps collect settings and prove them with the same probes
-//! `krantz check` runs. Neither writes config or journal files: Task 8 calls
-//! [`install`] and then [`write_journal_project`] after the final confirmation.
-//! The S/MIME step does store a keyring/pass entry for the NSS password.
+//! `krantz check` runs. Neither writes config or journal files: the wizard
+//! flow calls [`install`] and then [`write_journal_project`] after the final
+//! confirmation. The S/MIME step does store a keyring/pass entry for the NSS
+//! password.
 //!
 //! [`install`]: super::draft::install
-
-#![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 

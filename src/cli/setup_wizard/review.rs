@@ -132,8 +132,8 @@ fn write_journal(out: &mut String, draft: &Draft) {
     match &draft.journal_project {
         Some(project) => writeln!(
             out,
-            "  first_project = {} ({:?})",
-            project.slug, project.name
+            "  first_project = {} ({:?}): {}",
+            project.slug, project.name, project.description
         )
         .expect("writing to a String cannot fail"),
         None => writeln!(out, "  first_project = none").expect("writing to a String cannot fail"),

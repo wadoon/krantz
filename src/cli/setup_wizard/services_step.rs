@@ -2,9 +2,7 @@
 //!
 //! Each step asks for its settings, proves them with the same probe
 //! `krantz check` runs, and stores only a secret command in the draft. The
-//! steps never write files: Task 8 owns the final install.
-
-#![allow(dead_code)]
+//! steps never write files: the wizard flow owns the final install.
 
 use anyhow::{Context, Result};
 

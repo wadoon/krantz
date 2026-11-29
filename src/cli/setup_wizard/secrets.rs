@@ -3,10 +3,6 @@
 //! The wizard never reads a secret itself: `secret-tool` prompts on the
 //! terminal, `pass` and user commands are run once to prove they return a
 //! non-empty value, and only the resulting command argv reaches the config.
-//!
-//! Produced interface for the later wizard steps: not called by the binary yet.
-
-#![allow(dead_code)]
 
 use std::process::{Command, Stdio};
 

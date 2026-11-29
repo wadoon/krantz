@@ -9,12 +9,8 @@ mod secrets;
 mod services_step;
 
 pub use prompt::{Prompter, TerminalPrompter};
-// Consumed by the IMAP, calendar, LLM, S/MIME, and journal steps. The
-// `verify_choice` re-export has no caller in the wizard yet.
-#[allow(unused_imports)]
-pub use secrets::{
-    SecretBackend, SecretChoice, ask_backend, resolve_choice, store_with_terminal, verify_choice,
-};
+// Shared by the IMAP, calendar, LLM, S/MIME, and journal steps.
+pub use secrets::{ask_backend, resolve_choice, store_with_terminal};
 
 use std::io::IsTerminal;
 
@@ -31,8 +27,6 @@ use crate::paths::Paths;
 ///
 /// Object-safe on purpose: every step takes `&mut dyn WizardProbes`, so tests
 /// can script failures and successes without touching the network.
-// The wizard flow (Task 8) is the first non-test caller.
-#[allow(dead_code)]
 pub(crate) trait WizardProbes {
     fn probe_imap(&mut self, acct: &AccountConfig, password: &str) -> Result<String>;
     fn imap_folders(&mut self, acct: &AccountConfig, password: &str) -> Result<Vec<String>>;
@@ -52,7 +46,6 @@ pub(crate) trait WizardProbes {
 
 /// The production adapter: each method delegates to the matching `check`
 /// probe, so the wizard and `krantz check` cannot disagree.
-#[allow(dead_code)]
 pub(crate) struct RealWizardProbes;
 
 impl WizardProbes for RealWizardProbes {
@@ -241,11 +234,26 @@ fn setup_with(
     Ok(())
 }
 
-/// The one message every abort before the write prints.
+/// The one message every abort before the write prints. A fresh setup has no
+/// config to leave unchanged, so it says nothing was created instead.
+fn nothing_written_message(paths: &Paths, config_existed: bool) -> String {
+    if config_existed {
+        format!(
+            "Nothing written; {} is unchanged.",
+            paths.config_file.display()
+        )
+    } else {
+        format!(
+            "Nothing written; no configuration was created at {}.",
+            paths.config_file.display()
+        )
+    }
+}
+
 fn report_nothing_written(paths: &Paths) {
     println!(
-        "Nothing written; {} is unchanged.",
-        paths.config_file.display()
+        "{}",
+        nothing_written_message(paths, paths.config_file.exists())
     );
 }
 
@@ -372,6 +380,7 @@ mod tests {
         imap_calls: usize,
         folder_calls: usize,
         llm_calls: usize,
+        llm_failures: usize,
         journal_calls: usize,
     }
 
@@ -399,6 +408,9 @@ mod tests {
             _projects: &[ProjectSummary],
         ) -> Result<String> {
             self.llm_calls += 1;
+            if self.llm_calls <= self.llm_failures {
+                anyhow::bail!("simulated LLM probe failure");
+            }
             Ok("simulated classification".into())
         }
 
@@ -603,6 +615,81 @@ mod tests {
     }
 
     #[test]
+    fn accepting_the_replacement_prompt_backs_up_and_replaces_the_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        paths.ensure().unwrap();
+        let old = "original = true\n";
+        std::fs::write(&paths.config_file, old).unwrap();
+        let secret = secret_script(tmp.path());
+        let mut answers = vec![Answer::Text("y".into())]; // replace it
+        answers.extend(happy_answers(&secret));
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes::default();
+        let mut final_check = |_: &Paths| -> Result<()> { Ok(()) };
+
+        setup_with(&paths, false, &mut p, &mut probes, &mut final_check).unwrap();
+
+        let backups = backup_files(&paths.config_dir);
+        assert_eq!(backups.len(), 1, "exactly one timestamped backup");
+        assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), old);
+        let name = backups[0].file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("config.toml.bak."), "{name}");
+        let written = std::fs::read_to_string(&paths.config_file).unwrap();
+        assert_ne!(written, old, "the accepted prompt replaces the config");
+        assert!(Config::load(&paths.config_file).is_ok());
+    }
+
+    #[test]
+    fn aborting_a_failed_step_mid_flow_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let secret = secret_script(tmp.path());
+        let mut answers = happy_answers(&secret);
+        answers.truncate(16); // through the LLM API-key question
+        answers.push(Answer::Index(2)); // abort at the failed LLM probe
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes {
+            llm_failures: 1,
+            ..Default::default()
+        };
+        let mut checks = 0_usize;
+        let mut final_check = |_: &Paths| -> Result<()> {
+            checks += 1;
+            Ok(())
+        };
+
+        let err = setup_with(&paths, false, &mut p, &mut probes, &mut final_check).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("simulated LLM probe failure"),
+            "{err:#}"
+        );
+        assert_eq!(probes.llm_calls, 1);
+        assert_eq!(checks, 0, "the final check must not run after an abort");
+        assert!(!paths.config_file.exists());
+        assert!(!paths.categories_file.exists());
+        assert!(backup_files(&paths.config_dir).is_empty());
+    }
+
+    #[test]
+    fn the_nothing_written_message_distinguishes_fresh_from_existing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+
+        let fresh = nothing_written_message(&paths, false);
+        assert!(fresh.contains("no configuration was created"), "{fresh}");
+        assert!(!fresh.contains("unchanged"), "{fresh}");
+
+        let existing = nothing_written_message(&paths, true);
+        assert!(existing.contains("is unchanged"), "{existing}");
+        assert!(
+            existing.contains(&paths.config_file.display().to_string()),
+            "{existing}"
+        );
+    }
+
+    #[test]
     fn a_failed_final_check_keeps_the_config_and_still_succeeds() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::under(tmp.path());
@@ -760,6 +847,7 @@ mod tests {
             "command (secret-tool)",
             "literal (not recommended)",
             "Alice",
+            "Mail triage.",
         ] {
             assert!(
                 summary.contains(expected),

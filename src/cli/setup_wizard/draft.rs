@@ -1,9 +1,4 @@
 //! Typed config builder and atomic install for the setup wizard (design §7, §9).
-//!
-//! Produced interface for the later tasks (the wizard flow): not called by the
-//! binary yet.
-
-#![allow(dead_code)]
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

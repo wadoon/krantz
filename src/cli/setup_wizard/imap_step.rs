@@ -5,10 +5,6 @@
 //! stores only the secret command in the draft. It never creates folders:
 //! the IMAP layer exposes connect/list/select only, so a missing destination
 //! is a warning the user must fix before `krantz check`.
-//!
-//! Produced interface for the wizard flow: Task 8 is the first non-test caller.
-
-#![allow(dead_code)]
 
 use anyhow::{Context, Result, bail};
 
