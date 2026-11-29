@@ -4,6 +4,8 @@
 //! step-down, 429 retries, oversized response, malformed-JSON repair — plus
 //! the cache, API-key header, caps, and fallback behaviours.
 
+use std::time::Duration;
+
 use krantz::categories::CategorySet;
 use krantz::config::LlmConfig;
 use krantz::journal::ProjectSummary;
@@ -762,6 +764,23 @@ async fn complete_json_does_not_use_the_classification_cache() {
     let reqs = received(&server).await;
     assert_eq!(reqs.len(), 2, "generic completions are never cached");
     assert!(!client.cache_changed());
+}
+
+#[tokio::test]
+async fn complete_json_times_out_and_uses_the_retry_budget() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(completion(r#"{"thread":"new"}"#).set_delay(Duration::from_millis(1_500)))
+        .mount(&server)
+        .await;
+
+    let mut cfg = cfg(&server.uri());
+    cfg.timeout_seconds = 1;
+    let mut client = LlmClient::new(cfg, cats(), vec![]).unwrap();
+    let err = client.complete_json("s", "u", 1024).unwrap_err();
+    assert!(err.to_string().contains("after 2 retries"), "{err}");
+    assert_eq!(received(&server).await.len(), 3, "original + two timeouts");
 }
 
 #[tokio::test]

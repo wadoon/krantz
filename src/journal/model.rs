@@ -38,7 +38,12 @@ pub const JOURNAL_MAX_OUTPUT_TOKENS: u32 = 16_384;
 const ROUTE_MAX_OUTPUT_TOKENS: u32 = 256;
 
 /// Hard bound on either journal user prompt, in characters.
-pub const MAX_PROMPT_CHARS: usize = 64_000;
+pub const MAX_PROMPT_CHARS: usize = 96_000;
+
+/// A summary larger than this is refused: the update call must rewrite the
+/// complete file, so silently truncating the input would produce a page that
+/// lost content.
+pub const MAX_SUMMARY_CHARS: usize = 32_000;
 
 /// A thread larger than this is refused before the update call.
 pub const MAX_UPDATE_THREAD_CHARS: usize = 32_000;
@@ -47,7 +52,6 @@ pub const MAX_UPDATE_THREAD_CHARS: usize = 32_000;
 /// reserved, so capping the other sections can never truncate it.
 const MAX_DESCRIPTION_CHARS: usize = 1_000;
 const MAX_ROUTE_SUMMARY_CHARS: usize = 3_000;
-const MAX_SUMMARY_CHARS: usize = 6_000;
 const MAX_INDEX_CHARS: usize = 6_000;
 const MAX_THREADS: usize = 8;
 const MAX_MAIL_BODY_CHARS: usize = 6_000;
@@ -166,6 +170,13 @@ impl LlmJournalModel {
 
 impl JournalModel for LlmJournalModel {
     fn propose(&mut self, req: &JournalRequest) -> Result<JournalProposal> {
+        let summary_size = req.summary.chars().count();
+        if summary_size > MAX_SUMMARY_CHARS {
+            bail!(
+                "summary_too_large: the summary has {summary_size} characters; the limit is {MAX_SUMMARY_CHARS}"
+            );
+        }
+
         let (route_system, route_user) = build_route_prompt(req);
         let route_value =
             self.client
@@ -202,7 +213,10 @@ impl JournalModel for LlmJournalModel {
             thread_title,
             thread_markdown: draft.thread_markdown,
             summary_markdown: draft.summary_markdown,
-            note: draft.note,
+            note: draft
+                .note
+                .map(|note| clean_title(&note))
+                .filter(|note| !note.is_empty()),
         })
     }
 }
@@ -226,6 +240,7 @@ fn validate_route(decision: &RouteDecision, req: &JournalRequest) -> Result<Opti
         if !req
             .threads
             .iter()
+            .take(MAX_THREADS)
             .any(|candidate| candidate.id == decision.thread)
         {
             bail!(
@@ -260,26 +275,29 @@ fn build_update_prompt(
     selected: Option<&ThreadMeta>,
     new_title: Option<&str>,
 ) -> (String, String) {
-    let (selection_header, selection) = match selected {
+    // Page-derived text (the selected thread's id/title/body, or the routed
+    // new title) lives entirely inside the tagged untrusted block.
+    let (tag, selection) = match selected {
         Some(thread) => (
+            "thread",
             format!(
-                "Selected thread: {} — {}\n\n",
+                "Selected thread: {} — {}\n\n{}",
                 single_line(&thread.id, MAX_HEADER_CHARS),
-                clean_title(&thread.title)
+                clean_title(&thread.title),
+                thread.markdown
             ),
-            cap(&thread.markdown, MAX_UPDATE_THREAD_CHARS),
         ),
         None => (
+            "new_thread",
             format!(
-                "New thread title: {}\n\n",
-                new_title.map(clean_title).unwrap_or_default()
+                "New thread title: {}",
+                clean_title(new_title.unwrap_or_default())
             ),
-            String::new(),
         ),
     };
     (
         UPDATE_SYSTEM_PROMPT.to_owned(),
-        build_update_user_prompt(req, &selection_header, &selection),
+        build_update_user_prompt(req, tag, &selection),
     )
 }
 
@@ -295,6 +313,7 @@ fn build_route_user_prompt(req: &JournalRequest) -> String {
         ));
     }
 
+    let (facts, smime) = mail_facts(&req.mail);
     let nonce = nonce_for(&[
         &req.project.slug,
         &req.project.name,
@@ -307,9 +326,11 @@ fn build_route_user_prompt(req: &JournalRequest) -> String {
         &req.mail.date,
         &req.mail.category,
         &req.mail.body,
+        &facts,
+        &smime,
     ]);
     let prefix = project_header(req);
-    let mail = render_mail(&req.mail, &nonce);
+    let mail = render_mail(&req.mail, &nonce, &facts, &smime);
 
     let mut context = String::new();
     context.push_str(&format!(
@@ -337,16 +358,13 @@ fn build_route_user_prompt(req: &JournalRequest) -> String {
     format!("{prefix}{open}{context}{mail}{close}")
 }
 
-fn build_update_user_prompt(
-    req: &JournalRequest,
-    selection_header: &str,
-    selection: &str,
-) -> String {
+fn build_update_user_prompt(req: &JournalRequest, tag: &str, selection: &str) -> String {
+    let (facts, smime) = mail_facts(&req.mail);
     let nonce = nonce_for(&[
         &req.project.slug,
         &req.project.name,
         &req.project.description,
-        selection_header,
+        tag,
         selection,
         &req.summary,
         &req.mail.subject,
@@ -354,21 +372,19 @@ fn build_update_user_prompt(
         &req.mail.date,
         &req.mail.category,
         &req.mail.body,
+        &facts,
+        &smime,
     ]);
-    let prefix = format!("{}{}", project_header(req), selection_header);
-    let mail = render_mail(&req.mail, &nonce);
+    let prefix = project_header(req);
+    let mail = render_mail(&req.mail, &nonce, &facts, &smime);
 
-    let selected_block = if selection.is_empty() {
-        format!(
-            "<new_thread-{nonce} untrusted=\"true\">\nCreate a new thread for this email.\n</new_thread-{nonce}>\n\n"
-        )
-    } else {
-        format!("<thread-{nonce} untrusted=\"true\">\n{selection}\n</thread-{nonce}>\n\n")
-    };
-    let mut context = selected_block;
+    // The summary is size-checked before the call; never truncate a file the
+    // model must return in full.
+    let mut context =
+        format!("<{tag}-{nonce} untrusted=\"true\">\n{selection}\n</{tag}-{nonce}>\n\n");
     context.push_str(&format!(
         "<summary-{nonce} untrusted=\"true\">\n{}\n</summary-{nonce}>\n\n",
-        cap(&req.summary, MAX_SUMMARY_CHARS)
+        req.summary
     ));
 
     let open = "<update_request>\n";
@@ -391,7 +407,14 @@ fn project_header(req: &JournalRequest) -> String {
     )
 }
 
-fn render_mail(mail: &MailDigest, nonce: &str) -> String {
+fn mail_facts(mail: &MailDigest) -> (String, String) {
+    (
+        serde_json::to_string(&mail.facts).unwrap_or_else(|_| "{}".to_owned()),
+        serde_json::to_string(&mail.smime).unwrap_or_else(|_| "{}".to_owned()),
+    )
+}
+
+fn render_mail(mail: &MailDigest, nonce: &str, facts: &str, smime: &str) -> String {
     let mut out = format!("<mail-{nonce} untrusted=\"true\">\n");
     out.push_str(&format!(
         "Subject: {}\nFrom: {}\nDate: {}\nCategory: {} (confidence {:.2})\n",
@@ -401,20 +424,8 @@ fn render_mail(mail: &MailDigest, nonce: &str) -> String {
         single_line(&mail.category, MAX_HEADER_CHARS),
         mail.confidence
     ));
-    out.push_str(&format!(
-        "Facts: {}\n",
-        cap(
-            &serde_json::to_string(&mail.facts).unwrap_or_else(|_| "{}".to_owned()),
-            MAX_FACTS_CHARS
-        )
-    ));
-    out.push_str(&format!(
-        "S/MIME facts: {}\n",
-        cap(
-            &serde_json::to_string(&mail.smime).unwrap_or_else(|_| "{}".to_owned()),
-            MAX_FACTS_CHARS
-        )
-    ));
+    out.push_str(&format!("Facts: {}\n", cap(facts, MAX_FACTS_CHARS)));
+    out.push_str(&format!("S/MIME facts: {}\n", cap(smime, MAX_FACTS_CHARS)));
     out.push_str("Body:\n");
     out.push_str(&cap(&mail.body, MAX_MAIL_BODY_CHARS));
     out.push_str(&format!("\n</mail-{nonce}>"));
@@ -471,9 +482,12 @@ fn cap(text: &str, max: usize) -> String {
     out
 }
 
-/// One-line, length-capped rendering for a header field.
+/// One-line, control-free, length-capped rendering for a header field.
 fn single_line(text: &str, max: usize) -> String {
-    let line = text.replace(['\r', '\n'], " ");
+    let line: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
     cap(&line, max)
 }
 
@@ -544,8 +558,9 @@ mod tests {
     }
 
     #[test]
-    fn single_line_flattens_newlines() {
+    fn single_line_flattens_control_characters() {
         assert_eq!(single_line("a\r\nb\nc", 100), "a  b c");
+        assert_eq!(single_line("a\u{7}b\u{1}c", 100), "a b c");
     }
 
     #[test]
