@@ -871,6 +871,104 @@ fn journal_history_and_undo_distinguish_unknown_and_empty_threads() {
 }
 
 #[test]
+fn journal_history_and_undo_recover_a_malformed_thread() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    let dir = journal_dir(tmp.path());
+    let store = JournalStore::new(journal_root(tmp.path()));
+    let id = "2026-11-28-broken-thread";
+    let rel = format!("threads/{id}.md");
+    let original = "this is not a valid thread\n";
+    write_text(&dir, &rel, original);
+    store.snapshot("krantz", Path::new(&rel)).unwrap();
+    write_text(&dir, &rel, "still not a valid thread\n");
+
+    // `store.threads()` skips the malformed file, but a recovery command must
+    // still see the file and its snapshots.
+    let out = run(tmp.path(), &["journal", "history", "krantz", id]);
+    assert_success(&out);
+    assert!(stdout(&out).contains(&rel), "{}", stdout(&out));
+
+    let out = run(tmp.path(), &["journal", "undo", "krantz", id]);
+    assert_success(&out);
+    assert_eq!(
+        std::fs::read_to_string(dir.join(&rel)).unwrap(),
+        original,
+        "undo must restore the malformed thread's snapshot"
+    );
+}
+
+#[test]
+fn journal_undo_restores_a_deleted_thread_with_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    let dir = journal_dir(tmp.path());
+    let store = JournalStore::new(journal_root(tmp.path()));
+    let rel = format!("threads/{ACTIVE_THREAD}.md");
+    let original = std::fs::read_to_string(dir.join(&rel)).unwrap();
+    store.snapshot("krantz", Path::new(&rel)).unwrap();
+    std::fs::remove_file(dir.join(&rel)).unwrap();
+
+    let out = run(tmp.path(), &["journal", "history", "krantz", ACTIVE_THREAD]);
+    assert_success(&out);
+    assert!(stdout(&out).contains(&rel), "{}", stdout(&out));
+
+    let out = run(tmp.path(), &["journal", "undo", "krantz", ACTIVE_THREAD]);
+    assert_success(&out);
+    assert_eq!(
+        std::fs::read_to_string(dir.join(&rel)).unwrap(),
+        original,
+        "undo must restore a deleted thread from its history"
+    );
+}
+
+#[test]
+fn journal_accept_old_pending_without_provenance_omits_the_fields() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    // A pending JSON written before provenance was persisted: no `model`,
+    // `prompt_version`, or `mail_id_hash` keys at all.
+    let old = serde_json::json!({
+        "id": "old-1",
+        "project": "krantz",
+        "created_at": "2026-11-29T10:00:00Z",
+        "thread_path": "threads/2026-11-29-old-provenance.md",
+        "summary_path": "SUMMARY.md",
+        "thread_markdown": thread_md(
+            "2026-11-29-old-provenance",
+            "Old provenance",
+            "active",
+            "2026-11-29",
+            "Queued before provenance.",
+        ),
+        "summary_markdown": "# Krantz\n\n## Status\n\nQueued.\n\n## Focus\n\nx.\n",
+        "reason": "missing heading",
+        "note": "old note",
+    });
+    write_text(
+        &journal_dir(tmp.path()),
+        "pending/old-1.json",
+        &serde_json::to_string_pretty(&old).unwrap(),
+    );
+
+    let out = run(tmp.path(), &["journal", "accept", "krantz", "old-1"]);
+    assert_success(&out);
+
+    let records = audit_records(tmp.path());
+    let update = records
+        .iter()
+        .find(|record| record["kind"] == "journal.update" && record["event"] == "accepted")
+        .expect("the accepted update is audited");
+    assert_eq!(update["decision_source"], "cli");
+    for field in ["model", "prompt_version", "mail_id_hash"] {
+        assert!(
+            update.get(field).is_none(),
+            "an old proposal must not invent {field}: {update}"
+        );
+    }
+}
+
+#[test]
 fn journal_unknown_project_thread_and_pending_ids_fail() {
     let tmp = tempfile::tempdir().unwrap();
     seed_journal(tmp.path());

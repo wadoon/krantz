@@ -369,20 +369,44 @@ fn snapshot_rel(thread: Option<&str>) -> Result<PathBuf> {
     }
 }
 
-/// Require an explicitly named thread to exist.
+/// Require an explicitly named thread to be recoverable.
 ///
-/// This distinguishes "the thread exists but has no snapshots yet" (a normal
-/// `history`/`undo` message) from "no such thread" (an error), which the
-/// store's empty history alone cannot tell apart.
+/// A thread is known when it parses, when its file exists (possibly malformed:
+/// `undo` is the recovery path for a bad file), or when snapshots exist for a
+/// file that was manually deleted. The store's parsed list alone would reject
+/// both recovery cases.
 fn require_thread(ctx: &JournalCtx, slug: &str, thread: Option<&str>) -> Result<()> {
     let Some(id) = thread else {
         return Ok(());
     };
     validate_thread_id(id)?;
-    if !ctx.store.threads(slug)?.iter().any(|meta| meta.id == id) {
+    let project = ctx.project(slug)?;
+    let rel = PathBuf::from(THREADS_DIR).join(format!("{id}.md"));
+    let parsed = ctx.store.threads(slug)?.iter().any(|meta| meta.id == id);
+    let known = parsed
+        || real_file_exists(&project.dir.join(&rel))?
+        || !ctx.store.history(slug, &rel)?.is_empty();
+    if !known {
         bail!("unknown journal thread {id:?} in project {slug:?}");
     }
     Ok(())
+}
+
+/// Whether `path` is an existing regular, non-symlinked file.
+///
+/// A symlink is refused rather than reported as absent: the store never reads
+/// or writes one, and silently calling it "unknown" would hide the problem.
+fn real_file_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                bail!("refusing symlinked journal file {}", path.display());
+            }
+            Ok(metadata.is_file())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("reading metadata of {}", path.display())),
+    }
 }
 
 /// A thread id must be one safe filename component.
