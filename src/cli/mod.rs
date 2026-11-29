@@ -3,6 +3,7 @@
 mod check;
 mod classify;
 mod inspect;
+mod journal;
 mod mutate;
 mod setup;
 
@@ -13,6 +14,7 @@ use clap::{Args, Parser, Subcommand};
 pub use check::check;
 pub use classify::classify;
 pub use inspect::{review, status, why};
+pub use journal::journal;
 pub use mutate::{approve, clean, pause, reject, resume, undo};
 pub use setup::init;
 
@@ -55,6 +57,80 @@ pub enum Cmd {
     Clean(CleanArgs),
     /// Write starter config and category files
     Init(InitArgs),
+    /// Inspect and review project journals
+    Journal(JournalArgs),
+}
+
+/// `krantz journal …` (design §10).
+#[derive(Args)]
+pub struct JournalArgs {
+    #[command(subcommand)]
+    pub cmd: JournalCmd,
+}
+
+/// The journal verbs. Read-only verbs never write; `accept`/`reject` use the
+/// audited review path, and `undo`/`reindex` use the store.
+#[derive(Subcommand)]
+pub enum JournalCmd {
+    /// List projects with open-thread and pending counts
+    List,
+    /// Show a project's summary, index, and threads, or one thread
+    Show {
+        /// Project slug
+        project: String,
+        /// Thread id (omit for the project overview)
+        thread: Option<String>,
+    },
+    /// List guard-tripped proposals
+    Pending {
+        /// Restrict to one project slug
+        project: Option<String>,
+    },
+    /// Print the stored unified diff of one proposal
+    Diff {
+        /// Project slug
+        project: String,
+        /// Pending proposal id
+        id: String,
+    },
+    /// Re-validate and apply a pending proposal
+    Accept {
+        /// Project slug
+        project: String,
+        /// Pending proposal id
+        id: String,
+    },
+    /// Discard a pending proposal without writing the journal
+    Reject {
+        /// Project slug
+        project: String,
+        /// Pending proposal id
+        id: String,
+    },
+    /// List snapshots of SUMMARY.md or one thread
+    History {
+        /// Project slug
+        project: String,
+        /// Thread id (omit for SUMMARY.md)
+        thread: Option<String>,
+    },
+    /// Restore the latest snapshot of SUMMARY.md or one thread
+    Undo {
+        /// Project slug
+        project: String,
+        /// Thread id (omit for SUMMARY.md)
+        thread: Option<String>,
+    },
+    /// Tail the project's AUDIT.md
+    Audit {
+        /// Project slug
+        project: String,
+    },
+    /// Rebuild generated indexes for one project, or all projects
+    Reindex {
+        /// Project slug (omit for every project)
+        project: Option<String>,
+    },
 }
 
 #[derive(Args)]

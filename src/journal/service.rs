@@ -28,7 +28,9 @@ use crate::audit::{Audit, message_id_hash};
 use crate::config::JournalConfig;
 use crate::journal::audit::{DecisionSource, JournalAudit, JournalDetail, JournalEvent};
 use crate::journal::guard::{GuardFailure, GuardLimits, check_summary, check_thread};
-use crate::journal::model::{JOURNAL_PROMPT_VERSION, JournalModel, JournalRequest, MailDigest};
+use crate::journal::model::{
+    JOURNAL_PROMPT_VERSION, JournalModel, JournalProposal, JournalRequest, MailDigest,
+};
 use crate::journal::pending::{
     PendingJournal, pending_thread_id, read_pending, remove_pending, write_pending,
 };
@@ -93,6 +95,24 @@ enum ApplyOutcome {
     Failed,
 }
 
+/// A model used by review-only services and never called.
+///
+/// `accept_pending` and `reject_pending` re-validate and apply already stored
+/// proposals; they never ask a model for one. The CLI therefore builds its
+/// [`JournalService`] with this model, so `krantz journal accept|reject` needs
+/// no LLM endpoint, API key, or network access.
+struct NullJournalModel;
+
+impl JournalModel for NullJournalModel {
+    fn propose(&mut self, _req: &JournalRequest) -> Result<JournalProposal> {
+        bail!("the journal model is not available for review operations")
+    }
+
+    fn model_name(&self) -> &str {
+        "none"
+    }
+}
+
 /// The transaction around one journal update.
 pub struct JournalService {
     registry: JournalRegistry,
@@ -125,6 +145,20 @@ impl JournalService {
             limits,
             audit,
         }
+    }
+
+    /// Build a service for CLI review operations only.
+    ///
+    /// Accept and reject never call a model, so the CLI does not need an LLM
+    /// client (or even a reachable endpoint) to resolve a queue. The service
+    /// uses a `NullJournalModel`, which refuses a proposal call.
+    pub fn for_review(
+        registry: JournalRegistry,
+        store: JournalStore,
+        cfg: JournalConfig,
+        audit: Audit,
+    ) -> Self {
+        Self::new(registry, store, Box::new(NullJournalModel), cfg, audit)
     }
 
     /// Apply or queue one journal update for `project_slug`.

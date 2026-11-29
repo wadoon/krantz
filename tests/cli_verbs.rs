@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
+use krantz::journal::{JournalStore, PendingJournal, write_pending};
 use krantz::model::{Action, MessageRef, Mode, PlanItem};
 use krantz::store::queue::{PendingItem, Queue};
 
@@ -13,6 +14,7 @@ fn run(tmp: &Path, args: &[&str]) -> Output {
     std::process::Command::new(env!("CARGO_BIN_EXE_krantz"))
         .env("XDG_CONFIG_HOME", tmp.join("config"))
         .env("XDG_STATE_HOME", tmp.join("state"))
+        .env("XDG_DATA_HOME", tmp.join("data"))
         .args(args)
         .output()
         .unwrap()
@@ -293,4 +295,545 @@ fn clean_deletes_only_stale_failed_items() {
     assert!(stdout.contains("deleted 1"), "{stdout}");
     assert!(!stale.exists(), "the stale item must be gone");
     assert!(fresh.exists(), "the fresh item must remain");
+}
+
+// --- journal verbs (design §10, task 12) ---
+
+const PROJECT_MD: &str = "+++\nslug = \"krantz\"\nname = \"Krantz\"\n\
+                          description = \"Mail triage agent.\"\n+++\n# Krantz\n";
+
+const SUMMARY_MD: &str = "# Krantz\n\n## Status\n\nOn track.\n\n## Focus\n\nIMAP.\n";
+
+const ACTIVE_THREAD: &str = "2026-11-28-imap-timeouts";
+const DONE_THREAD: &str = "2026-11-20-caldav-sync";
+
+fn journal_root(tmp: &Path) -> PathBuf {
+    tmp.join("journal")
+}
+
+fn journal_dir(tmp: &Path) -> PathBuf {
+    journal_root(tmp).join("krantz")
+}
+
+fn thread_md(id: &str, title: &str, status: &str, last_touched: &str, summary: &str) -> String {
+    format!(
+        "+++\nid = \"{id}\"\ntitle = \"{title}\"\nstatus = \"{status}\"\n\
+         created = \"2026-11-20\"\nlast_touched = \"{last_touched}\"\n\
+         next_action = \"Review the fixture\"\npeople = [\"alice@example.org\"]\n+++\n\
+         # {title}\n\n## Summary\n\n{summary}\n\n## Log\n\n\
+         - 2026-11-20: opened.\n\n## Links\n\n- none\n"
+    )
+}
+
+fn write_text(dir: &Path, rel: &str, content: &str) {
+    let path = dir.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, content).unwrap();
+}
+
+/// Write a config whose journal is enabled at `<tmp>/journal`, then seed one
+/// project with a summary, an index, an active thread, and a done thread.
+fn seed_journal(tmp: &Path) {
+    let root = journal_root(tmp);
+    let config = format!(
+        r#"
+[general]
+timezone = "UTC"
+dry_run = false
+log_level = "warn"
+log_message_bodies = false
+
+[llm]
+base_url = "http://127.0.0.1:9/v1"
+model = "test"
+max_input_chars = 1000
+max_response_bytes = 10000
+temperature = 0.0
+fallback_models = []
+send_body = false
+
+[notify]
+backend = "none"
+
+[limits]
+
+[journal]
+enabled = true
+root = "{}"
+"#,
+        root.display()
+    );
+    write_text(tmp, "config/krantz/config.toml", &config);
+
+    let dir = journal_dir(tmp);
+    write_text(&dir, "PROJECT.md", PROJECT_MD);
+    write_text(&dir, "SUMMARY.md", SUMMARY_MD);
+    write_text(&dir, "INDEX.md", "# Krantz\n\nIndex fixture.\n");
+    write_text(
+        &dir,
+        &format!("threads/{ACTIVE_THREAD}.md"),
+        &thread_md(
+            ACTIVE_THREAD,
+            "IMAP timeout hardening",
+            "active",
+            "2026-11-28",
+            "The client stalls.",
+        ),
+    );
+    write_text(
+        &dir,
+        &format!("threads/{DONE_THREAD}.md"),
+        &thread_md(
+            DONE_THREAD,
+            "CalDAV sync",
+            "done",
+            "2026-11-20",
+            "Sync settled.",
+        ),
+    );
+}
+
+fn disable_journal(tmp: &Path) {
+    let config = r#"
+[general]
+timezone = "UTC"
+dry_run = false
+log_level = "warn"
+log_message_bodies = false
+
+[llm]
+base_url = "http://127.0.0.1:9/v1"
+model = "test"
+max_input_chars = 1000
+max_response_bytes = 10000
+temperature = 0.0
+fallback_models = []
+send_body = false
+
+[notify]
+backend = "none"
+
+[limits]
+
+[journal]
+enabled = false
+"#;
+    write_text(tmp, "config/krantz/config.toml", config);
+}
+
+fn pending_for(id: &str, path: &str, thread: String, summary: String) -> PendingJournal {
+    PendingJournal {
+        id: id.into(),
+        project: "krantz".into(),
+        created_at: "2026-11-29T10:00:00Z".into(),
+        thread_path: path.into(),
+        summary_path: "SUMMARY.md".into(),
+        thread_markdown: thread,
+        summary_markdown: summary,
+        reason: "missing required heading `## Log`".into(),
+        note: Some("fixture note".into()),
+    }
+}
+
+fn seed_pending_new_thread(tmp: &Path) -> PendingJournal {
+    let p = pending_for(
+        "imap-1",
+        "threads/2026-11-29-imap-timeouts.md",
+        thread_md(
+            "2026-11-29-imap-timeouts",
+            "IMAP timeouts",
+            "active",
+            "2026-11-29",
+            "A queued proposal.",
+        ),
+        "# Krantz\n\n## Status\n\nQueued.\n\n## Focus\n\nIMAP.\n".into(),
+    );
+    write_pending(&journal_dir(tmp), &p).unwrap();
+    p
+}
+
+fn assert_success(out: &Output) {
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn journal_list_counts_open_threads_and_pending() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    seed_pending_new_thread(tmp.path());
+
+    let out = run(tmp.path(), &["journal", "list"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains("krantz"), "{text}");
+    assert!(
+        text.contains("open: 1"),
+        "the done thread is not open: {text}"
+    );
+    assert!(text.contains("pending: 1"), "{text}");
+}
+
+#[test]
+fn journal_show_prints_summary_index_and_thread_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+
+    let out = run(tmp.path(), &["journal", "show", "krantz"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains("On track."), "summary missing: {text}");
+    assert!(text.contains("Index fixture."), "index missing: {text}");
+    assert!(text.contains(ACTIVE_THREAD), "thread list missing: {text}");
+    assert!(text.contains("active"), "{text}");
+}
+
+#[test]
+fn journal_show_named_thread_prints_its_markdown() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+
+    let out = run(tmp.path(), &["journal", "show", "krantz", ACTIVE_THREAD]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains("IMAP timeout hardening"), "{text}");
+    assert!(text.contains("## Log"), "{text}");
+    assert!(!text.contains("Index fixture."), "{text}");
+}
+
+#[test]
+fn journal_pending_lists_reason_and_created() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    seed_pending_new_thread(tmp.path());
+
+    let out = run(tmp.path(), &["journal", "pending", "krantz"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains("imap-1"), "{text}");
+    assert!(text.contains("2026-11-29T10:00:00Z"), "{text}");
+    assert!(text.contains("missing required heading"), "{text}");
+    assert!(text.contains("1 pending proposal(s)"), "{text}");
+
+    // Without a project the same proposal is listed.
+    let out = run(tmp.path(), &["journal", "pending"]);
+    assert_success(&out);
+    assert!(stdout(&out).contains("imap-1"), "{}", stdout(&out));
+}
+
+#[test]
+fn journal_diff_prints_the_proposed_unified_diff() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    seed_pending_new_thread(tmp.path());
+
+    let out = run(tmp.path(), &["journal", "diff", "krantz", "imap-1"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(
+        text.contains("--- a/threads/2026-11-29-imap-timeouts.md"),
+        "{text}"
+    );
+    assert!(
+        text.contains("+++ b/threads/2026-11-29-imap-timeouts.md"),
+        "{text}"
+    );
+    assert!(text.contains("@@ "), "{text}");
+}
+
+#[test]
+fn journal_accept_applies_the_proposal_and_audits_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    seed_pending_new_thread(tmp.path());
+
+    let out = run(tmp.path(), &["journal", "accept", "krantz", "imap-1"]);
+    assert_success(&out);
+    assert!(stdout(&out).contains("accepted"), "{}", stdout(&out));
+
+    let dir = journal_dir(tmp.path());
+    let thread = std::fs::read_to_string(dir.join("threads/2026-11-29-imap-timeouts.md")).unwrap();
+    assert!(thread.contains("A queued proposal."), "{thread}");
+    let summary = std::fs::read_to_string(dir.join("SUMMARY.md")).unwrap();
+    assert!(summary.contains("Queued."), "{summary}");
+    let index = std::fs::read_to_string(dir.join("INDEX.md")).unwrap();
+    assert!(index.contains("2026-11-29-imap-timeouts"), "{index}");
+
+    assert!(!dir.join("pending/imap-1.json").exists());
+    assert!(!dir.join("pending/imap-1.diff").exists());
+
+    let audit_md = std::fs::read_to_string(dir.join("AUDIT.md")).unwrap();
+    assert!(audit_md.contains("review accepted"), "{audit_md}");
+    let audit_jsonl = std::fs::read_to_string(tmp.path().join("state/krantz/audit.jsonl")).unwrap();
+    assert!(
+        audit_jsonl.contains("\"event\":\"accept\""),
+        "{audit_jsonl}"
+    );
+    assert!(
+        audit_jsonl.contains("\"decision_source\":\"cli\""),
+        "{audit_jsonl}"
+    );
+}
+
+#[test]
+fn journal_reject_discards_the_proposal_without_writing() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    let original = thread_md(
+        ACTIVE_THREAD,
+        "IMAP timeout hardening",
+        "active",
+        "2026-11-28",
+        "The client stalls.",
+    );
+    let changed = thread_md(
+        ACTIVE_THREAD,
+        "IMAP timeout hardening",
+        "active",
+        "2026-11-29",
+        "Rejected text.",
+    );
+    let p = pending_for(
+        "imap-2",
+        &format!("threads/{ACTIVE_THREAD}.md"),
+        changed,
+        SUMMARY_MD.replace("On track.", "Rejected summary."),
+    );
+    write_pending(&journal_dir(tmp.path()), &p).unwrap();
+
+    let out = run(tmp.path(), &["journal", "reject", "krantz", "imap-2"]);
+    assert_success(&out);
+    assert!(stdout(&out).contains("rejected"), "{}", stdout(&out));
+
+    let dir = journal_dir(tmp.path());
+    assert_eq!(
+        std::fs::read_to_string(dir.join(format!("threads/{ACTIVE_THREAD}.md"))).unwrap(),
+        original,
+        "reject must not write the thread"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("SUMMARY.md")).unwrap(),
+        SUMMARY_MD,
+        "reject must not write the summary"
+    );
+    assert!(!dir.join("pending/imap-2.json").exists());
+    assert!(!dir.join("pending/imap-2.diff").exists());
+    let audit_md = std::fs::read_to_string(dir.join("AUDIT.md")).unwrap();
+    assert!(audit_md.contains("review rejected"), "{audit_md}");
+}
+
+#[test]
+fn journal_history_and_undo_restore_summary_and_threads() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    let dir = journal_dir(tmp.path());
+    let store = JournalStore::new(journal_root(tmp.path()));
+
+    // Summary: v1 is snapshotted, v2 is current.
+    std::fs::write(
+        dir.join("SUMMARY.md"),
+        "# Krantz\n\n## Status\n\nv1.\n\n## Focus\n\nx.\n",
+    )
+    .unwrap();
+    store.snapshot("krantz", Path::new("SUMMARY.md")).unwrap();
+    std::fs::write(
+        dir.join("SUMMARY.md"),
+        "# Krantz\n\n## Status\n\nv2.\n\n## Focus\n\nx.\n",
+    )
+    .unwrap();
+
+    let out = run(tmp.path(), &["journal", "history", "krantz"]);
+    assert_success(&out);
+    assert!(stdout(&out).contains("SUMMARY.md"), "{}", stdout(&out));
+
+    let out = run(tmp.path(), &["journal", "undo", "krantz"]);
+    assert_success(&out);
+    let summary = std::fs::read_to_string(dir.join("SUMMARY.md")).unwrap();
+    assert!(
+        summary.contains("v1."),
+        "undo must restore the snapshot: {summary}"
+    );
+    let audit_md = std::fs::read_to_string(dir.join("AUDIT.md")).unwrap();
+    assert!(audit_md.contains("— undo"), "{audit_md}");
+
+    // Thread: same restore path, selected by the optional thread argument.
+    let thread_rel = format!("threads/{ACTIVE_THREAD}.md");
+    std::fs::write(
+        dir.join(&thread_rel),
+        thread_md(
+            ACTIVE_THREAD,
+            "IMAP timeout hardening",
+            "active",
+            "2026-11-20",
+            "v1.",
+        ),
+    )
+    .unwrap();
+    store.snapshot("krantz", Path::new(&thread_rel)).unwrap();
+    std::fs::write(
+        dir.join(&thread_rel),
+        thread_md(
+            ACTIVE_THREAD,
+            "IMAP timeout hardening",
+            "active",
+            "2026-11-29",
+            "v2.",
+        ),
+    )
+    .unwrap();
+
+    let out = run(tmp.path(), &["journal", "history", "krantz", ACTIVE_THREAD]);
+    assert_success(&out);
+    assert!(stdout(&out).contains(&thread_rel), "{}", stdout(&out));
+
+    let out = run(tmp.path(), &["journal", "undo", "krantz", ACTIVE_THREAD]);
+    assert_success(&out);
+    let thread = std::fs::read_to_string(dir.join(&thread_rel)).unwrap();
+    assert!(thread.contains("v1."), "thread undo failed: {thread}");
+    let index = std::fs::read_to_string(dir.join("INDEX.md")).unwrap();
+    assert!(
+        index.contains(ACTIVE_THREAD),
+        "a thread undo must rebuild the index: {index}"
+    );
+}
+
+#[test]
+fn journal_audit_tails_the_audit_markdown() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    let dir = journal_dir(tmp.path());
+    let mut audit = String::new();
+    for index in 1..=25 {
+        audit.push_str(&format!("- line{index:02}\n"));
+    }
+    write_text(&dir, "AUDIT.md", &audit);
+
+    let out = run(tmp.path(), &["journal", "audit", "krantz"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains("line25"), "{text}");
+    assert!(!text.contains("line01"), "only the tail is shown: {text}");
+}
+
+#[test]
+fn journal_reindex_rebuilds_the_generated_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    let dir = journal_dir(tmp.path());
+    std::fs::write(dir.join("INDEX.md"), "stale index\n").unwrap();
+
+    let out = run(tmp.path(), &["journal", "reindex", "krantz"]);
+    assert_success(&out);
+    let index = std::fs::read_to_string(dir.join("INDEX.md")).unwrap();
+    assert!(index.starts_with("# Krantz"), "{index}");
+    assert!(
+        index.contains(&format!("(threads/{ACTIVE_THREAD}.md)")),
+        "{index}"
+    );
+    assert!(!index.contains("stale index"), "{index}");
+
+    // Without a project, every discovered project is rebuilt.
+    std::fs::write(dir.join("INDEX.md"), "stale again\n").unwrap();
+    let out = run(tmp.path(), &["journal", "reindex"]);
+    assert_success(&out);
+    let index = std::fs::read_to_string(dir.join("INDEX.md")).unwrap();
+    assert!(!index.contains("stale again"), "{index}");
+}
+
+#[test]
+fn journal_unknown_project_thread_and_pending_ids_fail() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+
+    let out = run(tmp.path(), &["journal", "show", "ghost"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("unknown journal project"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = run(tmp.path(), &["journal", "show", "krantz", "ghost-thread"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("unknown journal thread"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = run(tmp.path(), &["journal", "diff", "krantz", "ghost"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("no pending proposal"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = run(tmp.path(), &["journal", "accept", "krantz", "ghost"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("no pending proposal"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn journal_verbs_error_clearly_when_disabled_or_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    disable_journal(tmp.path());
+    let out = run(tmp.path(), &["journal", "list"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("disabled"), "{}", stderr(&out));
+
+    // An enabled journal with a missing root is also a clear error.
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    std::fs::remove_dir_all(journal_root(tmp.path())).unwrap();
+    let out = run(tmp.path(), &["journal", "list"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("journal root"), "{}", stderr(&out));
+}
+
+#[test]
+fn journal_read_only_verbs_never_write_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    seed_pending_new_thread(tmp.path());
+
+    for args in [
+        vec!["journal", "list"],
+        vec!["journal", "show", "krantz"],
+        vec!["journal", "show", "krantz", ACTIVE_THREAD],
+        vec!["journal", "pending", "krantz"],
+        vec!["journal", "diff", "krantz", "imap-1"],
+        vec!["journal", "history", "krantz"],
+        vec!["journal", "audit", "krantz"],
+    ] {
+        let out = run(tmp.path(), &args);
+        assert_success(&out);
+    }
+
+    assert!(
+        !state_dir(tmp.path()).join("state.json").exists(),
+        "journal read-only verbs must not write state.json"
+    );
+    assert_eq!(
+        std::fs::read_to_string(journal_dir(tmp.path()).join("SUMMARY.md")).unwrap(),
+        SUMMARY_MD,
+        "read-only verbs must not touch the journal"
+    );
+    assert!(journal_dir(tmp.path()).join("pending/imap-1.json").exists());
 }

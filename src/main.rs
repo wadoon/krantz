@@ -3,8 +3,8 @@
 use anyhow::Result;
 use clap::Parser;
 use krantz::cli::{
-    Cli, Cmd, approve, check, classify, clean, init, pause, reject, resume, review, status, undo,
-    why,
+    Cli, Cmd, approve, check, classify, clean, init, journal, pause, reject, resume, review,
+    status, undo, why,
 };
 
 fn main() -> Result<()> {
@@ -33,5 +33,6 @@ fn dispatch(cmd: Cmd) -> Result<()> {
         Cmd::Classify(args) => classify(&paths, &args.eml, args.json, args.account.as_deref()),
         Cmd::Check => check(&paths),
         Cmd::Clean(args) => clean(&paths, &args.older_than),
+        Cmd::Journal(args) => journal(&paths, args.cmd),
     }
 }
