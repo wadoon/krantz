@@ -50,9 +50,19 @@ impl JournalStore {
     }
 
     /// Read `<project>/SUMMARY.md`.
+    ///
+    /// A missing summary is the first-update case and yields an empty string;
+    /// any other I/O or encoding failure is returned.
     pub fn read_summary(&self, slug: &str) -> Result<String> {
         let project = self.resolve_project(slug)?;
         let path = project.join(SUMMARY);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(String::new()),
+            Err(err) => {
+                return Err(err).with_context(|| format!("reading metadata of {}", path.display()));
+            }
+        }
         let bytes = read_file(&project, &path)?;
         String::from_utf8(bytes).with_context(|| format!("reading {} as UTF-8", path.display()))
     }
@@ -145,7 +155,7 @@ impl JournalStore {
         let bytes = read_file(&project, &source)?;
 
         let history = project.join(HISTORY_DIR);
-        ensure_dir(&history)?;
+        walk_dirs(&project, &history, true)?;
         let stamp = next_stamp(&history)?;
         let target = history.join(&stamp).join(rel);
         write_file(&project, &target, &bytes)?;
@@ -255,6 +265,12 @@ impl JournalStore {
         let mut paths = Vec::new();
         for stamp in stamps {
             let target = history.join(stamp).join(rel);
+            if let Some(parent) = target.parent()
+                && let Err(err) = walk_dirs(project, parent, false)
+            {
+                log::warn!("skipping snapshot {}: {err:#}", target.display());
+                continue;
+            }
             match fs::symlink_metadata(&target) {
                 Ok(metadata) => {
                     if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -514,49 +530,86 @@ fn validate_rel(rel: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Ensure every directory in `dir` exists and none is a symlink.
+/// Walk from `project` down to `dir`, checking that every existing component
+/// is a real directory — never a symlink.
 ///
-/// Directories created by the store are `0700`; existing directories keep
-/// their mode, but a symlink or a non-directory is refused (design §12).
-fn ensure_dir(dir: &Path) -> Result<()> {
-    match fs::symlink_metadata(dir) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                bail!("refusing symlinked journal directory {}", dir.display());
+/// With `create`, missing components are created one by one as `0700`; without
+/// it the walk stops at the first missing component. `create_dir_all` is never
+/// used, so an existing symlink is always seen and refused (design §12).
+fn walk_dirs(project: &Path, dir: &Path, create: bool) -> Result<()> {
+    let relative = dir.strip_prefix(project).with_context(|| {
+        format!(
+            "journal directory {} is outside the project directory {}",
+            dir.display(),
+            project.display()
+        )
+    })?;
+    let mut current = project.to_path_buf();
+    check_real_dir(&current)?;
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            bail!(
+                "journal directory {} has a non-normal path component",
+                dir.display()
+            );
+        };
+        current.push(name);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => check_real_dir_at(&current, &metadata)?,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if !create {
+                    return Ok(());
+                }
+                create_dir_0700(&current)?;
             }
-            if !metadata.is_dir() {
-                bail!("journal path {} is not a directory", dir.display());
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("reading metadata of {}", current.display()));
             }
-            Ok(())
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            let parent = dir
-                .parent()
-                .ok_or_else(|| anyhow!("directory {} has no parent", dir.display()))?;
-            ensure_dir(parent)?;
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder
-                .create(dir)
-                .with_context(|| format!("creating journal directory {}", dir.display()))?;
-            Ok(())
-        }
-        Err(err) => Err(err).with_context(|| format!("reading metadata of {}", dir.display())),
     }
+    Ok(())
 }
 
-/// Write `bytes` to `target` after ensuring the parent is a real directory
-/// inside `project` and the target is not a symlink.
+/// Check that `path` is an existing real directory.
+fn check_real_dir(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("reading metadata of {}", path.display()))?;
+    check_real_dir_at(path, &metadata)
+}
+
+/// Check already-read metadata: a directory and not a symlink.
+fn check_real_dir_at(path: &Path, metadata: &fs::Metadata) -> Result<()> {
+    if metadata.file_type().is_symlink() {
+        bail!("refusing symlinked journal directory {}", path.display());
+    }
+    if !metadata.is_dir() {
+        bail!("journal path {} is not a directory", path.display());
+    }
+    Ok(())
+}
+
+/// Create one journal directory `0700`; its parent must already exist.
+fn create_dir_0700(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
+        .with_context(|| format!("creating journal directory {}", path.display()))
+}
+
+/// Write `bytes` to `target` after ensuring the parent chain is a set of real
+/// directories inside `project` and the target is not a symlink.
 fn write_file(project: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
     let parent = target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .ok_or_else(|| anyhow!("journal path {} has no parent directory", target.display()))?;
-    ensure_dir(parent)?;
+    walk_dirs(project, parent, true)?;
     let resolved = parent
         .canonicalize()
         .with_context(|| format!("resolving journal directory {}", parent.display()))?;
@@ -586,8 +639,14 @@ fn write_file(project: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
     atomic::write_atomic(target, bytes)
 }
 
-/// Read a regular, non-symlinked file that canonicalizes inside `project`.
+/// Read a regular, non-symlinked file whose parent chain is real and whose
+/// canonical path stays inside `project`.
 fn read_file(project: &Path, path: &Path) -> Result<Vec<u8>> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| anyhow!("journal path {} has no parent directory", path.display()))?;
+    walk_dirs(project, parent, false)?;
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("reading metadata of {}", path.display()))?;
     if metadata.file_type().is_symlink() {
@@ -779,8 +838,15 @@ mod tests {
     }
 
     #[test]
-    fn read_summary_fails_when_the_file_is_missing() {
+    fn read_summary_is_empty_when_the_file_is_missing() {
         let fx = fixture();
+        assert_eq!(fx.store.read_summary("krantz").unwrap(), "");
+    }
+
+    #[test]
+    fn read_summary_still_fails_when_the_path_is_not_a_file() {
+        let fx = fixture();
+        fs::create_dir_all(fx.dir.join("SUMMARY.md")).unwrap();
         assert!(fx.store.read_summary("krantz").is_err());
     }
 
@@ -1219,6 +1285,156 @@ mod tests {
         put(&fx.root, "outside.md", "# Secret");
         symlink(fx.root.join("outside.md"), fx.dir.join("SUMMARY.md")).unwrap();
         assert!(fx.store.read_summary("krantz").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_refuses_a_symlinked_history_directory() {
+        use std::os::unix::fs::symlink;
+
+        let fx = fixture();
+        put(&fx.dir, "SUMMARY.md", "v1");
+        let outside = fx.root.join("outside-history");
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, fx.dir.join("history")).unwrap();
+
+        let err = fx
+            .store
+            .snapshot("krantz", Path::new("SUMMARY.md"))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+        assert!(
+            fs::read_dir(&outside).unwrap().next().is_none(),
+            "the snapshot escaped the project"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_listing_and_pruning_refuse_a_symlinked_history_directory() {
+        use std::os::unix::fs::symlink;
+
+        let fx = fixture();
+        let outside = fx.root.join("outside-history");
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, fx.dir.join("history")).unwrap();
+
+        assert!(fx.store.history("krantz", Path::new("SUMMARY.md")).is_err());
+        assert!(fx.store.prune_history("krantz", 1).is_err());
+        assert!(
+            fs::read_dir(&outside).unwrap().next().is_none(),
+            "history operations touched the symlink target"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_thread_file_is_not_listed() {
+        use std::os::unix::fs::symlink;
+
+        let fx = fixture();
+        let outside = fx.root.join("outside-thread.md");
+        fs::write(
+            &outside,
+            thread("2026-11-28-imap-timeouts", "active", "2026-11-28", None),
+        )
+        .unwrap();
+        fs::create_dir_all(fx.dir.join("threads")).unwrap();
+        symlink(&outside, fx.dir.join("threads/2026-11-28-imap-timeouts.md")).unwrap();
+
+        let threads = fx.store.threads("krantz").unwrap();
+        assert!(
+            threads.is_empty(),
+            "a symlinked thread was read: {threads:#?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_refuses_a_symlinked_project_directory() {
+        use std::os::unix::fs::symlink;
+
+        let fx = fixture();
+        fs::remove_dir_all(&fx.dir).unwrap();
+        let outside = fx.root.join("outside-project");
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, &fx.dir).unwrap();
+
+        let err = fx
+            .store
+            .write_atomic("krantz", Path::new("SUMMARY.md"), b"x")
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+        assert!(!outside.join("SUMMARY.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_refuses_a_symlinked_parent_even_inside_the_project() {
+        use std::os::unix::fs::symlink;
+
+        let fx = fixture();
+        let real = fx.dir.join("real-threads");
+        fs::create_dir_all(&real).unwrap();
+        symlink(&real, fx.dir.join("threads")).unwrap();
+
+        let err = fx
+            .store
+            .write_atomic("krantz", Path::new("threads/x.md"), b"x")
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+        assert!(!real.join("x.md").exists(), "a partial write escaped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_refuses_a_symlinked_target() {
+        use std::os::unix::fs::symlink;
+
+        let fx = fixture();
+        put(&fx.dir, "SUMMARY.md", "v1");
+        fx.store
+            .snapshot("krantz", Path::new("SUMMARY.md"))
+            .unwrap();
+        let outside = fx.root.join("outside.md");
+        fs::write(&outside, "outside").unwrap();
+        fs::remove_file(fx.dir.join("SUMMARY.md")).unwrap();
+        symlink(&outside, fx.dir.join("SUMMARY.md")).unwrap();
+
+        let err = fx
+            .store
+            .undo("krantz", Path::new("SUMMARY.md"))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "outside");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_skips_a_snapshot_with_a_symlinked_parent() {
+        use std::os::unix::fs::symlink;
+
+        let fx = fixture();
+        put(&fx.dir, "threads/x.md", "v1");
+        let snapshot = fx
+            .store
+            .snapshot("krantz", Path::new("threads/x.md"))
+            .unwrap();
+        let stamp = snapshot.parent().unwrap().parent().unwrap();
+        fs::remove_dir_all(stamp.join("threads")).unwrap();
+        let outside = fx.root.join("outside-snapshot-threads");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("x.md"), "outside").unwrap();
+        symlink(&outside, stamp.join("threads")).unwrap();
+
+        let history = fx
+            .store
+            .history("krantz", Path::new("threads/x.md"))
+            .unwrap();
+        assert!(
+            history.is_empty(),
+            "a symlinked snapshot was listed: {history:?}"
+        );
     }
 
     /// Parse a fixture thread with the store's real relative-path shape.
