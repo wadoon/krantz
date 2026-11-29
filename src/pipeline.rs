@@ -481,11 +481,13 @@ pub fn poll_folder(
         }
         // Journal updates are best-effort and never block mail actions
         // (design §12): only a normal classification with a confident
-        // project label is journaled.
+        // project label is journaled, and a dry run never mutates the
+        // journal or calls the model.
         if let Some(sink) = deps.journal.as_mut()
             && let Some(project) = cls.project.as_deref()
             && cls.project_confidence >= deps.cfg.journal.min_confidence
             && !forced_fallback
+            && !deps.cfg.general.dry_run
         {
             let digest = MailDigest {
                 account: account.to_string(),
@@ -2432,6 +2434,138 @@ exit 2
             cap_chars("äöü", 2),
             "äö",
             "the cap counts characters, not bytes"
+        );
+    }
+
+    #[test]
+    fn dry_run_does_not_call_the_journal_but_keeps_the_plan() {
+        let mut sink = FakeSink::default();
+        let mut config = cfg();
+        config.general.dry_run = true;
+        let (stats, msgs, _state) = run_poll_journal(
+            one_mail(),
+            FakeClassifier::new("invoice", 0.9).with_project("krantz", 0.81),
+            State::default(),
+            config,
+            &mut sink,
+        );
+
+        assert_eq!(stats.fetched, 1, "dry run still classifies");
+        assert!(
+            sink.calls.is_empty(),
+            "a dry run must never touch the journal or its model"
+        );
+        assert_eq!(
+            msgs[0].plan,
+            vec![PlanItem {
+                action: Action::ImapMove {
+                    folder: "Receipts".into()
+                },
+                mode: Mode::Auto,
+            }],
+            "the normal mail plan is unchanged"
+        );
+    }
+
+    #[test]
+    fn a_multi_message_poll_calls_the_sink_once_per_project_mail() {
+        let mut sink = FakeSink::default();
+        let (stats, msgs, _state) = run_poll_journal(
+            mail_three(1),
+            FakeClassifier::new("invoice", 0.9).with_project("krantz", 0.81),
+            State::default(),
+            cfg(),
+            &mut sink,
+        );
+
+        assert_eq!(stats.fetched, 3);
+        assert_eq!(sink.calls.len(), 3, "one call per project-labeled mail");
+        let subjects: Vec<&str> = sink
+            .calls
+            .iter()
+            .map(|(_, digest)| digest.subject.as_str())
+            .collect();
+        assert_eq!(subjects, vec!["Invoice 7", "Invoice 8", "Invoice 9"]);
+        assert!(
+            sink.calls.iter().all(|(project, _)| project == "krantz"),
+            "every call names the classified project"
+        );
+        assert!(msgs.iter().all(|m| m.project.as_deref() == Some("krantz")));
+    }
+
+    #[test]
+    fn project_confidence_equal_to_the_minimum_calls_the_sink() {
+        let mut sink = FakeSink::default();
+        let config = cfg();
+        let threshold = config.journal.min_confidence;
+        let (stats, _msgs, _state) = run_poll_journal(
+            one_mail(),
+            FakeClassifier::new("invoice", 0.9).with_project("krantz", threshold),
+            State::default(),
+            config,
+            &mut sink,
+        );
+
+        assert_eq!(stats.fetched, 1);
+        assert_eq!(
+            sink.calls.len(),
+            1,
+            "the minimum is inclusive ({threshold})"
+        );
+    }
+
+    #[test]
+    fn decryption_failure_is_not_journaled() {
+        let _lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let decrypted = dir.path().join("decrypted.eml");
+        std::fs::write(&decrypted, SMIME_INNER).unwrap();
+        let config = config_with_smime(dir.path(), &decrypted, 1, 1, None);
+        let mut mail = FakeMail::new(1);
+        mail.add_raw(1, SMIME_ENVELOPED);
+        let mut sink = FakeSink::default();
+
+        let (stats, msgs, _state) = run_poll_journal(
+            mail,
+            FakeClassifier::new("invoice", 0.9).with_project("krantz", 0.81),
+            State::default(),
+            config,
+            &mut sink,
+        );
+
+        assert_eq!(stats.fetched, 1);
+        assert_eq!(msgs[0].smime.decryption, SmimeDecryption::Failed);
+        assert!(
+            sink.calls.is_empty(),
+            "a failed decryption has no trustworthy content to journal"
+        );
+    }
+
+    #[test]
+    fn nested_smime_is_not_journaled() {
+        let _lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        // Decrypting the outer envelope yields another envelope.
+        let decrypted = dir.path().join("decrypted.eml");
+        std::fs::write(&decrypted, SMIME_ENVELOPED).unwrap();
+        let config = config_with_smime(dir.path(), &decrypted, 0, 1, None);
+        let mut mail = FakeMail::new(1);
+        mail.add_raw(1, SMIME_ENVELOPED);
+        let mut sink = FakeSink::default();
+
+        let (stats, msgs, _state) = run_poll_journal(
+            mail,
+            FakeClassifier::new("invoice", 0.9).with_project("krantz", 0.81),
+            State::default(),
+            config,
+            &mut sink,
+        );
+
+        assert_eq!(stats.fetched, 1);
+        assert_eq!(msgs[0].smime.error.as_deref(), Some("nested"));
+        assert!(
+            sink.calls.is_empty(),
+            "a nested envelope leaves only ciphertext to journal"
         );
     }
 }

@@ -600,6 +600,11 @@ impl Runtime {
     fn poll_one_folder(&mut self, now: DateTime<Utc>, account: &str, folder: &str) -> Result<()> {
         self.ensure_mail(account, now)?;
         let policy = self.policy_ctx(now);
+        // The journal sink borrows the service and the runtime audit handle
+        // for this poll; both fields are disjoint.
+        let service = self.journal.as_mut();
+        let audit = &mut self.audit;
+        let mut journal = service.map(|service| RuntimeJournal { service, audit });
         let (stats, msgs) = {
             let acct = self
                 .cfg
@@ -618,8 +623,7 @@ impl Runtime {
                 cats: &self.cats,
                 cfg: &self.cfg,
                 policy,
-                journal: self
-                    .journal
+                journal: journal
                     .as_mut()
                     .map(|j| j as &mut dyn crate::pipeline::JournalSink),
             };
@@ -1712,18 +1716,39 @@ fn build_journal(
 
 /// The poll pipeline's best-effort journal writer.
 ///
-/// The service already audits model, guard, and I/O failures; the pipeline
-/// only needs a logged, non-fatal result, so every error stops here and the
-/// mail plan continues (design §12).
-impl crate::pipeline::JournalSink for JournalService {
+/// The service already audits most model, guard, and I/O failures. An `Err`
+/// that escapes its own audit (for example an unknown project or an
+/// unreadable clock) is logged and recorded here through the runtime's audit
+/// handle. Either way the pipeline gets `Ok` and the mail plan continues
+/// (design §12).
+struct RuntimeJournal<'a> {
+    service: &'a mut JournalService,
+    audit: &'a mut Audit,
+}
+
+impl crate::pipeline::JournalSink for RuntimeJournal<'_> {
     fn update(&mut self, project: &str, mail: &MailDigest, _raw: &[u8]) -> Result<()> {
         let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-        match JournalService::update(self, project, mail, &now) {
+        match JournalService::update(self.service, project, mail, &now) {
             Ok(outcome) => {
                 log::debug!("journal update for {project:?}: {outcome:?}");
             }
             Err(err) => {
-                log::warn!("journal update for {project:?} failed: {err:#}");
+                let note = format!("journal service failed: {err:#}").replace(['\r', '\n'], " ");
+                log::warn!("journal update for {project:?} failed: {note}");
+                // The service failed before its own `journal.error`; record
+                // only the project and the error text (never content).
+                if let Err(audit_err) = self.audit.log(&json!({
+                    "ts": now,
+                    "kind": "journal.error",
+                    "event": "error",
+                    "project": project,
+                    "note": note,
+                    "guard": "error",
+                    "decision_source": "auto",
+                })) {
+                    log::warn!("journal error audit failed: {audit_err:#}");
+                }
             }
         }
         Ok(())
@@ -3609,6 +3634,52 @@ Fallback.
         assert!(
             rt.journal.is_some(),
             "a failed reload must keep the old journal service"
+        );
+    }
+
+    #[test]
+    fn journal_service_errors_are_audited_through_the_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        paths.ensure().unwrap();
+        // An empty root discovers no project, so `update("krantz", …)` is the
+        // service error that escapes its own `journal.error`.
+        let root = tmp.path().join("journal");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = cfg();
+        config.journal.enabled = true;
+        config.journal.root = root.display().to_string();
+        let mut service = build_journal(&config, &cats(), &paths, Vec::new())
+            .unwrap()
+            .expect("empty root still builds a service");
+        let mut audit = Audit::open(&paths.audit_file, AUDIT_MAX_BYTES, AUDIT_GENERATIONS).unwrap();
+        let digest = MailDigest {
+            account: "work".into(),
+            message_id: "m1@example.org".into(),
+            subject: "VerySecretSubject".into(),
+            from: "Alice <alice@example.org>".into(),
+            date: "2026-11-28T09:00:00Z".into(),
+            category: "invoice".into(),
+            confidence: 0.9,
+            body: "TOP SECRET BODY".into(),
+            facts: Facts::default(),
+            smime: SmimeFacts::default(),
+        };
+
+        let mut sink = RuntimeJournal {
+            service: &mut service,
+            audit: &mut audit,
+        };
+        crate::pipeline::JournalSink::update(&mut sink, "krantz", &digest, b"raw mail")
+            .expect("a journal failure is non-fatal");
+
+        let log = std::fs::read_to_string(&paths.audit_file).unwrap();
+        assert!(log.contains("\"kind\":\"journal.error\""), "{log}");
+        assert!(log.contains("\"project\":\"krantz\""), "{log}");
+        assert!(log.contains("unknown journal project"), "{log}");
+        assert!(
+            !log.contains("VerySecretSubject") && !log.contains("TOP SECRET BODY"),
+            "the audit record carries no content: {log}"
         );
     }
 
