@@ -276,12 +276,20 @@ impl JournalService {
 
     /// Accept a queued proposal: re-validate it against the current journal,
     /// apply it through the same transaction as [`update`](Self::update),
-    /// audit the review, and delete the pending JSON and diff.
+    /// audit the review, and remove the pending JSON and diff.
     ///
     /// A proposal that no longer validates leaves the pending files intact
     /// and is reported as an error; it is never forced. An I/O failure during
     /// the shared transaction is audited and returned as
     /// [`UpdateOutcome::Failed`], again leaving the pending files in place.
+    ///
+    /// A disabled journal or project is refused: accepting is a manual write
+    /// and must not bypass the same enable switch as the automatic path.
+    /// Rejecting remains allowed so a disabled project's queue can be cleaned.
+    ///
+    /// Once the update is published, the review audit is written before the
+    /// pending files are removed. A cleanup failure is logged and does not
+    /// turn a successful write into a reported failure.
     pub fn accept_pending(
         &mut self,
         project_dir: &Path,
@@ -290,6 +298,12 @@ impl JournalService {
     ) -> Result<UpdateOutcome> {
         let pending = read_pending(project_dir, id)?;
         let project = self.project_for_pending_dir(&pending.project, project_dir)?;
+        if !self.cfg.enabled || !project.enabled {
+            bail!(
+                "journal project {:?} is disabled; refusing to accept pending proposal {id:?}",
+                project.slug
+            );
+        }
         let thread_id = pending_thread_id(&pending)?;
         journal_date(now)?;
 
@@ -347,7 +361,6 @@ impl JournalService {
             },
         ) {
             ApplyOutcome::Applied { new_thread } => {
-                remove_pending(project_dir, &pending.id)?;
                 let detail = JournalDetail {
                     decision_source: Some(DecisionSource::Cli),
                     pending_id: Some(pending.id.clone()),
@@ -364,6 +377,14 @@ impl JournalService {
                 ) {
                     log::warn!("journal review audit failed after accepting: {err:#}");
                 }
+                // The update is published and audited; cleanup is best-effort
+                // so a leftover file cannot turn success into an error.
+                if let Err(err) = remove_pending(project_dir, &pending.id) {
+                    log::warn!(
+                        "journal pending cleanup failed after accepting {:?}: {err:#}",
+                        pending.id
+                    );
+                }
                 Ok(UpdateOutcome::Applied {
                     thread: thread_id,
                     new_thread,
@@ -378,6 +399,11 @@ impl JournalService {
 
     /// Reject a queued proposal: delete the pending JSON and diff, audit the
     /// review, and touch no journal file.
+    ///
+    /// This is the only public reject path; the CLI must call it (not a
+    /// file-level helper) so the `journal.review` event carries `cli`. Reject
+    /// is allowed even when the journal or project is disabled: cleaning a
+    /// queue is not a journal write.
     pub fn reject_pending(&mut self, project_dir: &Path, id: &str, now: &str) -> Result<()> {
         let pending = read_pending(project_dir, id)?;
         let project = self.project_for_pending_dir(&pending.project, project_dir)?;
@@ -1903,6 +1929,115 @@ mod tests {
             "a new thread has no previous version to snapshot"
         );
         assert!(!fx.exists("pending/review-1.json"));
+    }
+
+    #[test]
+    fn a_cleanup_failure_after_accept_still_returns_applied_and_audits() {
+        let fx = Fixture::new();
+        let old_thread = thread_markdown(EXISTING, "CalDAV sync", "Old text.");
+        let old_summary = summary_markdown("Before.");
+        fx.put(&format!("threads/{EXISTING}.md"), &old_thread);
+        fx.put("SUMMARY.md", &old_summary);
+        let new_thread = thread_markdown(EXISTING, "CalDAV sync", "Old text.\n\nNew detail.");
+        let pending = pending_proposal(
+            "review-1",
+            &format!("threads/{EXISTING}.md"),
+            new_thread.clone(),
+            summary_markdown("After."),
+        );
+        write_pending(&fx.dir, &pending).unwrap();
+        // A directory where the diff file was makes its removal fail, even
+        // for a root test runner.
+        fs::remove_file(fx.dir.join("pending/review-1.diff")).unwrap();
+        fs::create_dir(fx.dir.join("pending/review-1.diff")).unwrap();
+        let mut service = fx.service(Box::new(FakeModel::err("must not be called")));
+
+        let outcome = service.accept_pending(&fx.dir, "review-1", NOW).unwrap();
+
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Applied {
+                thread: EXISTING.into(),
+                new_thread: false,
+            }
+        );
+        assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), new_thread);
+        assert_eq!(fx.read("SUMMARY.md"), summary_markdown("After."));
+        assert!(!fx.exists("pending/review-1.json"));
+        assert!(
+            fx.dir.join("pending/review-1.diff").is_dir(),
+            "the unremovable diff is left in place"
+        );
+
+        let review = last_record(&fx);
+        assert_eq!(review["kind"], "journal.review");
+        assert_eq!(review["event"], "accept");
+        assert_eq!(review["decision_source"], "cli");
+        assert_eq!(review["pending_id"], "review-1");
+    }
+
+    #[test]
+    fn accepting_on_a_disabled_project_is_refused_but_rejecting_is_allowed() {
+        let fx = Fixture::new();
+        let old_thread = thread_markdown(EXISTING, "CalDAV sync", "Old text.");
+        let old_summary = summary_markdown("Before.");
+        fx.put(&format!("threads/{EXISTING}.md"), &old_thread);
+        fx.put("SUMMARY.md", &old_summary);
+        fx.disable_project();
+        let pending = pending_proposal(
+            "review-1",
+            &format!("threads/{EXISTING}.md"),
+            thread_markdown(EXISTING, "CalDAV sync", "New text."),
+            summary_markdown("After."),
+        );
+        write_pending(&fx.dir, &pending).unwrap();
+        let mut service = fx.service(Box::new(FakeModel::err("must not be called")));
+
+        let error = service
+            .accept_pending(&fx.dir, "review-1", NOW)
+            .expect_err("a disabled project must not accept");
+        assert!(error.to_string().contains("disabled"), "{error}");
+        assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), old_thread);
+        assert_eq!(fx.read("SUMMARY.md"), old_summary);
+        assert!(!fx.exists("INDEX.md"));
+        assert!(fx.exists("pending/review-1.json"));
+        assert!(fx.records().is_empty());
+
+        service.reject_pending(&fx.dir, "review-1", NOW).unwrap();
+        assert!(!fx.exists("pending/review-1.json"));
+        assert_eq!(last_record(&fx)["event"], "reject");
+    }
+
+    #[test]
+    fn accepting_with_the_journal_disabled_is_refused_but_rejecting_is_allowed() {
+        let fx = Fixture::new();
+        let old_thread = thread_markdown(EXISTING, "CalDAV sync", "Old text.");
+        let old_summary = summary_markdown("Before.");
+        fx.put(&format!("threads/{EXISTING}.md"), &old_thread);
+        fx.put("SUMMARY.md", &old_summary);
+        let pending = pending_proposal(
+            "review-1",
+            &format!("threads/{EXISTING}.md"),
+            thread_markdown(EXISTING, "CalDAV sync", "New text."),
+            summary_markdown("After."),
+        );
+        write_pending(&fx.dir, &pending).unwrap();
+        let mut cfg = fx.cfg();
+        cfg.enabled = false;
+        let mut service = fx.service_with_cfg(Box::new(FakeModel::err("must not be called")), cfg);
+
+        let error = service
+            .accept_pending(&fx.dir, "review-1", NOW)
+            .expect_err("a disabled journal must not accept");
+        assert!(error.to_string().contains("disabled"), "{error}");
+        assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), old_thread);
+        assert_eq!(fx.read("SUMMARY.md"), old_summary);
+        assert!(fx.exists("pending/review-1.json"));
+        assert!(fx.records().is_empty());
+
+        service.reject_pending(&fx.dir, "review-1", NOW).unwrap();
+        assert!(!fx.exists("pending/review-1.json"));
+        assert_eq!(last_record(&fx)["event"], "reject");
     }
 
     #[test]

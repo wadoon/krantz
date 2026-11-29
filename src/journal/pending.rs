@@ -16,6 +16,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, FixedOffset, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use super::diff::{DEFAULT_CONTEXT, unified_diff_named};
@@ -89,12 +90,27 @@ pub fn write_pending(project_dir: &Path, p: &PendingJournal) -> Result<()> {
         &format!("b/{}", p.summary_path),
     ));
 
-    atomic::write_atomic(&diff_path, diff.as_bytes())?;
-
     let mut bytes = serde_json::to_vec_pretty(p)
         .with_context(|| format!("serializing pending proposal {}", p.id))?;
     bytes.push(b'\n');
-    atomic::write_atomic(&json_path, &bytes)
+
+    // The diff is written first so a listed JSON always has one. If the JSON
+    // write fails, remove that diff: a half-written pending pair is never
+    // published.
+    atomic::write_atomic(&diff_path, diff.as_bytes())?;
+    if let Err(err) = atomic::write_atomic(&json_path, &bytes) {
+        if let Err(cleanup) = fs::remove_file(&diff_path)
+            && cleanup.kind() != ErrorKind::NotFound
+        {
+            log::warn!(
+                "removing orphaned pending diff {} failed: {cleanup:#}",
+                diff_path.display()
+            );
+        }
+        return Err(err)
+            .with_context(|| format!("writing pending proposal {}", json_path.display()));
+    }
+    Ok(())
 }
 
 /// Every pending proposal in `project_dir`, oldest `created_at` first.
@@ -144,12 +160,37 @@ pub fn list_pending(project_dir: &Path) -> Result<Vec<PendingJournal>> {
         pending_thread_id(&pending)?;
         listed.push(pending);
     }
-    listed.sort_by(|a, b| {
-        a.created_at
-            .cmp(&b.created_at)
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    Ok(listed)
+    // Sort by the instant `created_at` denotes, not by the text: RFC 3339
+    // offsets (including `+02:00`) would otherwise order two timestamps
+    // wrongly. The id breaks exact ties deterministically.
+    let mut keyed = Vec::with_capacity(listed.len());
+    for pending in listed {
+        let created = pending_created_at(&pending)?;
+        keyed.push((created, pending.id.clone(), pending));
+    }
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(keyed.into_iter().map(|(_, _, pending)| pending).collect())
+}
+
+/// The instant a proposal's `created_at` denotes.
+///
+/// Task 9's service accepts either a full RFC 3339 timestamp or a bare
+/// `YYYY-MM-DD` (which it also accepts for the date prefix), so listing must
+/// parse both. A bare date sorts as midnight UTC.
+fn pending_created_at(p: &PendingJournal) -> Result<DateTime<FixedOffset>> {
+    if let Ok(timestamp) = DateTime::parse_from_rfc3339(&p.created_at) {
+        return Ok(timestamp);
+    }
+    let date = NaiveDate::parse_from_str(&p.created_at, "%Y-%m-%d").with_context(|| {
+        format!(
+            "pending proposal {} has an invalid created_at {:?}",
+            p.id, p.created_at
+        )
+    })?;
+    let midnight = date
+        .and_hms_opt(0, 0, 0)
+        .ok_or_else(|| anyhow!("pending proposal {} has no valid midnight", p.id))?;
+    Ok(midnight.and_utc().fixed_offset())
 }
 
 /// Read one pending proposal by review id.
@@ -188,10 +229,11 @@ pub fn read_pending(project_dir: &Path, id: &str) -> Result<PendingJournal> {
     Ok(pending)
 }
 
-/// Delete `pending/<id>.json` and `pending/<id>.diff`.
+/// Delete `pending/<id>.json` and `pending/<id>.diff`, independently.
 ///
 /// A missing file is not an error: a crashed writer may have left only one of
-/// the pair.
+/// the pair. If one removal fails the other is still attempted, and the
+/// collected failures are returned so the caller can log them.
 pub(crate) fn remove_pending(project_dir: &Path, id: &str) -> Result<()> {
     if !super::guard::is_safe_thread_id(id) {
         bail!("pending id {id:?} is not a safe path component");
@@ -199,18 +241,20 @@ pub(crate) fn remove_pending(project_dir: &Path, id: &str) -> Result<()> {
     let Some(dir) = existing_pending_dir(project_dir)? else {
         return Ok(());
     };
+    let mut failures = Vec::new();
     for extension in ["json", "diff"] {
         let path = dir.join(format!("{id}.{extension}"));
         match fs::remove_file(&path) {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("removing pending file {}", path.display()));
-            }
+            Err(err) => failures.push(format!("{}: {err}", path.display())),
         }
     }
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        bail!("could not remove pending files: {}", failures.join("; "))
+    }
 }
 
 /// The `threads/<id>.md` id a proposal targets.
@@ -251,17 +295,6 @@ pub fn accept_pending(
     now: &str,
 ) -> Result<UpdateOutcome> {
     service.accept_pending(project_dir, id, now)
-}
-
-/// Reject the pending proposal `id`: delete the JSON and diff and touch no
-/// journal file.
-///
-/// This file-level helper cannot reach the daemon's audit log; callers that
-/// have a [`JournalService`] use `JournalService::reject_pending` so the
-/// `journal.review` event is recorded as well.
-pub fn reject_pending(project_dir: &Path, id: &str) -> Result<()> {
-    read_pending(project_dir, id)?;
-    remove_pending(project_dir, id)
 }
 
 /// The project directory must be a real directory, never a symlink.
@@ -504,6 +537,40 @@ mod tests {
     }
 
     #[test]
+    fn list_pending_sorts_by_parsed_time_not_text() {
+        let (_tmp, dir) = fixture();
+        // 12:00+02:00 is 10:00Z, chronologically before 11:00Z, but
+        // lexicographically after it.
+        write_pending(&dir, &pending_at("utc-eleven", "2026-11-29T11:00:00Z")).unwrap();
+        write_pending(&dir, &pending_at("local-noon", "2026-11-29T12:00:00+02:00")).unwrap();
+
+        let listed = list_pending(&dir).unwrap();
+
+        let ids: Vec<&str> = listed.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["local-noon", "utc-eleven"]);
+    }
+
+    #[test]
+    fn list_pending_accepts_a_date_only_created_at() {
+        let (_tmp, dir) = fixture();
+        write_pending(&dir, &pending_at("later-1", "2026-11-29T00:00:01Z")).unwrap();
+        write_pending(&dir, &pending_at("earlier-1", "2026-11-28")).unwrap();
+
+        let listed = list_pending(&dir).unwrap();
+
+        let ids: Vec<&str> = listed.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["earlier-1", "later-1"]);
+    }
+
+    #[test]
+    fn list_pending_rejects_an_invalid_created_at() {
+        let (_tmp, dir) = fixture();
+        write_pending(&dir, &pending_at("bad-1", "not a time")).unwrap();
+
+        assert!(list_pending(&dir).is_err());
+    }
+
+    #[test]
     fn list_pending_is_empty_without_a_pending_directory() {
         let (_tmp, dir) = fixture();
         assert!(list_pending(&dir).unwrap().is_empty());
@@ -545,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn reject_pending_removes_the_json_and_diff_and_touches_nothing_else() {
+    fn remove_pending_removes_the_json_and_diff_and_touches_nothing_else() {
         let (_tmp, dir) = fixture();
         let thread = "+++\nid = \"x\"\n+++\n# X\n";
         let summary = "# Krantz\n\n## Status\n\nok\n\n## Focus\n\nx\n";
@@ -556,7 +623,7 @@ mod tests {
         assert!(dir.join("pending/review-1.json").exists());
         assert!(dir.join("pending/review-1.diff").exists());
 
-        reject_pending(&dir, "review-1").unwrap();
+        remove_pending(&dir, "review-1").unwrap();
 
         assert!(!dir.join("pending/review-1.json").exists());
         assert!(!dir.join("pending/review-1.diff").exists());
@@ -570,8 +637,18 @@ mod tests {
     }
 
     #[test]
-    fn reject_pending_fails_for_an_unknown_id() {
+    fn remove_pending_is_idempotent_for_a_missing_pair() {
         let (_tmp, dir) = fixture();
-        assert!(reject_pending(&dir, "missing-1").is_err());
+        remove_pending(&dir, "missing-1").unwrap();
+    }
+
+    #[test]
+    fn a_rejected_pending_target_leaves_no_diff() {
+        let (_tmp, dir) = fixture();
+        fs::create_dir(dir.join("pending")).unwrap();
+        fs::create_dir(dir.join("pending/review-1.json")).unwrap();
+
+        assert!(write_pending(&dir, &pending("review-1")).is_err());
+        assert!(!dir.join("pending/review-1.diff").exists());
     }
 }

@@ -276,6 +276,21 @@ mod tests {
     }
 
     #[test]
+    fn the_line_cap_falls_back_even_below_the_cell_cap() {
+        // 2001 old lines x 1 new line is only 2001 cells, so only the line
+        // cap (2000) can trigger the coarse fallback here.
+        let old: String = (0..2_001).map(|n| format!("old {n}\n")).collect();
+        let new = "new\n";
+
+        let diff = unified_diff(&old, new, 3);
+
+        assert_eq!(diff.matches("@@ ").count(), 1, "{diff}");
+        assert!(diff.contains("@@ -1,2001 +1,1 @@\n"), "{diff}");
+        assert_eq!(diff.matches("\n-old").count(), 2_001, "{diff}");
+        assert!(diff.contains("\n+new\n"), "{diff}");
+    }
+
+    #[test]
     fn an_over_large_pair_falls_back_to_one_coarse_hunk() {
         let old: String = (0..500).map(|n| format!("old {n}\n")).collect();
         let new: String = (0..500).map(|n| format!("new {n}\n")).collect();
