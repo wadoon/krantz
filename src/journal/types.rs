@@ -100,79 +100,180 @@ struct ThreadFrontMatter {
     awaiting: Option<String>,
 }
 
+/// Static label used for the title heading in a guard failure.
+const H1_THREAD: &str = "# <title>";
+/// Static label used for the title heading in a summary guard failure.
+const H1_SUMMARY: &str = "# <project name>";
+
+/// Internal typed parse failure.
+///
+/// The human-facing `message` preserves the detailed `anyhow` error (which may
+/// name a value); the guard uses only the classification and the static
+/// `reason`/`heading` labels, so a refusal never repeats document content.
+#[derive(Debug)]
+pub(crate) enum ParseFailure {
+    /// The `+++` block is missing, unterminated, unexpected, or invalid TOML.
+    FrontMatter {
+        reason: &'static str,
+        message: String,
+    },
+    /// A named front-matter field is missing or invalid.
+    Field {
+        field: &'static str,
+        message: String,
+    },
+    /// A required heading is absent.
+    MissingHeading {
+        heading: &'static str,
+        message: String,
+    },
+    /// The `# ` heading does not match the expected title.
+    TitleMismatch(String),
+    /// The front-matter `id` differs from the file stem.
+    IdMismatch(String),
+}
+
+impl fmt::Display for ParseFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FrontMatter { message, .. }
+            | Self::Field { message, .. }
+            | Self::MissingHeading { message, .. }
+            | Self::TitleMismatch(message)
+            | Self::IdMismatch(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ParseFailure {}
+
 /// Parse one thread file whose path is `path`.
 ///
 /// The file stem must equal the front-matter `id`, the front-matter `title`
 /// must be the single `# ` heading, and the required `## ` headings must be
 /// present. Errors name the field or heading and are prefixed with the path.
 pub fn parse_thread(markdown: &str, path: &Path) -> Result<ThreadMeta> {
-    parse_thread_at(markdown, path).with_context(|| format!("parsing thread {}", path.display()))
+    parse_thread_at(markdown, path)
+        .map_err(anyhow::Error::new)
+        .with_context(|| format!("parsing thread {}", path.display()))
 }
 
-fn parse_thread_at(markdown: &str, path: &Path) -> Result<ThreadMeta> {
+/// Typed variant of [`parse_thread`] for the guard.
+pub(crate) fn parse_thread_at(markdown: &str, path: &Path) -> Result<ThreadMeta, ParseFailure> {
     let stem = path
         .file_stem()
         .and_then(|stem| stem.to_str())
-        .with_context(|| format!("thread path {} has no UTF-8 file stem", path.display()))?;
+        .ok_or_else(|| ParseFailure::FrontMatter {
+            reason: "the thread path has no UTF-8 file stem",
+            message: format!("thread path {} has no UTF-8 file stem", path.display()),
+        })?;
     let (raw, body) = split_front_matter(markdown)?;
-    let front: ThreadFrontMatter = toml::from_str(raw)
-        .with_context(|| format!("parsing TOML front matter for thread {stem:?}"))?;
+    let front: ThreadFrontMatter =
+        toml::from_str(raw).map_err(|err| ParseFailure::FrontMatter {
+            reason: "the front matter is missing required fields or is not valid TOML",
+            message: format!("parsing TOML front matter for thread {stem:?}: {err}"),
+        })?;
 
     if front.id != stem {
-        bail!(
+        return Err(ParseFailure::IdMismatch(format!(
             "thread field `id` is {:?} but the file stem is {:?}; they must be equal",
-            front.id,
-            stem
-        );
+            front.id, stem
+        )));
     }
-    if front.title.trim().is_empty() {
-        bail!("thread field `title` must not be empty");
+    let title = front.title.trim().to_owned();
+    if title.is_empty() {
+        return Err(ParseFailure::Field {
+            field: "title",
+            message: "thread field `title` must not be empty".to_owned(),
+        });
     }
     let status = front
         .status
         .parse::<ThreadStatus>()
-        .with_context(|| format!("thread field `status` for {stem:?}"))?;
+        .map_err(|err| ParseFailure::Field {
+            field: "status",
+            message: format!("thread field `status` for {stem:?}: {err:#}"),
+        })?;
     validate_date("created", &front.created)?;
     validate_date("last_touched", &front.last_touched)?;
-    if let Some(deadline) = front.deadline.as_deref() {
+    // An empty optional string means "absent" (design §5).
+    let deadline = front.deadline.and_then(non_empty);
+    if let Some(deadline) = deadline.as_deref() {
         validate_date("deadline", deadline)?;
     }
 
     let headings = scan_headings(body);
-    check_h1(&headings, &front.title, "thread", "in the front matter")?;
-    for text in ["Summary", "Log", "Links"] {
-        require_heading(&headings, 2, text, "thread")?;
+    check_h1(
+        &headings,
+        &title,
+        "thread",
+        "in the front matter",
+        H1_THREAD,
+    )?;
+    for (text, label) in [
+        ("Summary", "## Summary"),
+        ("Log", "## Log"),
+        ("Links", "## Links"),
+    ] {
+        require_heading(&headings, 2, text, label, "thread")?;
     }
 
     Ok(ThreadMeta {
         id: front.id,
-        title: front.title,
+        title,
         status,
         created: front.created,
         last_touched: front.last_touched,
-        next_action: front.next_action,
-        deadline: front.deadline,
+        next_action: front.next_action.and_then(non_empty),
+        deadline,
         people: front.people,
-        awaiting: front.awaiting,
+        awaiting: front.awaiting.and_then(non_empty),
         path: path.to_path_buf(),
         markdown: markdown.to_owned(),
     })
 }
 
 /// Validate a `SUMMARY.md`: one `# <project name>` heading plus `## Status`
-/// and `## Focus`. Extra headings are allowed.
+/// and `## Focus`. Extra headings are allowed. `SUMMARY.md` has no front
+/// matter, so a leading `+++` block is refused.
 pub fn validate_summary(markdown: &str, project: &Project) -> Result<()> {
+    validate_summary_at(markdown, project).map_err(anyhow::Error::new)
+}
+
+/// Typed variant of [`validate_summary`] for the guard.
+pub(crate) fn validate_summary_at(markdown: &str, project: &Project) -> Result<(), ParseFailure> {
+    if has_front_matter(markdown) {
+        return Err(ParseFailure::FrontMatter {
+            reason: "the summary must not have a `+++` front matter block",
+            message: "summary must not start with a `+++` front matter block".to_owned(),
+        });
+    }
     let headings = scan_headings(markdown);
     check_h1(
         &headings,
-        &project.name,
+        project.name.trim(),
         "summary",
         "in the project registry",
+        H1_SUMMARY,
     )?;
-    for text in ["Status", "Focus"] {
-        require_heading(&headings, 2, text, "summary")?;
+    for (text, label) in [("Status", "## Status"), ("Focus", "## Focus")] {
+        require_heading(&headings, 2, text, label, "summary")?;
     }
     Ok(())
+}
+
+/// Treat an optional front-matter string as absent when it is empty or blank.
+fn non_empty(value: String) -> Option<String> {
+    if value.trim().is_empty() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+/// Whether the text starts with a `+++` front-matter delimiter line.
+fn has_front_matter(text: &str) -> bool {
+    text.lines().next().is_some_and(|line| line.trim() == "+++")
 }
 
 /// One-line rendering for review and index output.
@@ -187,10 +288,13 @@ pub fn thread_display(meta: &ThreadMeta) -> String {
 }
 
 /// Split a `+++`-delimited TOML front matter from the Markdown body.
-fn split_front_matter(text: &str) -> Result<(&str, &str)> {
+fn split_front_matter(text: &str) -> Result<(&str, &str), ParseFailure> {
     let opening_len = text.find('\n').map_or(text.len(), |index| index + 1);
     if text[..opening_len].trim() != "+++" {
-        bail!("thread must start with a `+++` TOML front matter block");
+        return Err(ParseFailure::FrontMatter {
+            reason: "the thread is missing its `+++` front matter block",
+            message: "thread must start with a `+++` TOML front matter block".to_owned(),
+        });
     }
     let body = &text[opening_len..];
     let mut offset = 0;
@@ -200,11 +304,14 @@ fn split_front_matter(text: &str) -> Result<(&str, &str)> {
         }
         offset += line.len();
     }
-    bail!("unterminated `+++` front matter: missing closing delimiter")
+    Err(ParseFailure::FrontMatter {
+        reason: "the `+++` front matter block is unterminated",
+        message: "unterminated `+++` front matter: missing closing delimiter".to_owned(),
+    })
 }
 
 /// Validate an RFC 3339 full-date value without consulting a clock.
-fn validate_date(field: &str, value: &str) -> Result<()> {
+fn validate_date(field: &'static str, value: &str) -> Result<(), ParseFailure> {
     let bytes = value.as_bytes();
     let shaped = bytes.len() == 10
         && bytes[4] == b'-'
@@ -214,40 +321,81 @@ fn validate_date(field: &str, value: &str) -> Result<()> {
             .enumerate()
             .all(|(index, byte)| matches!(index, 4 | 7) || byte.is_ascii_digit());
     if !shaped || chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_err() {
-        bail!("thread field `{field}` must be an RFC 3339 date (YYYY-MM-DD), got {value:?}");
+        return Err(ParseFailure::Field {
+            field,
+            message: format!(
+                "thread field `{field}` must be an RFC 3339 date (YYYY-MM-DD), got {value:?}"
+            ),
+        });
     }
     Ok(())
 }
 
-/// ATX headings of a Markdown body as `(level, text)`, ignoring fenced code.
+/// Indentation of a line as `(columns, byte offset)`, with four-column tabs.
+fn indentation(line: &str) -> (usize, usize) {
+    let mut columns = 0;
+    for (offset, ch) in line.char_indices() {
+        match ch {
+            ' ' => columns += 1,
+            '\t' => columns += 4 - columns % 4,
+            _ => return (columns, offset),
+        }
+    }
+    (columns, line.len())
+}
+
+/// ATX headings of a Markdown body as `(level, text)`.
+///
+/// Fenced code is skipped using the opening marker and its length, so a
+/// shorter fence cannot close it and headings inside stay invisible. A line
+/// indented four or more columns outside a fence is an indented code block and
+/// yields no heading.
 fn scan_headings(body: &str) -> Vec<(usize, &str)> {
     let mut headings = Vec::new();
-    let mut fence: Option<u8> = None;
+    let mut fence: Option<(u8, usize)> = None;
     for line in body.lines() {
-        let trimmed = line.trim_start();
-        let bytes = trimmed.as_bytes();
-        let first = bytes.first().copied();
-        if let Some(marker) = fence {
-            if first == Some(marker) && bytes.iter().take_while(|b| **b == marker).count() >= 3 {
+        let (indent, offset) = indentation(line);
+        let content = &line[offset..];
+        let bytes = content.as_bytes();
+        let marker = bytes.first().copied();
+        let run = marker.map_or(0, |marker| {
+            bytes.iter().take_while(|byte| **byte == marker).count()
+        });
+
+        if let Some((open_marker, open_len)) = fence {
+            // A closing fence uses the same marker, is at least as long as the
+            // opener, and has nothing but whitespace after it.
+            if indent <= 3
+                && marker == Some(open_marker)
+                && run >= open_len
+                && content[run..].trim().is_empty()
+            {
                 fence = None;
             }
             continue;
         }
-        if let Some(marker @ (b'`' | b'~')) = first
-            && bytes.iter().take_while(|b| **b == marker).count() >= 3
-        {
-            fence = Some(marker);
+
+        if indent >= 4 {
             continue;
         }
-        let level = bytes.iter().take_while(|b| **b == b'#').count();
+
+        if let Some(marker @ (b'`' | b'~')) = marker
+            && run >= 3
+            && (marker == b'~' || !content[run..].contains('`'))
+        {
+            fence = Some((marker, run));
+            continue;
+        }
+
+        let level = bytes.iter().take_while(|byte| **byte == b'#').count();
         if !(1..=6).contains(&level) {
             continue;
         }
-        let rest = &trimmed[level..];
+        let rest = &content[level..];
         if rest.is_empty() {
             headings.push((level, ""));
-        } else if let Some(text) = rest.strip_prefix(' ') {
-            headings.push((level, text.trim_end()));
+        } else if let Some(text) = rest.strip_prefix([' ', '\t']) {
+            headings.push((level, text.trim()));
         }
     }
     headings
@@ -259,22 +407,27 @@ fn check_h1(
     expected: &str,
     document: &str,
     source: &str,
-) -> Result<()> {
+    label: &'static str,
+) -> Result<(), ParseFailure> {
+    let expected = expected.trim();
     let h1: Vec<&str> = headings
         .iter()
         .filter(|(level, _)| *level == 1)
         .map(|(_, text)| *text)
         .collect();
     match h1.as_slice() {
-        [] => bail!("{document} is missing the required heading `# {expected}`"),
-        [only] if *only == expected => Ok(()),
-        [only] => {
-            bail!("{document} title is {expected:?} {source}, but the `# ` heading is {only:?}")
-        }
-        _ => bail!(
+        [] => Err(ParseFailure::MissingHeading {
+            heading: label,
+            message: format!("{document} is missing the required heading `# {expected}`"),
+        }),
+        [only] if only.trim() == expected => Ok(()),
+        [only] => Err(ParseFailure::TitleMismatch(format!(
+            "{document} title is {expected:?} {source}, but the `# ` heading is {only:?}"
+        ))),
+        _ => Err(ParseFailure::TitleMismatch(format!(
             "{document} must have exactly one `# ` heading, found {}",
             h1.len()
-        ),
+        ))),
     }
 }
 
@@ -283,18 +436,22 @@ fn require_heading(
     headings: &[(usize, &str)],
     level: usize,
     text: &str,
+    label: &'static str,
     document: &str,
-) -> Result<()> {
+) -> Result<(), ParseFailure> {
     if headings
         .iter()
         .any(|(heading_level, heading_text)| *heading_level == level && *heading_text == text)
     {
         return Ok(());
     }
-    bail!(
-        "{document} is missing the required heading `{} {text}`",
-        "#".repeat(level)
-    );
+    Err(ParseFailure::MissingHeading {
+        heading: label,
+        message: format!(
+            "{document} is missing the required heading `{} {text}`",
+            "#".repeat(level)
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -633,5 +790,78 @@ IMAP timeouts.
             .replace("status = \"active\"", "status = \"done\"");
         let meta = parse(&text).unwrap();
         assert_eq!(thread_display(&meta), "IMAP timeout hardening — done");
+    }
+
+    #[test]
+    fn title_and_h1_are_trimmed_before_comparison() {
+        let padded_title = THREAD.replace(
+            "title = \"IMAP timeout hardening\"",
+            "title = \"  IMAP timeout hardening  \"",
+        );
+        let meta = parse(&padded_title).unwrap();
+        assert_eq!(meta.title, "IMAP timeout hardening");
+
+        let padded_heading =
+            THREAD.replace("# IMAP timeout hardening", "#   IMAP timeout hardening   ");
+        assert_eq!(parse(&padded_heading).unwrap().id, THREAD_ID);
+    }
+
+    #[test]
+    fn empty_optional_strings_are_absent() {
+        let markdown = THREAD
+            .replace(
+                "next_action = \"Review the timeout fixture\"",
+                "next_action = \"   \"",
+            )
+            .replace("deadline = \"2026-12-05\"", "deadline = \"\"")
+            .replace("awaiting = \"Alice\"", "awaiting = \"\"");
+        let meta = parse(&markdown).unwrap();
+        assert_eq!(meta.next_action, None);
+        assert_eq!(meta.deadline, None);
+        assert_eq!(meta.awaiting, None);
+    }
+
+    #[test]
+    fn summary_rejects_a_front_matter_block() {
+        let markdown = format!("+++\ntitle = \"Krantz\"\n+++\n{SUMMARY}");
+        let err = validate_summary(&markdown, &project()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("front matter"), "{msg}");
+        assert!(msg.contains("must not"), "{msg}");
+    }
+
+    #[test]
+    fn a_longer_fence_is_not_closed_by_a_shorter_one() {
+        let markdown = without_line(THREAD, "## Links");
+        let markdown = format!("{markdown}\n````markdown\n```\n## Links\n```\n````\n");
+        let msg = error(&markdown);
+        assert!(msg.contains("## Links"), "{msg}");
+    }
+
+    #[test]
+    fn a_longer_fence_closes_a_shorter_opening() {
+        let markdown = THREAD.replace("## Links", "```\nexample\n````\n\n## Links");
+        assert!(parse(&markdown).is_ok());
+    }
+
+    #[test]
+    fn indented_code_does_not_supply_a_heading() {
+        let markdown = format!("{}\n    ## Links\n", without_line(THREAD, "## Links"));
+        let msg = error(&markdown);
+        assert!(msg.contains("## Links"), "{msg}");
+    }
+
+    #[test]
+    fn a_heading_indented_three_spaces_still_counts() {
+        let markdown = THREAD.replace("## Log", "   ## Log");
+        assert!(parse(&markdown).is_ok());
+    }
+
+    #[test]
+    fn a_closing_fence_with_trailing_text_does_not_close() {
+        let markdown = without_line(THREAD, "## Links");
+        let markdown = format!("{markdown}\n```\n## Links\n``` not a closing fence\n```\n");
+        let msg = error(&markdown);
+        assert!(msg.contains("## Links"), "{msg}");
     }
 }
