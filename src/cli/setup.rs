@@ -100,6 +100,12 @@ params = { urgency = "normal" }
 ```
 "#;
 
+/// The starter categories text, shared by `init` and the setup wizard so the
+/// two can never drift.
+pub(crate) fn starter_categories() -> &'static str {
+    STARTER_CATEGORIES
+}
+
 /// Write the layout directories and the starter files. Existing files are
 /// refused without `force`.
 ///
@@ -109,7 +115,7 @@ params = { urgency = "normal" }
 pub fn init(paths: &Paths, force: bool, journal: bool) -> Result<()> {
     paths.ensure()?;
     write_starter(&paths.config_file, STARTER_CONFIG, force)?;
-    write_starter(&paths.categories_file, STARTER_CATEGORIES, force)?;
+    write_starter(&paths.categories_file, starter_categories(), force)?;
     if journal {
         write_journal_sample(paths, force)?;
     }
@@ -176,6 +182,18 @@ mod tests {
 
     fn journal_root(paths: &Paths) -> std::path::PathBuf {
         paths.journal_root(&JournalConfig::default()).unwrap()
+    }
+
+    #[test]
+    fn init_writes_the_shared_starter_categories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+
+        init(&paths, false, false).unwrap();
+
+        let written = std::fs::read_to_string(&paths.categories_file).unwrap();
+        assert_eq!(written, starter_categories());
+        assert!(written.starts_with("+++"), "front matter missing");
     }
 
     #[test]

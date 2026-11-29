@@ -1,5 +1,6 @@
 //! `krantz setup`: the interactive setup wizard (design §3).
 
+mod draft;
 mod prompt;
 
 pub use prompt::{Prompter, TerminalPrompter};

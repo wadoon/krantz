@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use anyhow::{Context, Result, bail};
 
@@ -25,7 +25,7 @@ const MIN_SMIME_TIMEOUT_SECONDS: u64 = 1;
 const MAX_SMIME_TIMEOUT_SECONDS: u64 = 300;
 
 /// The TLS mode of an IMAP connection (spec §6).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TlsMode {
     /// `tls = "implicit"`: TLS from the start of the connection.
@@ -38,7 +38,7 @@ pub enum TlsMode {
 }
 
 /// `[general]` settings.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct General {
     pub timezone: String,
@@ -57,7 +57,7 @@ pub struct General {
 }
 
 /// `[llm]` settings: the OpenAI-compatible endpoint.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LlmConfig {
     /// Must start with `http` (validated); the example points at a local endpoint.
@@ -77,7 +77,7 @@ pub struct LlmConfig {
 }
 
 /// One IMAP account (`[account.NAME]`).
-#[derive(Clone, PartialEq, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountConfig {
     pub host: String,
@@ -85,7 +85,8 @@ pub struct AccountConfig {
     pub tls: TlsMode,
     pub username: String,
     /// Plaintext password; only accepted with `general.allow_plaintext = true`.
-    #[serde(default)]
+    /// Never serialized: generated configs write only `password_cmd` (§5).
+    #[serde(default, skip_serializing)]
     pub password: Option<String>,
     /// Program + argv run for the password; no shell, stdout trimmed.
     pub password_cmd: Vec<String>,
@@ -104,7 +105,7 @@ pub struct AccountConfig {
 ///
 /// The config holds commands, never the NSS password itself: `password_cmd`
 /// is an argv array whose stdout supplies the password.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SmimeConfig {
     #[serde(default)]
@@ -152,7 +153,7 @@ impl fmt::Debug for AccountConfig {
 }
 
 /// One CalDAV calendar (`[calendar.NAME]`).
-#[derive(Clone, PartialEq, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CalendarConfig {
     /// URL of the calendar collection; must end with `/` (event hrefs are
@@ -160,7 +161,8 @@ pub struct CalendarConfig {
     pub url: String,
     pub username: String,
     /// Plaintext password; only accepted with `general.allow_plaintext = true`.
-    #[serde(default)]
+    /// Never serialized: generated configs write only `password_cmd` (§5).
+    #[serde(default, skip_serializing)]
     pub password: Option<String>,
     pub password_cmd: Vec<String>,
     pub display_name: String,
@@ -185,7 +187,7 @@ impl fmt::Debug for CalendarConfig {
 }
 
 /// The notification backend (`[notify] backend`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotifyBackend {
     /// `notify-send`.
@@ -196,7 +198,7 @@ pub enum NotifyBackend {
 }
 
 /// `[notify]` settings.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NotifyConfig {
     pub backend: NotifyBackend,
@@ -208,8 +210,18 @@ pub struct NotifyConfig {
     pub command_path: Option<String>,
 }
 
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        NotifyConfig {
+            backend: NotifyBackend::None,
+            max_per_minute: default_max_per_minute(),
+            command_path: None,
+        }
+    }
+}
+
 /// One user command (`[actions.command.NAME]`).
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandConfig {
     /// Program path; args are passed verbatim, no shell (spec §10).
@@ -221,7 +233,7 @@ pub struct CommandConfig {
 }
 
 /// `[limits]` settings: hourly budget and burst breaker (spec §9).
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsConfig {
     #[serde(default = "default_max_actions_per_hour")]
@@ -232,8 +244,18 @@ pub struct LimitsConfig {
     pub burst_window_seconds: u64,
 }
 
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        LimitsConfig {
+            max_actions_per_hour: default_max_actions_per_hour(),
+            burst_threshold: default_burst_threshold(),
+            burst_window_seconds: default_burst_window_seconds(),
+        }
+    }
+}
+
 /// `[actions]` settings.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionsConfig {
     /// Named commands, keyed by the table name.
@@ -251,7 +273,7 @@ pub const DEFAULT_JOURNAL_ROOT: &str = "~/.local/share/krantz/journal";
 /// Every field has a default, so an absent table keeps the journal off and a
 /// partial table fills the rest. Nothing here touches the filesystem; the
 /// `root` string is resolved at startup by `Paths::journal_root`.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct JournalConfig {
     /// Opt-in: journal updates run only when true.
@@ -306,7 +328,7 @@ impl Default for JournalConfig {
 }
 
 /// The whole krantz configuration (`config.toml`).
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub general: General,
