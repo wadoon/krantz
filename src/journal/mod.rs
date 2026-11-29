@@ -1,5 +1,5 @@
-//! Project journals: project discovery, thread and summary parsing, and the
-//! structural/size guards (design §2, §5, §8).
+//! Project journals: project discovery, thread and summary parsing, the
+//! structural/size guards, and the audit trail (design §2, §5, §8, §9).
 //!
 //! A project is an immediate subdirectory of the journal root containing a
 //! `PROJECT.md` with `+++`-delimited TOML front matter. Discovery is strict:
@@ -12,11 +12,13 @@
 //! service): not read by the binary yet.
 #![allow(dead_code)]
 
+pub mod audit;
 pub mod guard;
 pub mod registry;
 pub mod store;
 pub mod types;
 
+pub use audit::{DecisionSource, JournalAudit, JournalDetail, JournalEvent};
 pub use guard::{GuardFailure, GuardLimits, check_summary, check_thread};
 pub use registry::{JournalRegistry, Project, ProjectSummary, parse_project};
 pub use store::{JournalStore, render_index};
