@@ -287,6 +287,7 @@ fn new_thread_proposal() -> JournalProposal {
         )
         .replace(&format!("id = \"{THREAD_ID}\""), "id = \"new\""),
         summary_markdown: summary("IMAP timeouts are open."),
+        attachments: Vec::new(),
         note: Some("opened a new thread".into()),
     }
 }
@@ -303,6 +304,7 @@ fn existing_thread_proposal() -> JournalProposal {
         thread_title: None,
         thread_markdown: thread("active", "Second message adds detail.", &log),
         summary_markdown: summary("Waiting on Alice for the timeout fixture."),
+        attachments: Vec::new(),
         note: Some("merged the second mail".into()),
     }
 }
@@ -320,6 +322,7 @@ fn shrunken_thread_proposal() -> JournalProposal {
         ),
         // The summary is unchanged, so only the thread shrink guard trips.
         summary_markdown: summary("Waiting on Alice for the timeout fixture."),
+        attachments: Vec::new(),
         note: Some("condensed the page".into()),
     }
 }
@@ -336,6 +339,7 @@ fn structurally_invalid_proposal() -> JournalProposal {
         )
         .replace("## Log", "## Diary"),
         summary_markdown: summary("Waiting on Alice for the timeout fixture."),
+        attachments: Vec::new(),
         note: Some("missing the required log section".into()),
     }
 }

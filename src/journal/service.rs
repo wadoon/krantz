@@ -219,6 +219,8 @@ impl JournalService {
             index,
             threads: rank_threads(&threads, mail),
             mail: mail.clone(),
+            attachments: Vec::new(),
+            links: Vec::new(),
         };
         let proposal = match self.model.propose(&request) {
             Ok(proposal) => proposal,
@@ -1351,6 +1353,7 @@ mod tests {
             thread_title: title.map(str::to_owned),
             thread_markdown,
             summary_markdown,
+            attachments: Vec::new(),
             note: Some("fixture".into()),
         }
     }

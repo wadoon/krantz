@@ -32,7 +32,9 @@ pub use links::{
     canonicalize, cap_mail_links, cap_thread_links, extract_links, selected_links,
     validate_selected,
 };
-pub use model::{JournalModel, JournalProposal, JournalRequest, LlmJournalModel, MailDigest};
+pub use model::{
+    AttachmentInput, JournalModel, JournalProposal, JournalRequest, LlmJournalModel, MailDigest,
+};
 pub use pending::{PendingJournal, accept_pending, list_pending, read_pending, write_pending};
 pub use registry::{JournalRegistry, Project, ProjectSummary, classifier_projects, parse_project};
 pub use service::{JournalService, UpdateOutcome};
