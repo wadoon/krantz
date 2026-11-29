@@ -17,6 +17,8 @@ use crate::config::{
 };
 use crate::paths::{Paths, write_atomic};
 
+use super::optional_step::JournalProject;
+
 /// A config being assembled by the wizard.
 pub struct Draft {
     pub general: General,
@@ -27,6 +29,8 @@ pub struct Draft {
     pub limits: LimitsConfig,
     pub actions: ActionsConfig,
     pub journal: JournalConfig,
+    /// The optional first project; Task 8 writes it after `install`.
+    pub journal_project: Option<JournalProject>,
 }
 
 impl Draft {
@@ -60,6 +64,7 @@ impl Draft {
             limits: LimitsConfig::default(),
             actions: ActionsConfig::default(),
             journal: JournalConfig::default(),
+            journal_project: None,
         }
     }
 

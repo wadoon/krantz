@@ -276,7 +276,7 @@ mod tests {
 
     use super::*;
     use crate::cli::setup_wizard::prompt::{Answer, ScriptedPrompter};
-    use crate::config::{AccountConfig, JournalConfig, LlmConfig, NotifyConfig};
+    use crate::config::{AccountConfig, JournalConfig, LlmConfig, NotifyConfig, SmimeConfig};
     use crate::journal::ProjectSummary;
     use crate::paths::Paths;
 
@@ -350,6 +350,10 @@ mod tests {
 
         fn probe_smime(&mut self, _acct: &AccountConfig) -> Result<String> {
             unreachable!("the services step must not probe S/MIME")
+        }
+
+        fn list_smime_identities(&mut self, _cfg: &SmimeConfig) -> Result<Vec<String>> {
+            unreachable!("the services step must not list S/MIME identities")
         }
 
         fn probe_journal(&mut self, _cfg: &JournalConfig, _paths: &Paths) -> Result<String> {

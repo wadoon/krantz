@@ -137,6 +137,25 @@ pub struct SmimeConfig {
     pub queue_dangerous_on_bad_signature: bool,
 }
 
+/// The documented defaults, shared by the loader's field defaults and the
+/// setup wizard's initial S/MIME section.
+impl Default for SmimeConfig {
+    fn default() -> Self {
+        SmimeConfig {
+            enabled: false,
+            nss_db: default_nss_db(),
+            identity: String::new(),
+            password_cmd: Vec::new(),
+            openssl: default_openssl(),
+            certutil: default_certutil(),
+            pk12util: default_pk12util(),
+            openssl_timeout_seconds: default_openssl_timeout_seconds(),
+            trusted_ca_file: String::new(),
+            queue_dangerous_on_bad_signature: true,
+        }
+    }
+}
+
 /// Debug without the plaintext password: the field prints `Some("<redacted>")`
 /// when set and `None` otherwise, so a `{:?}` on `Config` never leaks it.
 impl fmt::Debug for AccountConfig {

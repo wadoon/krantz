@@ -336,6 +336,23 @@ fn cert_email(cfg: &SmimeConfig, nickname: &str) -> Result<Option<String>> {
     Ok(subject_email(&String::from_utf8_lossy(&detail)))
 }
 
+/// Personal (S/MIME user) certificate nicknames from `certutil -L`, in listing
+/// order, deduplicated.
+///
+/// Only rows whose S/MIME trust column carries `u`/`U` are personal
+/// certificates with a private key; CAs and peers cannot be an account's
+/// identity. The wizard uses this to offer an explicit selection.
+pub fn list_identities(cfg: &SmimeConfig) -> Result<Vec<String>> {
+    let mut seen = BTreeSet::new();
+    let mut identities = Vec::new();
+    for entry in list_certs(cfg)? {
+        if entry.smime_user() && seen.insert(entry.nickname.clone()) {
+            identities.push(entry.nickname);
+        }
+    }
+    Ok(identities)
+}
+
 /// Check whether the identity's nickname appears in `certutil -K`.
 ///
 /// `Some(true)`/`Some(false)` means the key listing was read and says whether
@@ -2095,6 +2112,85 @@ exit 9
         assert!(!entries[0].smime_trusted());
         assert_eq!(entries[1].nickname, "Banjo");
         assert_eq!(entries[1].smime_trust, "Bb");
+    }
+
+    /// `certutil -L` with a mixed database: personal, CA, and peer rows plus a
+    /// duplicate personal nickname.
+    const CERTUTIL_LIST_MIXED: &str = r#"
+cat <<'LIST'
+Certificate Nickname                                         Trust Attributes
+                                                             SSL,S/MIME,JAR/XPI
+
+Alice                                                        u,u,u
+Root CA                                                      C,C,C
+Peer                                                         p,p,p
+Bob (bob@example.org)                                        ,u,
+Alice                                                        u,u,u
+LIST
+"#;
+
+    #[test]
+    fn list_identities_keeps_only_personal_nicknames_in_order() {
+        let _fake_tool_lock = fake_tool_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut cfg = base_cfg(dir.path());
+        cfg.certutil = script(dir.path(), "certutil", CERTUTIL_LIST_MIXED);
+
+        let identities = list_identities(&cfg).expect("listing should succeed");
+        assert_eq!(identities, ["Alice", "Bob (bob@example.org)"]);
+    }
+
+    #[test]
+    fn list_identities_is_empty_without_personal_certificates() {
+        let _fake_tool_lock = fake_tool_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut cfg = base_cfg(dir.path());
+        cfg.certutil = script(
+            dir.path(),
+            "certutil",
+            "cat <<'LIST'\n\
+             Certificate Nickname                                         Trust Attributes\n\
+             \x20                                                            SSL,S/MIME,JAR/XPI\n\
+             \n\
+             Root CA                                                      C,C,C\n\
+             Peer                                                         p,p,p\n\
+             LIST",
+        );
+
+        assert!(
+            list_identities(&cfg)
+                .expect("listing should succeed")
+                .is_empty(),
+            "CA and peer rows are not personal identities"
+        );
+    }
+
+    #[test]
+    fn list_identities_is_empty_for_an_empty_listing() {
+        let _fake_tool_lock = fake_tool_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut cfg = base_cfg(dir.path());
+        cfg.certutil = script(dir.path(), "certutil", "exit 0");
+
+        assert!(
+            list_identities(&cfg)
+                .expect("an empty listing is not an error")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn list_identities_reports_a_failing_certutil() {
+        let _fake_tool_lock = fake_tool_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut cfg = base_cfg(dir.path());
+        cfg.certutil = script(dir.path(), "certutil", "exit 7");
+
+        let err = list_identities(&cfg).expect_err("a failed listing must be an error");
+        assert!(
+            format!("{err:#}").contains("list the NSS certificate database"),
+            "unexpected error: {err:#}"
+        );
     }
 
     #[test]

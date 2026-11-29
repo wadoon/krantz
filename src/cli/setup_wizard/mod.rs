@@ -2,6 +2,7 @@
 
 mod draft;
 mod imap_step;
+mod optional_step;
 mod prompt;
 mod secrets;
 mod services_step;
@@ -19,7 +20,9 @@ use std::io::IsTerminal;
 use anyhow::{Result, bail};
 
 use crate::categories::CategorySet;
-use crate::config::{AccountConfig, CalendarConfig, JournalConfig, LlmConfig, NotifyConfig};
+use crate::config::{
+    AccountConfig, CalendarConfig, JournalConfig, LlmConfig, NotifyConfig, SmimeConfig,
+};
 use crate::journal::ProjectSummary;
 use crate::paths::Paths;
 
@@ -41,6 +44,7 @@ pub(crate) trait WizardProbes {
     ) -> Result<String>;
     fn probe_notifications(&mut self, cfg: &NotifyConfig) -> Result<String>;
     fn probe_smime(&mut self, acct: &AccountConfig) -> Result<String>;
+    fn list_smime_identities(&mut self, cfg: &SmimeConfig) -> Result<Vec<String>>;
     fn probe_journal(&mut self, cfg: &JournalConfig, paths: &Paths) -> Result<String>;
 }
 
@@ -77,6 +81,10 @@ impl WizardProbes for RealWizardProbes {
 
     fn probe_smime(&mut self, acct: &AccountConfig) -> Result<String> {
         crate::cli::check::probe_smime(acct)
+    }
+
+    fn list_smime_identities(&mut self, cfg: &SmimeConfig) -> Result<Vec<String>> {
+        crate::smime::list_identities(cfg)
     }
 
     fn probe_journal(&mut self, cfg: &JournalConfig, paths: &Paths) -> Result<String> {
