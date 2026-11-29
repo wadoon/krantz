@@ -77,6 +77,10 @@ struct Proposal<'a> {
     current_summary: &'a str,
     /// The model's audit note, when it supplied one.
     note: Option<&'a str>,
+    /// Model that produced the proposal, when known.
+    model: Option<String>,
+    /// Journal prompt version that produced the proposal, when known.
+    prompt_version: Option<String>,
     /// Who decided the update.
     source: DecisionSource,
     /// Privacy-preserving mail id, when the update came from mail.
@@ -284,6 +288,8 @@ impl JournalService {
                 summary_markdown: &proposal.summary_markdown,
                 current_summary: &summary,
                 note: proposal.note.as_deref(),
+                model: Some(self.model.model_name().to_owned()),
+                prompt_version: Some(JOURNAL_PROMPT_VERSION.to_owned()),
                 source: DecisionSource::Auto,
                 mail_id_hash: Some(&mail_id_hash),
                 pending_id: None,
@@ -389,8 +395,10 @@ impl JournalService {
                 summary_markdown: &pending.summary_markdown,
                 current_summary: &summary,
                 note: pending.note.as_deref(),
+                model: pending.model.clone(),
+                prompt_version: pending.prompt_version.clone(),
                 source: DecisionSource::Cli,
-                mail_id_hash: None,
+                mail_id_hash: pending.mail_id_hash.as_deref(),
                 pending_id: Some(&pending.id),
             },
         ) {
@@ -630,8 +638,8 @@ impl JournalService {
         let detail = JournalDetail {
             added,
             removed,
-            model: Some(self.model.model_name().to_owned()),
-            prompt_version: Some(JOURNAL_PROMPT_VERSION.to_owned()),
+            model: proposal.model.clone(),
+            prompt_version: proposal.prompt_version.clone(),
             mail_id_hash: proposal.mail_id_hash.map(str::to_owned),
             content_hash_before: previous_thread.map(content_hash),
             content_hash_after: Some(content_hash(proposal.thread_markdown)),
@@ -739,6 +747,9 @@ impl JournalService {
             summary_markdown: summary_markdown.to_owned(),
             reason: failure.to_string(),
             note: note.map(str::to_owned),
+            model: Some(self.model.model_name().to_owned()),
+            prompt_version: Some(JOURNAL_PROMPT_VERSION.to_owned()),
+            mail_id_hash: Some(mail_id_hash.to_owned()),
         };
         if let Err(err) = write_pending(&project.dir, &pending) {
             return self.fail(
@@ -1300,6 +1311,9 @@ mod tests {
             summary_markdown,
             reason: "missing required heading `## Log`".into(),
             note: Some("fixture note".into()),
+            model: Some("fake-model".into()),
+            prompt_version: Some(JOURNAL_PROMPT_VERSION.into()),
+            mail_id_hash: Some("fixture-hash".into()),
         }
     }
 
@@ -1450,6 +1464,15 @@ mod tests {
         assert_eq!(pending.summary_markdown, summary_markdown("After."));
         assert!(pending.reason.contains("## Log"));
         assert_eq!(pending.note.as_deref(), Some("fixture"));
+        assert_eq!(pending.model.as_deref(), Some("fake-model"));
+        assert_eq!(
+            pending.prompt_version.as_deref(),
+            Some(JOURNAL_PROMPT_VERSION)
+        );
+        assert_eq!(
+            pending.mail_id_hash.as_deref(),
+            Some(message_id_hash("work", "<imap-timeouts@example.org>").as_str())
+        );
 
         let diff_path = format!("pending/{id}.diff");
         assert!(fx.exists(&diff_path), "missing {diff_path}");
@@ -1887,6 +1910,9 @@ mod tests {
         assert_eq!(update["decision_source"], "cli");
         assert_eq!(update["pending_id"], "review-1");
         assert_eq!(update["thread"], EXISTING);
+        assert_eq!(update["model"], "fake-model");
+        assert_eq!(update["prompt_version"], JOURNAL_PROMPT_VERSION);
+        assert_eq!(update["mail_id_hash"], "fixture-hash");
 
         let review = last_record(&fx);
         assert_eq!(review["kind"], "journal.review");

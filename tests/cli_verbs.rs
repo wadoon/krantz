@@ -432,6 +432,9 @@ fn pending_for(id: &str, path: &str, thread: String, summary: String) -> Pending
         summary_markdown: summary,
         reason: "missing required heading `## Log`".into(),
         note: Some("fixture note".into()),
+        model: None,
+        prompt_version: None,
+        mail_id_hash: None,
     }
 }
 
@@ -467,6 +470,14 @@ fn stdout(out: &Output) -> String {
 
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// Every JSONL audit record the CLI wrote (`$XDG_STATE_HOME/krantz`).
+fn audit_records(tmp: &Path) -> Vec<serde_json::Value> {
+    let raw = std::fs::read_to_string(state_dir(tmp).join("audit.jsonl")).unwrap_or_default();
+    raw.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
 #[test]
@@ -753,6 +764,113 @@ fn journal_reindex_rebuilds_the_generated_index() {
 }
 
 #[test]
+fn journal_accept_preserves_the_queued_provenance() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    let mut p = pending_for(
+        "provenance-1",
+        "threads/2026-11-29-provenance.md",
+        thread_md(
+            "2026-11-29-provenance",
+            "Provenance",
+            "active",
+            "2026-11-29",
+            "Queued with provenance.",
+        ),
+        "# Krantz\n\n## Status\n\nQueued.\n\n## Focus\n\nx.\n".into(),
+    );
+    // Values from the model that queued the proposal, not the CLI's null model
+    // and not the current prompt version.
+    p.model = Some("queued-model".into());
+    p.prompt_version = Some("2026-01-01".into());
+    p.mail_id_hash = Some("0123456789abcdef".into());
+    write_pending(&journal_dir(tmp.path()), &p).unwrap();
+
+    let out = run(tmp.path(), &["journal", "accept", "krantz", "provenance-1"]);
+    assert_success(&out);
+
+    let records = audit_records(tmp.path());
+    let update = records
+        .iter()
+        .find(|record| record["kind"] == "journal.update" && record["event"] == "accepted")
+        .expect("the accepted update is audited");
+    assert_eq!(update["model"], "queued-model");
+    assert_eq!(update["prompt_version"], "2026-01-01");
+    assert_eq!(update["mail_id_hash"], "0123456789abcdef");
+    assert_eq!(update["decision_source"], "cli");
+}
+
+#[test]
+fn journal_undo_and_reindex_write_audit_records() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    let dir = journal_dir(tmp.path());
+    let store = JournalStore::new(journal_root(tmp.path()));
+
+    let v1 = "# Krantz\n\n## Status\n\nv1.\n\n## Focus\n\nx.\n";
+    let v2 = "# Krantz\n\n## Status\n\nv2.\n\n## Focus\n\nx.\n";
+    std::fs::write(dir.join("SUMMARY.md"), v1).unwrap();
+    store.snapshot("krantz", Path::new("SUMMARY.md")).unwrap();
+    std::fs::write(dir.join("SUMMARY.md"), v2).unwrap();
+
+    let out = run(tmp.path(), &["journal", "undo", "krantz"]);
+    assert_success(&out);
+    let records = audit_records(tmp.path());
+    let undo = records
+        .iter()
+        .find(|record| record["kind"] == "journal.undo")
+        .expect("undo is audited");
+    assert_eq!(undo["event"], "undo");
+    assert_eq!(undo["project"], "krantz");
+    assert_eq!(undo["path"], "SUMMARY.md");
+    assert!(
+        undo["snapshot"]
+            .as_str()
+            .is_some_and(|snapshot| snapshot.starts_with("history/")),
+        "{undo}"
+    );
+
+    let out = run(tmp.path(), &["journal", "reindex", "krantz"]);
+    assert_success(&out);
+    let records = audit_records(tmp.path());
+    let reindex = records
+        .iter()
+        .find(|record| record["kind"] == "journal.reindex")
+        .expect("reindex is audited");
+    assert_eq!(reindex["event"], "reindex");
+    assert_eq!(reindex["project"], "krantz");
+}
+
+#[test]
+fn journal_history_and_undo_distinguish_unknown_and_empty_threads() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+
+    // An existing thread with no snapshots is not an error.
+    let out = run(tmp.path(), &["journal", "history", "krantz", ACTIVE_THREAD]);
+    assert_success(&out);
+    assert!(
+        stdout(&out).contains(&format!("no history for threads/{ACTIVE_THREAD}.md")),
+        "{}",
+        stdout(&out)
+    );
+
+    // A nonexistent thread is.
+    for verb in ["history", "undo"] {
+        let out = run(tmp.path(), &["journal", verb, "krantz", "ghost-thread"]);
+        assert!(
+            !out.status.success(),
+            "{verb} must fail for an unknown thread"
+        );
+        assert!(
+            stderr(&out).contains("unknown journal thread"),
+            "{verb}: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
 fn journal_unknown_project_thread_and_pending_ids_fail() {
     let tmp = tempfile::tempdir().unwrap();
     seed_journal(tmp.path());
@@ -782,6 +900,16 @@ fn journal_unknown_project_thread_and_pending_ids_fail() {
     );
 
     let out = run(tmp.path(), &["journal", "accept", "krantz", "ghost"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("no pending proposal"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Reject must refuse an unknown id too; it must not silently "clean up"
+    // nothing and report success.
+    let out = run(tmp.path(), &["journal", "reject", "krantz", "ghost"]);
     assert!(!out.status.success());
     assert!(
         stderr(&out).contains("no pending proposal"),

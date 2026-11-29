@@ -67,9 +67,9 @@ const BACKOFF_MIN_SECONDS: u64 = 5;
 const BACKOFF_MAX_SECONDS: u64 = 300;
 /// The audit log rotation: 50 MB, five generations (spec §13).
 #[allow(dead_code)]
-const AUDIT_MAX_BYTES: u64 = 50 * 1024 * 1024;
+pub(crate) const AUDIT_MAX_BYTES: u64 = 50 * 1024 * 1024;
 #[allow(dead_code)]
-const AUDIT_GENERATIONS: u8 = 5;
+pub(crate) const AUDIT_GENERATIONS: u8 = 5;
 /// The seen/undo retention (spec §12).
 #[allow(dead_code)]
 const PRUNE_DAYS: i64 = 90;

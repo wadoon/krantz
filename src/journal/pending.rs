@@ -52,6 +52,19 @@ pub struct PendingJournal {
     pub reason: String,
     /// The model's one-line audit note, when it supplied one.
     pub note: Option<String>,
+    /// The model that produced the proposal, when known.
+    ///
+    /// Absent in pending files written before provenance was persisted; an
+    /// accepted old proposal then omits the field instead of inventing one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The journal prompt version that produced the proposal, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_version: Option<String>,
+    /// Privacy-preserving mail id the proposal came from, when it came from
+    /// mail (design §9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_id_hash: Option<String>,
 }
 
 /// Write `p` to `<project_dir>/pending/<id>.json` and its unified diff to
@@ -432,6 +445,9 @@ mod tests {
             summary_markdown: "# Krantz\n\n## Status\n\nok\n\n## Focus\n\nx\n".into(),
             reason: "missing required heading `## Log`".into(),
             note: Some("one line".into()),
+            model: Some("qwen3:32b".into()),
+            prompt_version: Some("2026-11-28".into()),
+            mail_id_hash: Some("ab12cd34ef567890".into()),
         }
     }
 
@@ -482,6 +498,38 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(dir.join("pending/same-1.json")).unwrap())
                 .unwrap();
         assert_eq!(parsed.reason, "second reason");
+    }
+
+    #[test]
+    fn a_pending_file_without_provenance_still_parses() {
+        let (_tmp, dir) = fixture();
+        fs::create_dir(dir.join("pending")).unwrap();
+        // A proposal written before `model`, `prompt_version`, and
+        // `mail_id_hash` existed.
+        let old = serde_json::json!({
+            "id": "old-1",
+            "project": "krantz",
+            "created_at": "2026-11-29T12:00:00Z",
+            "thread_path": "threads/2026-11-28-imap-timeouts.md",
+            "summary_path": "SUMMARY.md",
+            "thread_markdown": "+++\nid = \"x\"\n+++\n# X\n",
+            "summary_markdown": "# Krantz\n\n## Status\n\nok\n\n## Focus\n\nx\n",
+            "reason": "missing heading",
+            "note": "old note",
+        });
+        fs::write(
+            dir.join("pending/old-1.json"),
+            serde_json::to_vec_pretty(&old).unwrap(),
+        )
+        .unwrap();
+
+        let parsed = read_pending(&dir, "old-1").unwrap();
+
+        assert_eq!(parsed.id, "old-1");
+        assert_eq!(parsed.note.as_deref(), Some("old note"));
+        assert!(parsed.model.is_none());
+        assert!(parsed.prompt_version.is_none());
+        assert!(parsed.mail_id_hash.is_none());
     }
 
     #[cfg(unix)]

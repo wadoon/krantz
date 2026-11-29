@@ -22,6 +22,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::audit::Audit;
 use crate::config::Config;
+use crate::daemon::{AUDIT_GENERATIONS, AUDIT_MAX_BYTES};
 use crate::journal::audit::{JournalAudit, JournalDetail, JournalEvent};
 use crate::journal::guard::is_safe_thread_id;
 use crate::journal::{
@@ -34,9 +35,6 @@ use super::{JournalCmd, now_rfc3339};
 
 /// Lines of `AUDIT.md` printed by `journal audit`.
 const AUDIT_TAIL_LINES: usize = 20;
-/// Audit rotation settings, matching the daemon's shared log.
-const AUDIT_MAX_BYTES: u64 = 50 * 1024 * 1024;
-const AUDIT_GENERATIONS: u8 = 5;
 
 const SUMMARY: &str = "SUMMARY.md";
 const INDEX: &str = "INDEX.md";
@@ -192,7 +190,7 @@ fn pending(ctx: &JournalCtx, slug: Option<&str>) -> Result<()> {
         for proposal in list_pending(&project.dir)? {
             println!(
                 "{}  {}  {}  {}",
-                proposal.id, proposal.project, proposal.created_at, proposal.reason
+                proposal.id, project.slug, proposal.created_at, proposal.reason
             );
             total += 1;
         }
@@ -254,6 +252,7 @@ fn reject(paths: &Paths, ctx: &JournalCtx, slug: &str, id: &str) -> Result<()> {
 /// `journal history <project> [thread]`: snapshot paths, oldest first.
 fn history(ctx: &JournalCtx, slug: &str, thread: Option<&str>) -> Result<()> {
     let project = ctx.project(slug)?;
+    require_thread(ctx, slug, thread)?;
     let rel = snapshot_rel(thread)?;
     let snapshots = ctx.store.history(slug, &rel)?;
     if snapshots.is_empty() {
@@ -270,6 +269,7 @@ fn history(ctx: &JournalCtx, slug: &str, thread: Option<&str>) -> Result<()> {
 /// `SUMMARY.md`, or of the named thread.
 fn undo(paths: &Paths, ctx: &JournalCtx, slug: &str, thread: Option<&str>) -> Result<()> {
     let project = ctx.project(slug)?;
+    require_thread(ctx, slug, thread)?;
     let rel = snapshot_rel(thread)?;
     let snapshot = ctx.store.undo(slug, &rel)?;
     // A restored thread can change status, deadlines, or next actions, so the
@@ -367,6 +367,22 @@ fn snapshot_rel(thread: Option<&str>) -> Result<PathBuf> {
         }
         None => Ok(PathBuf::from(SUMMARY)),
     }
+}
+
+/// Require an explicitly named thread to exist.
+///
+/// This distinguishes "the thread exists but has no snapshots yet" (a normal
+/// `history`/`undo` message) from "no such thread" (an error), which the
+/// store's empty history alone cannot tell apart.
+fn require_thread(ctx: &JournalCtx, slug: &str, thread: Option<&str>) -> Result<()> {
+    let Some(id) = thread else {
+        return Ok(());
+    };
+    validate_thread_id(id)?;
+    if !ctx.store.threads(slug)?.iter().any(|meta| meta.id == id) {
+        bail!("unknown journal thread {id:?} in project {slug:?}");
+    }
+    Ok(())
 }
 
 /// A thread id must be one safe filename component.
