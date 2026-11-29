@@ -12,6 +12,7 @@
 //! service): not read by the binary yet.
 #![allow(dead_code)]
 
+pub mod attach;
 pub mod audit;
 pub mod diff;
 pub mod guard;
