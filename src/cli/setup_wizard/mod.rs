@@ -4,6 +4,7 @@ mod draft;
 mod imap_step;
 mod optional_step;
 mod prompt;
+mod review;
 mod secrets;
 mod services_step;
 
@@ -129,12 +130,123 @@ pub(super) fn failure_choice(
     })
 }
 
-/// Run the interactive wizard. Task 1 only establishes the TTY guard; the
-/// flow is added by later tasks and nothing is written here.
+/// The systemd user-unit commands the wizard prints but never runs (design
+/// §8). Kept verbatim so the documentation and the printed text cannot drift.
+const SYSTEMD_COMMANDS: &str = "\
+mkdir -p ~/.config/systemd/user
+install -m0644 deploy/krantz.service ~/.config/systemd/user/krantz.service
+systemctl --user daemon-reload
+systemctl --user enable --now krantz
+journalctl --user -u krantz -f";
+
+/// Run the interactive wizard.
 pub fn setup(paths: &Paths, force: bool) -> Result<()> {
     require_tty(std::io::stdin().is_terminal() && std::io::stdout().is_terminal())?;
-    let _ = (paths, force);
-    bail!("the setup wizard flow is not implemented yet")
+    let mut prompter = TerminalPrompter;
+    let mut probes = RealWizardProbes;
+    let mut final_check = |paths: &Paths| super::check::check(paths);
+    setup_with(paths, force, &mut prompter, &mut probes, &mut final_check)
+}
+
+/// The wizard flow behind the TTY guard, with every input and connection
+/// check injected so a test can run the whole conversation offline.
+///
+/// Nothing is written before the final confirmation. After it, `install` owns
+/// the atomic config/backup/categories write, and the final check runs against
+/// the written config, just like `krantz check`.
+fn setup_with(
+    paths: &Paths,
+    force: bool,
+    p: &mut dyn Prompter,
+    probes: &mut dyn WizardProbes,
+    final_check: &mut dyn FnMut(&Paths) -> Result<()>,
+) -> Result<()> {
+    let mut force = force;
+    if paths.config_file.exists() && !force {
+        let replace = p.confirm(
+            &format!(
+                "A config already exists at {}. Replace it (a timestamped backup is made)?",
+                paths.config_file.display()
+            ),
+            false,
+        )?;
+        if !replace {
+            report_nothing_written(paths);
+            return Ok(());
+        }
+        force = true;
+    }
+
+    println!("Config file: {}", paths.config_file.display());
+    println!("Config directory: {}", paths.config_dir.display());
+    println!("Categories: {}", paths.categories_file.display());
+    println!("State directory: {}", paths.state_dir.display());
+    println!("Data directory: {}", paths.data_dir.display());
+    if !p.confirm("Create these directories and continue?", true)? {
+        report_nothing_written(paths);
+        return Ok(());
+    }
+
+    let mut draft = draft::Draft::new();
+    imap_step::run(p, probes, &mut draft)?;
+    services_step::calendar(p, probes, &mut draft)?;
+    services_step::llm(p, probes, &mut draft)?;
+    services_step::notifications(p, probes, &mut draft)?;
+    optional_step::smime(p, probes, &mut draft)?;
+    optional_step::journal(p, probes, &mut draft, paths)?;
+
+    println!("\n{}", review::summary(&draft));
+    if !p.confirm("Write this configuration?", true)? {
+        report_nothing_written(paths);
+        return Ok(());
+    }
+
+    let report = draft::install(paths, &draft, force)?;
+    println!("wrote {}", report.config.display());
+    if let Some(backup) = &report.backup {
+        println!("backup: {}", backup.display());
+    }
+    println!("categories: {}", report.categories.display());
+
+    match optional_step::write_journal_project(paths, &draft) {
+        Ok(Some(project)) => println!("wrote {}", project.display()),
+        Ok(None) => {}
+        Err(err) => {
+            return Err(err.context(format!(
+                "the configuration was written to {}; the journal project was not written",
+                report.config.display()
+            )));
+        }
+    }
+
+    match final_check(paths) {
+        Ok(()) => println!("ok: the final check passed"),
+        Err(err) => {
+            println!("warning: the final check failed: {err:#}");
+            println!(
+                "Fix the problem above, then re-run `krantz check`. \
+                 The configuration is written and can be edited at {}.",
+                report.config.display()
+            );
+        }
+    }
+
+    println!("\nNext: install the systemd user unit (the wizard does not run these):");
+    println!("{SYSTEMD_COMMANDS}");
+    println!(
+        "\nKeep dry_run = true for the first day. Inspect `krantz status` and \
+         `krantz review` (and the audit log) before turning dry_run off, and \
+         follow the daemon with `journalctl --user -u krantz -f`."
+    );
+    Ok(())
+}
+
+/// The one message every abort before the write prints.
+fn report_nothing_written(paths: &Paths) {
+    println!(
+        "Nothing written; {} is unchanged.",
+        paths.config_file.display()
+    );
 }
 
 /// Refuse a non-interactive invocation and name the non-interactive
@@ -244,5 +356,426 @@ mod tests {
     #[test]
     fn setup_with_a_tty_passes_the_guard() {
         require_tty(true).unwrap();
+    }
+
+    // --- the full flow (Task 8) ---
+
+    use std::path::Path;
+
+    use super::draft::Draft;
+    use super::optional_step::JournalProject;
+    use super::prompt::{Answer, ScriptedPrompter};
+    use crate::config::{CalendarConfig, Config, SmimeConfig, TlsMode};
+
+    #[derive(Default)]
+    struct FakeProbes {
+        imap_calls: usize,
+        folder_calls: usize,
+        llm_calls: usize,
+        journal_calls: usize,
+    }
+
+    impl WizardProbes for FakeProbes {
+        fn probe_imap(&mut self, _acct: &AccountConfig, _password: &str) -> Result<String> {
+            self.imap_calls += 1;
+            Ok("simulated IMAP session".into())
+        }
+
+        fn imap_folders(&mut self, _acct: &AccountConfig, _password: &str) -> Result<Vec<String>> {
+            self.folder_calls += 1;
+            // `Receipts` is the starter categories' action destination, so the
+            // IMAP step has no missing-destination confirmation to ask.
+            Ok(vec!["INBOX".into(), "Trash".into(), "Receipts".into()])
+        }
+
+        fn probe_calendar(&mut self, _cal: &CalendarConfig, _password: &str) -> Result<String> {
+            Ok("simulated calendar".into())
+        }
+
+        fn probe_llm(
+            &mut self,
+            _cfg: &LlmConfig,
+            _cats: &CategorySet,
+            _projects: &[ProjectSummary],
+        ) -> Result<String> {
+            self.llm_calls += 1;
+            Ok("simulated classification".into())
+        }
+
+        fn probe_notifications(&mut self, _cfg: &NotifyConfig) -> Result<String> {
+            Ok("simulated notification".into())
+        }
+
+        fn probe_smime(&mut self, _acct: &AccountConfig) -> Result<String> {
+            Ok("simulated S/MIME".into())
+        }
+
+        fn probe_smime_tools(&mut self, _cfg: &SmimeConfig) -> Result<String> {
+            Ok("simulated tools".into())
+        }
+
+        fn list_smime_identities(&mut self, _cfg: &SmimeConfig) -> Result<Vec<String>> {
+            Ok(vec!["Alice".into()])
+        }
+
+        fn probe_journal(&mut self, _cfg: &JournalConfig, _paths: &Paths) -> Result<String> {
+            self.journal_calls += 1;
+            Ok("simulated journal".into())
+        }
+    }
+
+    /// An executable that prints a fixed secret, so the `command` backend can
+    /// be verified without a keyring.
+    fn secret_script(dir: &Path) -> String {
+        let path = dir.join("fake-secret");
+        std::fs::write(&path, "#!/bin/sh\nprintf '%s\\n' 'hunter2'\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Every answer for a fresh run: one account, no calendar, default LLM, no
+    /// notifications, no S/MIME, no journal, and a final yes.
+    fn happy_answers(secret_program: &str) -> Vec<Answer> {
+        vec![
+            Answer::Text(String::new()),             // create the directories
+            Answer::Text(String::new()),             // account name: work
+            Answer::Text("imap.example.org".into()), // host
+            Answer::Text(String::new()),             // port: 993
+            Answer::Index(0),                        // implicit TLS
+            Answer::Text("me@example.org".into()),   // username
+            Answer::Index(2),                        // secret backend: command
+            Answer::Text(secret_program.into()),     // secret program
+            Answer::Text(String::new()),             // no secret arguments
+            Answer::Text(String::new()),             // watch: INBOX
+            Answer::Text(String::new()),             // trash: Trash
+            Answer::Text(String::new()),             // no second account
+            Answer::Text(String::new()),             // no calendar
+            Answer::Text(String::new()),             // LLM base URL: default
+            Answer::Text(String::new()),             // LLM model: default
+            Answer::Text(String::new()),             // no API key
+            Answer::Index(2),                        // notifications: none
+            Answer::Text(String::new()),             // no S/MIME
+            Answer::Text(String::new()),             // no journal
+            Answer::Text(String::new()),             // write the configuration
+        ]
+    }
+
+    fn backup_files(dir: &Path) -> Vec<std::path::PathBuf> {
+        if !dir.is_dir() {
+            return Vec::new();
+        }
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains(".bak."))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_full_run_writes_the_config_and_calls_the_final_check_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let secret = secret_script(tmp.path());
+        let mut p = ScriptedPrompter::new(happy_answers(&secret));
+        let mut probes = FakeProbes::default();
+        let mut checks = 0_usize;
+
+        let expected_config = paths.config_file.clone();
+        let mut final_check = |paths: &Paths| -> Result<()> {
+            checks += 1;
+            assert!(
+                paths.config_file.is_file(),
+                "the final check must run after the config is written"
+            );
+            assert_eq!(paths.config_file, expected_config);
+            Ok(())
+        };
+        setup_with(&paths, false, &mut p, &mut probes, &mut final_check).unwrap();
+
+        assert_eq!(checks, 1, "the final check runs exactly once");
+        assert_eq!(probes.imap_calls, 1);
+        assert_eq!(probes.folder_calls, 1);
+        assert_eq!(probes.llm_calls, 1);
+
+        let written = std::fs::read_to_string(&paths.config_file).unwrap();
+        assert!(written.contains("dry_run = true"));
+        assert!(paths.categories_file.is_file());
+
+        let cfg = Config::load(&paths.config_file).unwrap();
+        assert!(cfg.general.dry_run, "a wizard config always starts dry");
+        assert_eq!(cfg.accounts.len(), 1);
+        let account = &cfg.accounts["work"];
+        assert_eq!(account.host, "imap.example.org");
+        assert_eq!(account.username, "me@example.org");
+        assert_eq!(account.watch, ["INBOX"]);
+        assert!(!written.contains("hunter2"));
+        assert!(!written.contains("password ="), "no literal password key");
+
+        // The systemd instructions are printed, never run.
+        for command in [
+            "mkdir -p ~/.config/systemd/user",
+            "install -m0644 deploy/krantz.service ~/.config/systemd/user/krantz.service",
+            "systemctl --user daemon-reload",
+            "systemctl --user enable --now krantz",
+            "journalctl --user -u krantz -f",
+        ] {
+            assert!(
+                SYSTEMD_COMMANDS.contains(command),
+                "missing systemd command {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn declining_at_the_review_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let secret = secret_script(tmp.path());
+        let mut answers = happy_answers(&secret);
+        answers[19] = Answer::Text("n".into());
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes::default();
+        let mut checks = 0_usize;
+        let mut final_check = |_: &Paths| -> Result<()> {
+            checks += 1;
+            Ok(())
+        };
+
+        setup_with(&paths, false, &mut p, &mut probes, &mut final_check).unwrap();
+
+        assert_eq!(checks, 0);
+        assert!(!paths.config_file.exists());
+        assert!(!paths.categories_file.exists());
+        assert!(backup_files(&paths.config_dir).is_empty());
+    }
+
+    #[test]
+    fn a_declined_replacement_leaves_the_existing_config_byte_identical() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        paths.ensure().unwrap();
+        let old = "original = true\n";
+        std::fs::write(&paths.config_file, old).unwrap();
+        let mut p = ScriptedPrompter::new([Answer::Text("n".into())]);
+        let mut probes = FakeProbes::default();
+        let mut final_check = |_: &Paths| -> Result<()> { Ok(()) };
+
+        setup_with(&paths, false, &mut p, &mut probes, &mut final_check).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&paths.config_file).unwrap(), old);
+        assert!(backup_files(&paths.config_dir).is_empty());
+        assert!(!paths.categories_file.exists());
+    }
+
+    #[test]
+    fn force_backs_up_the_existing_config_before_replacing_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        paths.ensure().unwrap();
+        let old = "original = true\n";
+        std::fs::write(&paths.config_file, old).unwrap();
+        let secret = secret_script(tmp.path());
+        let mut p = ScriptedPrompter::new(happy_answers(&secret));
+        let mut probes = FakeProbes::default();
+        let mut final_check = |_: &Paths| -> Result<()> { Ok(()) };
+
+        setup_with(&paths, true, &mut p, &mut probes, &mut final_check).unwrap();
+
+        let backups = backup_files(&paths.config_dir);
+        assert_eq!(backups.len(), 1, "exactly one timestamped backup");
+        assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), old);
+        let name = backups[0].file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("config.toml.bak."), "{name}");
+        assert!(
+            std::fs::read_to_string(&paths.config_file).unwrap() != old,
+            "the new config replaces the old one"
+        );
+    }
+
+    #[test]
+    fn a_failed_final_check_keeps_the_config_and_still_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let secret = secret_script(tmp.path());
+        let mut p = ScriptedPrompter::new(happy_answers(&secret));
+        let mut probes = FakeProbes::default();
+        let mut checks = 0_usize;
+        let mut final_check = |_: &Paths| -> Result<()> {
+            checks += 1;
+            anyhow::bail!("simulated final check failure")
+        };
+
+        setup_with(&paths, false, &mut p, &mut probes, &mut final_check).unwrap();
+
+        assert_eq!(checks, 1);
+        assert!(
+            paths.config_file.is_file(),
+            "the config is written before the check"
+        );
+        assert!(Config::load(&paths.config_file).is_ok());
+    }
+
+    #[test]
+    fn an_enabled_journal_writes_the_first_project_after_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let secret = secret_script(tmp.path());
+        let root = tmp.path().join("missing-journal-root");
+        assert!(!root.exists(), "the root starts absent");
+        let root_text = root.to_string_lossy().into_owned();
+
+        let mut answers = happy_answers(&secret);
+        answers.truncate(18); // keep everything through the S/MIME answer
+        answers.extend([
+            Answer::Text("y".into()),            // enable journals
+            Answer::Text(root_text),             // journal root
+            Answer::Text("y".into()),            // create a first project
+            Answer::Text(String::new()),         // slug: journal
+            Answer::Text("Krantz".into()),       // project name
+            Answer::Text("Mail triage.".into()), // description
+            Answer::Text(String::new()),         // write the configuration
+        ]);
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes::default();
+        let project_md = root.join("journal").join("PROJECT.md");
+        let mut final_check = |_: &Paths| -> Result<()> {
+            assert!(
+                project_md.is_file(),
+                "the project must exist before the final check"
+            );
+            Ok(())
+        };
+
+        setup_with(&paths, false, &mut p, &mut probes, &mut final_check).unwrap();
+
+        assert!(project_md.is_file());
+        let cfg = Config::load(&paths.config_file).unwrap();
+        assert!(cfg.journal.enabled);
+        let text = std::fs::read_to_string(&project_md).unwrap();
+        assert!(text.contains("name = \"Krantz\""));
+    }
+
+    #[test]
+    fn the_review_summary_names_values_but_never_secrets_or_arguments() {
+        let mut draft = Draft::new();
+        draft.general.timezone = "Europe/Berlin".into();
+
+        let mut account = AccountConfig {
+            host: "imap.example.org".into(),
+            port: 993,
+            tls: TlsMode::Implicit,
+            username: "me@example.org".into(),
+            password: Some("hunter2".into()),
+            password_cmd: vec![
+                "/opt/keyring/secret-tool".into(),
+                "lookup".into(),
+                "service".into(),
+                "krantz".into(),
+                "account".into(),
+                "work".into(),
+                "--token=supersecret-arg".into(),
+            ],
+            watch: vec!["INBOX".into()],
+            trash_folder: "Trash".into(),
+            max_message_bytes: 1_048_576,
+            smime: Some(SmimeConfig {
+                enabled: true,
+                identity: "Alice".into(),
+                password_cmd: vec![
+                    "/opt/keyring/secret-tool".into(),
+                    "lookup".into(),
+                    "service".into(),
+                    "krantz".into(),
+                    "nss".into(),
+                    "nss".into(),
+                ],
+                ..SmimeConfig::default()
+            }),
+        };
+        account.smime.as_mut().unwrap().nss_db = "/srv/nssdb".into();
+
+        draft.accounts.insert("work".into(), account);
+        draft.calendars.insert(
+            "personal".into(),
+            CalendarConfig {
+                url: "https://cloud.example.org/remote.php/dav/calendars/me/personal/".into(),
+                username: "me@example.org".into(),
+                password: None,
+                password_cmd: vec![
+                    "/opt/keyring/secret-tool".into(),
+                    "lookup".into(),
+                    "service".into(),
+                    "krantz".into(),
+                    "calendar".into(),
+                    "personal".into(),
+                    "--password=calendar-secret".into(),
+                ],
+                display_name: "Personal".into(),
+                search_pad_days: 1,
+            },
+        );
+        draft.llm.api_key_env = Some("KRANTZ_API_KEY".into());
+        draft.notify.backend = crate::config::NotifyBackend::Command;
+        draft.notify.command_path = Some("/usr/local/bin/krantz-notify".into());
+        draft.journal.enabled = true;
+        draft.journal.root = "/srv/journal".into();
+        draft.journal_project = Some(JournalProject {
+            slug: "krantz".into(),
+            name: "Krantz".into(),
+            description: "Mail triage.".into(),
+        });
+
+        let summary = review::summary(&draft);
+
+        for secret in [
+            "hunter2",
+            "supersecret-arg",
+            "calendar-secret",
+            "password =",
+        ] {
+            assert!(
+                !summary.contains(secret),
+                "the review leaked {secret:?}:\n{summary}"
+            );
+        }
+        for expected in [
+            "Europe/Berlin",
+            "dry_run = true",
+            "imap.example.org",
+            "https://cloud.example.org/remote.php/dav/calendars/me/personal/",
+            "/usr/local/bin/krantz-notify",
+            "/srv/journal",
+            "/srv/nssdb",
+            "env KRANTZ_API_KEY",
+            "command (secret-tool)",
+            "literal (not recommended)",
+            "Alice",
+        ] {
+            assert!(
+                summary.contains(expected),
+                "the review must mention {expected:?}:\n{summary}"
+            );
+        }
+    }
+
+    #[test]
+    fn systemd_commands_are_the_five_spec_commands() {
+        let expected = "\
+mkdir -p ~/.config/systemd/user
+install -m0644 deploy/krantz.service ~/.config/systemd/user/krantz.service
+systemctl --user daemon-reload
+systemctl --user enable --now krantz
+journalctl --user -u krantz -f";
+        assert_eq!(SYSTEMD_COMMANDS, expected);
     }
 }
