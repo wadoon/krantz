@@ -1,10 +1,12 @@
 //! Project registry: discover `PROJECT.md` entries under the journal root.
 //!
 //! Discovery scans the immediate subdirectories of the journal root. Only a
-//! directory containing `PROJECT.md` is a project; its name is the slug, and
-//! the front matter must repeat that slug. Symlinks are resolved to keep every
-//! project inside the root. Any malformed project is fatal (§11: journal
-//! discovery failures are fatal at startup).
+//! real directory containing a regular `PROJECT.md` is a project; its name is
+//! the slug, and the front matter must repeat that slug. Project directories
+//! may not be symlinks, `PROJECT.md` may not be a symlink, and the file is
+//! size-capped. Any malformed project is fatal (§11: journal discovery
+//! failures are fatal at startup); stray/fragile symlinks in the root are
+//! skipped with a warning.
 //!
 //! The human notes body stays in [`Project::notes`]; the model only ever sees
 //! [`ProjectSummary`].
@@ -39,7 +41,7 @@ pub struct Project {
     pub keywords: Vec<String>,
     /// Disabled projects are discovered but excluded from [`JournalRegistry::summaries`].
     pub enabled: bool,
-    /// The project directory (the symlink path when it is a symlink).
+    /// The project directory (always a real directory, never a symlink).
     pub dir: PathBuf,
     /// Markdown after the `+++` front matter; human-owned, never sent to the model.
     pub notes: String,
@@ -75,11 +77,16 @@ fn enabled_by_default() -> bool {
     true
 }
 
+/// Largest accepted `PROJECT.md`. The file is human notes and registry
+/// metadata; 64 KiB is far above any legitimate entry.
+const MAX_PROJECT_MD_BYTES: u64 = 64 * 1024;
+
 impl JournalRegistry {
     /// Discover every project directly under `root`.
     ///
-    /// A missing or unreadable root, a symlink escaping the root, and any
-    /// malformed `PROJECT.md` are errors; subdirectories without
+    /// A missing or unreadable root and any malformed `PROJECT.md` are errors.
+    /// A symlinked project directory is refused; a broken or non-directory
+    /// symlink in the root is skipped with a warning; subdirectories without
     /// `PROJECT.md` are silently skipped.
     pub fn discover(root: &Path) -> Result<Self> {
         let canonical_root = root
@@ -107,18 +114,31 @@ impl JournalRegistry {
                 .file_type()
                 .with_context(|| format!("reading file type of {}", path.display()))?;
             if file_type.is_symlink() {
-                let target = path
-                    .canonicalize()
-                    .with_context(|| format!("resolving project symlink {}", path.display()))?;
-                if !target.starts_with(&canonical_root) {
-                    bail!(
-                        "project directory {} is a symlink escaping the journal root {}",
-                        path.display(),
-                        canonical_root.display()
-                    );
-                }
-                if target.is_dir() {
-                    dirs.push(path);
+                match path.canonicalize() {
+                    // A symlinked project directory is never accepted, whether
+                    // it escapes the root or not: its name would become the
+                    // slug and the real directory could drift away.
+                    Ok(target) if target.is_dir() => {
+                        if !target.starts_with(&canonical_root) {
+                            bail!(
+                                "project directory {} is a symlink escaping the journal root {}",
+                                path.display(),
+                                canonical_root.display()
+                            );
+                        }
+                        bail!(
+                            "project directory {} is a symlink; project directories may not be symlinks",
+                            path.display()
+                        );
+                    }
+                    Ok(_) => log::warn!(
+                        "skipping symlink {} in journal root: target is not a directory",
+                        path.display()
+                    ),
+                    Err(err) => log::warn!(
+                        "skipping unresolvable symlink {} in journal root: {err}",
+                        path.display()
+                    ),
                 }
             } else if file_type.is_dir() {
                 dirs.push(path);
@@ -129,12 +149,9 @@ impl JournalRegistry {
         // deterministic.
         dirs.sort();
         for dir in dirs {
-            let project_md = dir.join("PROJECT.md");
-            if !project_md.is_file() {
+            let Some(text) = read_project_md(&dir)? else {
                 continue;
-            }
-            let text = fs::read_to_string(&project_md)
-                .with_context(|| format!("reading {}", project_md.display()))?;
+            };
             registry.insert(parse_project(&text, &dir)?)?;
         }
         Ok(registry)
@@ -172,6 +189,37 @@ impl JournalRegistry {
         self.projects.insert(project.slug.clone(), project);
         Ok(())
     }
+}
+
+/// Read `<dir>/PROJECT.md`, or `None` when it is missing or not a regular file.
+///
+/// `PROJECT.md` may not be a symlink (it is the project's trust anchor), and
+/// its size is checked before reading so an oversized file is never buffered.
+fn read_project_md(dir: &Path) -> Result<Option<String>> {
+    let path = dir.join("PROJECT.md");
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading metadata of {}", path.display()));
+        }
+    };
+    if metadata.file_type().is_symlink() {
+        bail!("{}: PROJECT.md must not be a symlink", path.display());
+    }
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let size = metadata.len();
+    if size > MAX_PROJECT_MD_BYTES {
+        bail!(
+            "{}: PROJECT.md is {size} bytes, above the {MAX_PROJECT_MD_BYTES}-byte limit",
+            path.display()
+        );
+    }
+    fs::read_to_string(&path)
+        .map(Some)
+        .with_context(|| format!("reading {}", path.display()))
 }
 
 /// Parse one `PROJECT.md` for the project directory `dir`.
@@ -443,17 +491,74 @@ Anything here is yours; Krantz only reads it.
 
     #[cfg(unix)]
     #[test]
-    fn symlink_to_a_missing_target_is_refused() {
+    fn symlinked_project_dir_inside_the_root_is_refused() {
         use std::os::unix::fs::symlink;
 
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("journal");
-        fs::create_dir_all(&root).unwrap();
-        symlink(tmp.path().join("gone"), root.join("krantz")).unwrap();
+        project_dir(&root, "krantz", KRANTZ);
+        let link = root.join("alias");
+        symlink(root.join("krantz"), &link).unwrap();
 
         let err = JournalRegistry::discover(&root).unwrap_err();
         let msg = format!("{err:#}");
+        assert!(msg.contains("may not be symlinks"), "{msg}");
+        assert!(msg.contains("alias"), "{msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_and_unrelated_symlinks_are_skipped() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("journal");
+        project_dir(&root, "krantz", KRANTZ);
+        fs::write(root.join("README.md"), "not a project").unwrap();
+        symlink(tmp.path().join("gone"), root.join("broken")).unwrap();
+        symlink(root.join("README.md"), root.join("readme-link")).unwrap();
+
+        let registry = registry(&root);
+        let slugs: Vec<&str> = registry.projects.keys().map(String::as_str).collect();
+        assert_eq!(slugs, vec!["krantz"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_project_md_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("journal");
+        let outside = project_dir(tmp.path(), "outside", KRANTZ);
+        let dir = root.join("krantz");
+        fs::create_dir_all(&dir).unwrap();
+        symlink(outside.join("PROJECT.md"), dir.join("PROJECT.md")).unwrap();
+
+        let err = JournalRegistry::discover(&root).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("PROJECT.md"), "{msg}");
+        assert!(msg.contains("symlink"), "{msg}");
         assert!(msg.contains("krantz"), "{msg}");
+    }
+
+    #[test]
+    fn oversized_project_md_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let notes = "x".repeat(70_000);
+        let text = format!(
+            "+++\nslug = \"krantz\"\nname = \"Krantz\"\ndescription = \"Mail triage agent.\"\n+++\n{notes}\n"
+        );
+        let dir = project_dir(tmp.path(), "krantz", &text);
+
+        let err = JournalRegistry::discover(tmp.path()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(&dir.join("PROJECT.md").display().to_string()),
+            "{msg}"
+        );
+        assert!(msg.contains("65536"), "{msg}");
+        assert!(msg.contains("limit"), "{msg}");
     }
 
     #[test]
