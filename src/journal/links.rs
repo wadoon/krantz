@@ -298,6 +298,82 @@ pub fn append_links_jsonl(
         .with_context(|| format!("flushing link record {}", path.display()))
 }
 
+/// One record in `<project>/links.jsonl` (design §7).
+///
+/// The record is written by [`append_links_jsonl`]; reading it is for
+/// `krantz journal links --all` and never validates or expands a URL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkRecord {
+    /// The URL exactly as it appeared in the source.
+    #[serde(default)]
+    pub url: String,
+    /// The canonical form used for deduplication and validation.
+    pub canonical: String,
+    /// Optional anchor or Markdown label.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Source identifier, e.g. `mail:<hash>` or `attachment:<name>`.
+    #[serde(default)]
+    pub source: String,
+    /// The capped one-line context snippet.
+    #[serde(default)]
+    pub context: String,
+    /// Privacy-preserving mail id, when known.
+    #[serde(default)]
+    pub mail_id_hash: Option<String>,
+    /// Update timestamp the record was written at.
+    #[serde(default)]
+    pub seen_at: Option<String>,
+    /// Whether the accepted page listed this URL in `## Links`.
+    #[serde(default)]
+    pub selected: bool,
+    /// Thread id, recorded only for selected links.
+    #[serde(default)]
+    pub thread: Option<String>,
+}
+
+/// Read every record from `<project>/links.jsonl`, in file order.
+///
+/// A missing file means no extracted links yet. One malformed line is skipped
+/// with a warning, exactly like [`read_link_seen`], so one corrupt record does
+/// not hide the rest. A symlinked or non-file record is refused. Read-only.
+pub fn read_link_records(project_dir: &Path) -> Result<Vec<LinkRecord>> {
+    let path = project_dir.join(LINKS_JSONL);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                bail!("refusing symlinked link record {}", path.display());
+            }
+            if !metadata.is_file() {
+                bail!("link record path {} is not a file", path.display());
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading metadata of {}", path.display()));
+        }
+    }
+    let text = fs::read_to_string(&path)
+        .with_context(|| format!("reading link record {}", path.display()))?;
+    let mut records = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<LinkRecord>(line) {
+            Ok(record) => records.push(record),
+            Err(err) => {
+                log::warn!(
+                    "skipping malformed link record in {}: {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(records)
+}
+
 /// The first and last update timestamps at which a canonical URL was seen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeenWindow {

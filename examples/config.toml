@@ -68,8 +68,9 @@ burst_window_seconds = 60
 
 # Optional project journals (design §2–§12). Each immediate subdirectory of
 # the root containing a PROJECT.md is one project; `krantz init --journal`
-# writes a sample. Attachments and external-link indexes arrive in a later
-# milestone, so only the core keys are listed here.
+# writes a sample. Attachment bytes stay local and `0600`; the journal model
+# receives metadata plus a capped text excerpt. PDF text uses poppler's
+# `pdftotext` when installed; DOCX/ODT use the bundled `zip` crate.
 [journal]
 enabled = false                    # opt in; journals never run by default
 root = "~/.local/share/krantz/journal"
@@ -78,6 +79,14 @@ model = ""                         # empty = llm.model
 max_file_bytes = 65536             # per model-written thread or SUMMARY.md
 shrink_guard_percent = 40          # queue a rewrite that loses more than this
 history_limit = 100                # snapshots kept per thread
+store_extracted_text = true        # keep a .txt sidecar next to a filed version
+send_attachment_text = true        # send capped attachment excerpts to the model
+max_attachment_bytes = 10485760    # 10 MiB per attachment
+max_mail_attachment_bytes = 26214400 # 25 MiB per mail, all attachments
+max_attachments_per_mail = 20      # parts stored from one mail
+max_extract_chars = 200000         # characters kept from one attachment
+pdftotext = "pdftotext"            # PATH-resolved poppler tool; PDF is still
+                                   # stored when the tool is missing
 
 [actions.command.cleanup]
 path = "/usr/local/bin/krantz-cleanup"

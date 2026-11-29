@@ -1142,3 +1142,493 @@ fn journal_read_only_verbs_never_write_state() {
     );
     assert!(journal_dir(tmp.path()).join("pending/imap-1.json").exists());
 }
+
+// --- journal asset verbs (design §10, task 10) ---
+
+use krantz::config::JournalConfig;
+use krantz::journal::attach::{
+    AttachmentData, AttachmentSource, file_attachment, write_attachment_indexes,
+};
+use krantz::journal::{LinkCandidate, append_links_jsonl};
+
+/// Seed one filed attachment under `attachments/<thread>/<doc>/`.
+fn seed_filed(
+    tmp: &Path,
+    thread: &str,
+    name: &str,
+    mime: &str,
+    bytes: &[u8],
+    message: &str,
+    text: Option<&str>,
+) {
+    use sha2::Digest;
+    let store = JournalStore::new(journal_root(tmp));
+    let registry = krantz::journal::JournalRegistry::discover(&journal_root(tmp)).unwrap();
+    let project = registry.get("krantz").unwrap();
+    let data = AttachmentData {
+        name: name.into(),
+        mime: mime.into(),
+        size: bytes.len(),
+        sha256: hex::encode(sha2::Sha256::digest(bytes)),
+        bytes: bytes.to_vec(),
+    };
+    let source = AttachmentSource {
+        account: "work".into(),
+        message_id: format!("<{message}@example.org>"),
+        mail_id_hash: format!("mail{message}"),
+        received_at: "2026-11-29T10:00:00Z".into(),
+        thread: thread.into(),
+    };
+    file_attachment(
+        &store,
+        project,
+        &source,
+        &data,
+        text,
+        &JournalConfig::default(),
+    )
+    .unwrap();
+    write_attachment_indexes(&store, project).unwrap();
+}
+
+const ATTACHED_TXT: &str = "manual attachment body\n";
+
+#[test]
+fn journal_attachments_lists_filed_documents_and_unfiled_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    seed_filed(
+        tmp.path(),
+        ACTIVE_THREAD,
+        "report.pdf",
+        "application/pdf",
+        b"first",
+        "1",
+        Some("first report text"),
+    );
+    seed_filed(
+        tmp.path(),
+        ACTIVE_THREAD,
+        "report_v2.pdf",
+        "application/pdf",
+        b"second",
+        "2",
+        None,
+    );
+    seed_filed(
+        tmp.path(),
+        ACTIVE_THREAD,
+        "notes.txt",
+        "text/plain",
+        b"notes",
+        "3",
+        Some("notes"),
+    );
+
+    let out = run(tmp.path(), &["journal", "attachments", "krantz"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains(ACTIVE_THREAD), "{text}");
+    assert!(text.contains("report"), "{text}");
+    assert!(text.contains("v2"), "latest version missing: {text}");
+    assert!(text.contains("notes"), "{text}");
+    assert!(
+        text.contains("attachments/") && text.contains("v2-report_v2.pdf"),
+        "latest file path missing: {text}"
+    );
+    assert!(text.contains("2 document(s)"), "{text}");
+
+    let out = run(
+        tmp.path(),
+        &[
+            "journal",
+            "attachments",
+            "krantz",
+            "--thread",
+            ACTIVE_THREAD,
+        ],
+    );
+    assert_success(&out);
+    assert!(stdout(&out).contains("report"), "{}", stdout(&out));
+
+    let out = run(
+        tmp.path(),
+        &[
+            "journal",
+            "attachments",
+            "krantz",
+            "--thread",
+            "ghost-thread",
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("unknown journal thread"),
+        "{}",
+        stderr(&out)
+    );
+
+    // A staged attachment that was never filed is only shown by --unfiled.
+    write_text(
+        &journal_dir(tmp.path()),
+        ".unfiled/mailhash9/draft.txt",
+        "staged draft\n",
+    );
+    let out = run(
+        tmp.path(),
+        &["journal", "attachments", "krantz", "--unfiled"],
+    );
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains("draft.txt"), "{text}");
+    assert!(text.contains("mailhash9"), "{text}");
+    assert!(text.contains("1 unfiled file(s)"), "{text}");
+
+    // --thread and --unfiled are mutually exclusive.
+    let out = run(
+        tmp.path(),
+        &[
+            "journal",
+            "attachments",
+            "krantz",
+            "--thread",
+            ACTIVE_THREAD,
+            "--unfiled",
+        ],
+    );
+    assert!(!out.status.success());
+
+    assert!(
+        !state_dir(tmp.path()).join("state.json").exists(),
+        "read-only attachment listing must not write state.json"
+    );
+}
+
+#[test]
+fn journal_attachment_shows_metadata_sidecar_and_text_excerpt() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    seed_filed(
+        tmp.path(),
+        ACTIVE_THREAD,
+        "report.pdf",
+        "application/pdf",
+        b"the report bytes",
+        "1",
+        Some("Quarterly numbers: 42.\n"),
+    );
+
+    let out = run(
+        tmp.path(),
+        &["journal", "attachment", "krantz", "report", "1"],
+    );
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains("thread: "), "{text}");
+    assert!(text.contains(ACTIVE_THREAD), "{text}");
+    assert!(text.contains("document: report"), "{text}");
+    assert!(text.contains("version: 1"), "{text}");
+    assert!(text.contains("file: v1-report.pdf"), "{text}");
+    assert!(text.contains("sha256: "), "{text}");
+    assert!(text.contains("mime: application/pdf"), "{text}");
+    assert!(text.contains("size: 16 B"), "{text}");
+    assert!(
+        text.contains("v1-report.pdf.txt"),
+        "sidecar path missing: {text}"
+    );
+    assert!(
+        text.contains("Quarterly numbers: 42."),
+        "text excerpt missing: {text}"
+    );
+
+    // A document that exists but not at that version is a clear error.
+    let out = run(
+        tmp.path(),
+        &["journal", "attachment", "krantz", "report", "9"],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("no version 9"), "{}", stderr(&out));
+
+    // Traversal in the document name is refused.
+    let out = run(
+        tmp.path(),
+        &["journal", "attachment", "krantz", "../report", "1"],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("document") || stderr(&out).contains("path"),
+        "{}",
+        stderr(&out)
+    );
+
+    assert!(!state_dir(tmp.path()).join("state.json").exists());
+}
+
+#[test]
+fn journal_attach_files_a_manual_file_and_audits_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    let file = tmp.path().join("manual.txt");
+    std::fs::write(&file, ATTACHED_TXT).unwrap();
+
+    let out = run(
+        tmp.path(),
+        &[
+            "journal",
+            "attach",
+            "krantz",
+            file.to_str().unwrap(),
+            "--thread",
+            ACTIVE_THREAD,
+        ],
+    );
+    assert_success(&out);
+    assert!(stdout(&out).contains("manual"), "{}", stdout(&out));
+
+    let dir = journal_dir(tmp.path());
+    let filed = dir.join(format!("attachments/{ACTIVE_THREAD}/manual/v1-manual.txt"));
+    assert!(filed.is_file(), "the attachment was not filed");
+    assert_eq!(std::fs::read(&filed).unwrap(), ATTACHED_TXT.as_bytes());
+    let sidecar = dir.join(format!(
+        "attachments/{ACTIVE_THREAD}/manual/v1-manual.txt.txt"
+    ));
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), ATTACHED_TXT);
+
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(filed.parent().unwrap().join("MANIFEST.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["document"], "manual");
+    assert_eq!(manifest["versions"][0]["version"], 1);
+    assert_eq!(manifest["versions"][0]["text"], true);
+
+    assert!(dir.join("ATTACHMENTS.md").is_file());
+    assert!(
+        dir.join(format!("attachments/{ACTIVE_THREAD}/INDEX.md"))
+            .is_file()
+    );
+    let audit_md = std::fs::read_to_string(dir.join("AUDIT.md")).unwrap();
+    assert!(audit_md.contains("attachment versioned"), "{audit_md}");
+    assert!(audit_md.contains("attachment filed"), "{audit_md}");
+    assert!(audit_md.contains("attachment extracted"), "{audit_md}");
+
+    let records = audit_records(tmp.path());
+    let filed_record = records
+        .iter()
+        .find(|record| record["kind"] == "journal.attachment" && record["event"] == "filed")
+        .expect("manual attach is audited");
+    assert_eq!(filed_record["document"], "manual");
+    assert_eq!(filed_record["version"], 1);
+    assert_eq!(filed_record["mime"], "text/plain");
+    assert!(
+        filed_record["path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("v1-manual.txt")),
+        "{filed_record}"
+    );
+
+    // The same bytes again are a duplicate, not a new version.
+    let out = run(
+        tmp.path(),
+        &[
+            "journal",
+            "attach",
+            "krantz",
+            file.to_str().unwrap(),
+            "--thread",
+            ACTIVE_THREAD,
+        ],
+    );
+    assert_success(&out);
+    assert!(
+        !dir.join(format!("attachments/{ACTIVE_THREAD}/manual/v2-manual.txt"))
+            .exists()
+    );
+
+    // Different bytes for the same document become v2.
+    std::fs::write(&file, "second manual body\n").unwrap();
+    let out = run(
+        tmp.path(),
+        &[
+            "journal",
+            "attach",
+            "krantz",
+            file.to_str().unwrap(),
+            "--thread",
+            ACTIVE_THREAD,
+        ],
+    );
+    assert_success(&out);
+    assert!(
+        dir.join(format!("attachments/{ACTIVE_THREAD}/manual/v2-manual.txt"))
+            .is_file()
+    );
+
+    assert!(
+        !state_dir(tmp.path()).join("state.json").exists(),
+        "attach must not write state.json"
+    );
+}
+
+#[test]
+fn journal_attach_refuses_unknown_threads_symlinks_and_executables() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    let file = tmp.path().join("notes.txt");
+    std::fs::write(&file, "notes\n").unwrap();
+
+    let out = run(
+        tmp.path(),
+        &[
+            "journal",
+            "attach",
+            "krantz",
+            file.to_str().unwrap(),
+            "--thread",
+            "ghost-thread",
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("unknown journal thread"),
+        "{}",
+        stderr(&out)
+    );
+
+    #[cfg(unix)]
+    {
+        let link = tmp.path().join("link.txt");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let out = run(
+            tmp.path(),
+            &[
+                "journal",
+                "attach",
+                "krantz",
+                link.to_str().unwrap(),
+                "--thread",
+                ACTIVE_THREAD,
+            ],
+        );
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("symlink"), "{}", stderr(&out));
+    }
+
+    let exe = tmp.path().join("evil.exe");
+    std::fs::write(&exe, b"MZ").unwrap();
+    let out = run(
+        tmp.path(),
+        &[
+            "journal",
+            "attach",
+            "krantz",
+            exe.to_str().unwrap(),
+            "--thread",
+            ACTIVE_THREAD,
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("storable"), "{}", stderr(&out));
+}
+
+#[test]
+fn journal_links_prints_selected_thread_links_or_the_full_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    // The active thread selected one URL; the record also holds an unselected one.
+    let selected_thread = thread_md(
+        ACTIVE_THREAD,
+        "IMAP timeout hardening",
+        "active",
+        "2026-11-28",
+        "The client stalls.",
+    )
+    .replace(
+        "## Links\n\n- none\n",
+        "## Links\n\n- <https://example.org/design> — design doc\n",
+    );
+    write_text(
+        &journal_dir(tmp.path()),
+        &format!("threads/{ACTIVE_THREAD}.md"),
+        &selected_thread,
+    );
+    let candidates = vec![
+        LinkCandidate {
+            url: "https://example.org/design".into(),
+            canonical: "https://example.org/design".into(),
+            label: Some("design doc".into()),
+            source: "mail".into(),
+            context: "the design".into(),
+        },
+        LinkCandidate {
+            url: "https://example.org/other".into(),
+            canonical: "https://example.org/other".into(),
+            label: None,
+            source: "mail".into(),
+            context: "something else".into(),
+        },
+    ];
+    append_links_jsonl(
+        &journal_dir(tmp.path()),
+        &candidates,
+        &["https://example.org/design".to_string()],
+        Some(ACTIVE_THREAD),
+        Some("mailhash1"),
+        "2026-11-29T10:00:00Z",
+    )
+    .unwrap();
+
+    let out = run(tmp.path(), &["journal", "links", "krantz"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains("https://example.org/design"), "{text}");
+    assert!(!text.contains("https://example.org/other"), "{text}");
+    assert!(text.contains(ACTIVE_THREAD), "{text}");
+    assert!(text.contains("1 selected link(s)"), "{text}");
+
+    let out = run(
+        tmp.path(),
+        &["journal", "links", "krantz", "--thread", ACTIVE_THREAD],
+    );
+    assert_success(&out);
+    assert!(
+        stdout(&out).contains("https://example.org/design"),
+        "{}",
+        stdout(&out)
+    );
+
+    let out = run(
+        tmp.path(),
+        &["journal", "links", "krantz", "--thread", DONE_THREAD],
+    );
+    assert_success(&out);
+    assert!(
+        stdout(&out).contains("no selected links"),
+        "{}",
+        stdout(&out)
+    );
+
+    // --all reads every extracted record, selected or not.
+    let out = run(tmp.path(), &["journal", "links", "krantz", "--all"]);
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(text.contains("https://example.org/design"), "{text}");
+    assert!(text.contains("https://example.org/other"), "{text}");
+    assert!(text.contains("selected"), "{text}");
+    assert!(text.contains("2 link record(s)"), "{text}");
+
+    let out = run(
+        tmp.path(),
+        &[
+            "journal",
+            "links",
+            "krantz",
+            "--all",
+            "--thread",
+            ACTIVE_THREAD,
+        ],
+    );
+    assert!(!out.status.success());
+
+    assert!(!state_dir(tmp.path()).join("state.json").exists());
+}

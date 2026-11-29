@@ -19,12 +19,21 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use sha2::Digest;
 
 use crate::audit::Audit;
 use crate::config::Config;
 use crate::daemon::{AUDIT_GENERATIONS, AUDIT_MAX_BYTES};
-use crate::journal::audit::{JournalAudit, JournalDetail, JournalEvent};
+use crate::journal::attach::store::{
+    list_unfiled, project_base, read_document_versions, read_thread_documents, validate_thread,
+};
+use crate::journal::attach::{
+    AttachmentData, AttachmentSource, extract_text, file_attachment, is_storable, safe_name,
+    write_attachment_indexes,
+};
+use crate::journal::audit::{JournalAudit, JournalDetail, JournalEvent, human_size};
 use crate::journal::guard::is_safe_thread_id;
+use crate::journal::links::{read_link_records, selected_links};
 use crate::journal::{
     JournalRegistry, JournalService, JournalStore, Project, ThreadStatus, UpdateOutcome,
     list_pending, read_pending,
@@ -35,6 +44,8 @@ use super::{JournalCmd, now_rfc3339};
 
 /// Lines of `AUDIT.md` printed by `journal audit`.
 const AUDIT_TAIL_LINES: usize = 20;
+/// Characters of extracted attachment text printed by `journal attachment`.
+const EXCERPT_CHARS: usize = 2_000;
 
 const SUMMARY: &str = "SUMMARY.md";
 const INDEX: &str = "INDEX.md";
@@ -52,6 +63,26 @@ pub fn journal(paths: &Paths, cmd: JournalCmd) -> Result<()> {
         JournalCmd::Accept { project, id, force } => accept(paths, &ctx, &project, &id, force),
         JournalCmd::Reject { project, id } => reject(paths, &ctx, &project, &id),
         JournalCmd::History { project, thread } => history(&ctx, &project, thread.as_deref()),
+        JournalCmd::Attachments {
+            project,
+            thread,
+            unfiled,
+        } => attachments(&ctx, &project, thread.as_deref(), unfiled),
+        JournalCmd::Attachment {
+            project,
+            document,
+            version,
+        } => attachment(&ctx, &project, &document, version),
+        JournalCmd::Attach {
+            project,
+            file,
+            thread,
+        } => attach(paths, &ctx, &project, &file, &thread),
+        JournalCmd::Links {
+            project,
+            all,
+            thread,
+        } => links(&ctx, &project, all, thread.as_deref()),
         JournalCmd::Undo { project, thread } => undo(paths, &ctx, &project, thread.as_deref()),
         JournalCmd::Audit { project } => audit(&ctx, &project),
         JournalCmd::Reindex { project } => reindex(paths, &ctx, project.as_deref()),
@@ -336,6 +367,385 @@ fn reindex(paths: &Paths, ctx: &JournalCtx, slug: Option<&str>) -> Result<()> {
             log::warn!("journal reindex audit failed: {err:#}");
         }
         println!("reindexed {}", project.slug);
+    }
+    Ok(())
+}
+
+/// `journal attachments <project> [--thread <id>|--unfiled]`: filed documents
+/// (latest version, count, size, date, path) or the bytes still staged.
+fn attachments(ctx: &JournalCtx, slug: &str, thread: Option<&str>, unfiled: bool) -> Result<()> {
+    let project = ctx.project(slug)?;
+    let base = project_base(&ctx.store, project)?;
+    if unfiled {
+        let files = list_unfiled(&base)?;
+        for file in &files {
+            println!("{}  {}", file.path, human_size(file.size));
+        }
+        println!("{} unfiled file(s)", files.len());
+        return Ok(());
+    }
+
+    let threads = ctx.store.threads(slug)?;
+    if let Some(id) = thread {
+        validate_thread_id(id)?;
+        if !threads.iter().any(|meta| meta.id == id) {
+            bail!("unknown journal thread {id:?} in project {slug:?}");
+        }
+    }
+
+    let mut documents = 0usize;
+    let mut groups = 0usize;
+    for meta in &threads {
+        if let Some(id) = thread
+            && meta.id != id
+        {
+            continue;
+        }
+        let docs = read_thread_documents(&base, &meta.id)?;
+        if docs.is_empty() {
+            continue;
+        }
+        groups += 1;
+        println!("=== {} — {} ===", meta.id, meta.title.trim());
+        for doc in &docs {
+            documents += 1;
+            println!(
+                "{}  v{}  versions: {}  {}  {}  attachments/{}/{}/{}",
+                doc.document,
+                doc.latest_version,
+                doc.version_count,
+                human_size(doc.latest_size),
+                doc.latest_date,
+                meta.id,
+                doc.document,
+                doc.latest_file,
+            );
+        }
+    }
+    println!("{documents} document(s) in {groups} thread(s)");
+    Ok(())
+}
+
+/// `journal attachment <project> <document> <version>`: metadata plus the
+/// stored text sidecar or an excerpt of it.
+fn attachment(ctx: &JournalCtx, slug: &str, document: &str, version: u32) -> Result<()> {
+    let project = ctx.project(slug)?;
+    let base = project_base(&ctx.store, project)?;
+    let threads = ctx.store.threads(slug)?;
+    let mut matches = 0usize;
+
+    for meta in &threads {
+        let versions = read_document_versions(&base, &meta.id, document)
+            .with_context(|| format!("reading document {document:?}"))?;
+        let Some(versions) = versions else {
+            continue;
+        };
+        let Some(info) = versions.iter().find(|info| info.version == version) else {
+            continue;
+        };
+        if matches > 0 {
+            println!();
+        }
+        matches += 1;
+        println!("=== {} — {} ===", meta.id, meta.title.trim());
+        println!("thread: {}", info.thread);
+        println!("document: {}", info.document);
+        println!("version: {}", info.version);
+        println!("file: {}", info.file);
+        println!("sha256: {}", info.sha256);
+        println!("mime: {}", info.mime);
+        println!("size: {}", human_size(info.size));
+        println!("received: {}", info.received_at);
+        println!("mail: {}", info.mail_id_hash);
+
+        let sidecar = format!(
+            "attachments/{}/{}/{}.txt",
+            info.thread, info.document, info.file
+        );
+        match read_checked_file(&project.dir.join(&sidecar)) {
+            Ok(text) => {
+                println!("text: {sidecar}");
+                println!("--- text ---");
+                print_excerpt(&text);
+            }
+            Err(err) if is_not_found(&err) => {
+                if info.text {
+                    println!("text: not stored");
+                } else {
+                    println!("text: unavailable");
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    if matches == 0 {
+        bail!("no version {version} of document {document:?} in project {slug:?}");
+    }
+    Ok(())
+}
+
+/// Print the first [`EXCERPT_CHARS`] characters of an extracted sidecar.
+fn print_excerpt(text: &str) {
+    let total = text.chars().count();
+    let shown: String = text.chars().take(EXCERPT_CHARS).collect();
+    print!("{shown}");
+    if !shown.ends_with('\n') {
+        println!();
+    }
+    if total > EXCERPT_CHARS {
+        println!("… ({total} chars total)");
+    }
+}
+
+/// `journal attach <project> <file> --thread <id>`: file one local regular
+/// file as an attachment, extract its text, rebuild the indexes, and audit it.
+///
+/// The store owns the path and name rules; this verb only reads the named
+/// regular file (never a symlink), refuses a file over the configured cap and
+/// an executable type, and never writes `state.json`.
+fn attach(paths: &Paths, ctx: &JournalCtx, slug: &str, file: &Path, thread: &str) -> Result<()> {
+    let project = ctx.project(slug)?;
+    validate_thread(thread).with_context(|| format!("invalid journal thread {thread:?}"))?;
+    let threads = ctx.store.threads(slug)?;
+    if !threads.iter().any(|meta| meta.id == thread) {
+        bail!("unknown journal thread {thread:?} in project {slug:?}");
+    }
+
+    let metadata = fs::symlink_metadata(file)
+        .with_context(|| format!("reading attachment {}", file.display()))?;
+    if metadata.file_type().is_symlink() {
+        bail!("refusing symlinked attachment {}", file.display());
+    }
+    if !metadata.is_file() {
+        bail!("attachment {} is not a regular file", file.display());
+    }
+    let bytes = fs::read(file).with_context(|| format!("reading attachment {}", file.display()))?;
+    for (cap, label) in [
+        (
+            ctx.cfg.journal.max_attachment_bytes,
+            "per-file attachment cap",
+        ),
+        (
+            ctx.cfg.journal.max_mail_attachment_bytes,
+            "per-mail attachment cap",
+        ),
+    ] {
+        if bytes.len() > cap {
+            bail!(
+                "attachment {} is {} bytes, over the {cap} byte {label}",
+                file.display(),
+                bytes.len()
+            );
+        }
+    }
+
+    let raw_name = file
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow!("attachment {} has no UTF-8 file name", file.display()))?;
+    let name = safe_name(raw_name);
+    if name == "attachment" && raw_name != "attachment" {
+        bail!("attachment file name {raw_name:?} has no usable characters");
+    }
+    let mime = mime_for(&name);
+    if !is_storable(mime, &name) {
+        bail!("attachment {name:?} ({mime}) is not storable");
+    }
+
+    let data = AttachmentData {
+        name,
+        mime: mime.to_owned(),
+        size: bytes.len(),
+        sha256: hex::encode(sha2::Sha256::digest(&bytes)),
+        bytes,
+    };
+    let now = now_rfc3339();
+    let source = AttachmentSource {
+        account: "manual".to_owned(),
+        message_id: format!("manual-{}", data.sha256),
+        mail_id_hash: data.sha256.clone(),
+        received_at: now.clone(),
+        thread: thread.to_owned(),
+    };
+    let extract = extract_text(&data, &ctx.cfg.journal);
+    let filed = file_attachment(
+        &ctx.store,
+        project,
+        &source,
+        &data,
+        extract.text.as_deref(),
+        &ctx.cfg.journal,
+    )
+    .with_context(|| format!("filing attachment {:?}", data.name))?;
+    write_attachment_indexes(&ctx.store, project).context("rebuilding the attachment indexes")?;
+
+    let relative = project_relative(project, &filed.path);
+    let detail = JournalDetail {
+        document: Some(filed.document.clone()),
+        version: Some(filed.version),
+        sha: Some(data.sha256.clone()),
+        mime: Some(data.mime.clone()),
+        size: Some(data.size as u64),
+        path: Some(relative.clone()),
+        mail_id_hash: Some(data.sha256.clone()),
+        extractor: Some(extract.extractor.clone()),
+        text_chars: extract.text.as_ref().map(|text| text.chars().count()),
+        ..JournalDetail::default()
+    };
+    let sidecar = PathBuf::from(format!("{}.txt", filed.path.display()));
+    if let Some(error) = &extract.error {
+        let mut failed = detail.clone();
+        failed.error = Some(error.clone());
+        warn_audit(
+            paths,
+            project,
+            JournalEvent::AttachmentExtractFailed,
+            thread,
+            "manual attach: text extraction failed",
+            &failed,
+        );
+    } else if extract.text.is_some() && sidecar.is_file() {
+        let mut extracted = detail.clone();
+        extracted.path = Some(format!("{relative}.txt"));
+        warn_audit(
+            paths,
+            project,
+            JournalEvent::AttachmentExtracted,
+            thread,
+            "manual attach: text extracted",
+            &extracted,
+        );
+    }
+    let event = if filed.duplicate {
+        JournalEvent::AttachmentDuplicate
+    } else {
+        JournalEvent::AttachmentVersioned
+    };
+    let note = if filed.duplicate {
+        "manual attach: identical bytes already recorded"
+    } else {
+        "manual attach: filed a new version"
+    };
+    warn_audit(paths, project, event, thread, note, &detail);
+    warn_audit(
+        paths,
+        project,
+        JournalEvent::AttachmentFiled,
+        thread,
+        "manual attach",
+        &detail,
+    );
+
+    println!(
+        "filed {} v{} as {}{}",
+        filed.document,
+        filed.version,
+        relative,
+        if filed.duplicate {
+            " (identical bytes already recorded)"
+        } else {
+            ""
+        }
+    );
+    Ok(())
+}
+
+/// Best-effort audit for a manual attach: the bytes are already filed, so a
+/// failed audit line is logged instead of turning success into an error.
+fn warn_audit(
+    paths: &Paths,
+    project: &Project,
+    event: JournalEvent,
+    thread: &str,
+    note: &str,
+    detail: &JournalDetail,
+) {
+    if let Err(err) = audit_event(paths, project, event, Some(thread), note, detail) {
+        log::warn!("journal attach audit failed: {err:#}");
+    }
+}
+
+/// MIME type for a manual attachment, by file extension.
+fn mime_for(name: &str) -> &'static str {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "txt" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "pdf" => "application/pdf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        _ => "application/octet-stream",
+    }
+}
+
+/// `journal links <project> [--all|--thread <id>]`: the links selected in
+/// `## Links`, or every record from `links.jsonl`.
+fn links(ctx: &JournalCtx, slug: &str, all: bool, thread: Option<&str>) -> Result<()> {
+    let project = ctx.project(slug)?;
+    if all {
+        let records = read_link_records(&project.dir)?;
+        for record in &records {
+            let state = if record.selected {
+                "selected"
+            } else {
+                "extracted"
+            };
+            let mut line = format!("{state}  {}", record.canonical);
+            if !record.source.is_empty() {
+                line.push_str(&format!("  source={}", record.source));
+            }
+            if let Some(id) = &record.thread {
+                line.push_str(&format!("  thread={id}"));
+            }
+            if let Some(label) = &record.label {
+                line.push_str(&format!("  label={}", label.replace('\n', " ")));
+            }
+            if let Some(mail) = &record.mail_id_hash {
+                line.push_str(&format!("  mail={mail}"));
+            }
+            println!("{line}");
+        }
+        println!("{} link record(s)", records.len());
+        return Ok(());
+    }
+
+    let threads = ctx.store.threads(slug)?;
+    if let Some(id) = thread {
+        validate_thread_id(id)?;
+        if !threads.iter().any(|meta| meta.id == id) {
+            bail!("unknown journal thread {id:?} in project {slug:?}");
+        }
+    }
+
+    let mut total = 0usize;
+    for meta in &threads {
+        if let Some(id) = thread
+            && meta.id != id
+        {
+            continue;
+        }
+        let selected = selected_links(&meta.markdown);
+        if selected.is_empty() {
+            continue;
+        }
+        println!("=== {} — {} ===", meta.id, meta.title.trim());
+        for url in &selected {
+            total += 1;
+            println!("- <{url}>");
+        }
+    }
+    if total == 0 {
+        println!("no selected links");
+    } else {
+        println!("{total} selected link(s)");
     }
     Ok(())
 }

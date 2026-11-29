@@ -290,6 +290,13 @@ model = ""                         # empty = llm.model
 max_file_bytes = 65536             # per model-written thread or SUMMARY.md
 shrink_guard_percent = 40          # queue a rewrite that loses more than this
 history_limit = 100                # snapshots kept per thread
+store_extracted_text = true        # keep a .txt sidecar next to a filed version
+send_attachment_text = true        # send capped attachment excerpts to the model
+max_attachment_bytes = 10485760    # 10 MiB per attachment
+max_mail_attachment_bytes = 26214400 # 25 MiB per mail, all attachments
+max_attachments_per_mail = 20      # parts stored from one mail
+max_extract_chars = 200000         # characters kept from one attachment
+pdftotext = "pdftotext"            # PATH-resolved poppler tool for PDF text
 ```
 
 `krantz init --journal` creates the journal root and a sample
@@ -304,9 +311,18 @@ history_limit = 100                # snapshots kept per thread
     PROJECT.md                     # your registry entry and notes
     SUMMARY.md                     # model-written project status page
     INDEX.md                       # generated; never hand-edited
+    ATTACHMENTS.md                 # generated attachment index
+    LINKS.md                       # generated index of selected links
     AUDIT.md                       # human-readable change log
     threads/
       2026-11-29-imap-timeouts.md  # one discussion
+    attachments/<thread>/<doc>/
+      v1-report.pdf                # filed versions, one per distinct SHA-256
+      v1-report.pdf.txt            # extracted-text sidecar (when enabled)
+      MANIFEST.json                # versions, hashes, sizes, source mails
+      INDEX.md                     # generated per-thread attachment index
+    .unfiled/<mail-hash>/          # bytes that are not accepted yet
+    links.jsonl                    # every extracted link, append-only
     history/<timestamp>/...        # snapshots of everything replaced
     pending/<id>.json              # guard-tripped proposal
     pending/<id>.diff
@@ -325,8 +341,11 @@ history_limit = 100                # snapshots kept per thread
 - **`SUMMARY.md`** is the model-written status page with `# <project>`,
   `## Status`, and `## Focus`.
 - **`INDEX.md`** is rebuilt from the thread files: open threads, deadlines,
-  recently closed threads, and links to the audit. The `ATTACHMENTS.md` and
-  `LINKS.md` links arrive with the assets milestone. Do not hand-edit it.
+  recently closed threads, and links to `ATTACHMENTS.md`, `LINKS.md`, and the
+  audit. `ATTACHMENTS.md` groups every thread's filed documents by newest
+  thread and links each latest version; `LINKS.md` lists the links selected in
+  each thread's `## Links` with their first/last seen time. All three are
+  generated. Do not hand-edit them.
 - **`AUDIT.md`** is the readable event log; the same events go to
   `audit.jsonl`.
 
@@ -357,6 +376,10 @@ krantz journal accept krantz 2026-11-29-imap-timeouts-1 --force
 krantz journal reject krantz 2026-11-29-imap-timeouts-1
 krantz journal history krantz [thread]
 krantz journal undo krantz [thread]
+krantz journal attachments krantz [--thread <id>|--unfiled]
+krantz journal attachment krantz <document> <version>
+krantz journal attach krantz <file> --thread <id>
+krantz journal links krantz [--all|--thread <id>]
 krantz journal audit krantz
 krantz journal reindex [project]
 ```
@@ -382,9 +405,79 @@ lists.
 and every thread file. A broken registry is fatal at startup; one bad thread is
 reported by `check` and skipped by the daemon.
 
-Attachments, document versions, and external-link indexes are the next journal
-milestone. This milestone writes threads, summary, index, history, review
-files, and audit.
+### Attachments, versions, and text
+
+Krantz stores parts with a filename and `Content-Disposition: attachment`.
+Calendar parts, PGP/PKCS#7 signatures, inline parts without a filename, and
+executable MIME types or extensions are refused. Caps are 10 MiB per file,
+25 MiB per mail, and 20 parts; the config keys above tune them.
+
+A document is `(project, thread, normalized filename stem)`. The extension is
+dropped, the name is lowercased, and version/date/copy suffixes are stripped:
+`report-2026-03.pdf`, `report_v2.pdf`, and `report (1).pdf` all group as
+`report`. A new SHA-256 for an existing document becomes the next
+`vN-<original-name>`; identical bytes are recorded as another mail reference
+without a new file; the same bytes in another thread or document are stored
+separately (copies, never cross-document hardlinks). `MANIFEST.json` records
+every version's file, number, SHA-256, size, MIME, receive time, mail-id hash,
+account, message id, and whether text was extracted.
+
+Bytes are staged under `.unfiled/<mail-hash>/` before the journal model runs.
+An accepted update files the attachments the model assigned to the selected
+thread; a guard trip, model failure, or rejected proposal leaves every byte
+staged, never deleted. `krantz journal accept` files the assigned attachments
+from `.unfiled/` through the same transaction.
+
+Text is extracted in-process for plain text, Markdown, CSV, HTML, DOCX, and
+ODT. DOCX/ODT reading uses the bundled `zip` crate with an uncompressed-size
+cap, so no external unzip tool is needed. PDF text uses a bounded `pdftotext`
+child (stdin → stdout, no shell, no temp file); install poppler for PDF text.
+When `pdftotext` is missing or fails, the PDF is still stored and its version
+records "text unavailable". Extracted text is capped at `max_extract_chars` and
+kept as a `0600` `.txt` sidecar when `store_extracted_text = true`. The model
+receives only a capped excerpt, and `send_attachment_text = false` removes even
+that.
+
+```sh
+krantz journal attachments krantz                    # every filed document
+krantz journal attachments krantz --thread 2026-11-29-imap-timeouts
+krantz journal attachments krantz --unfiled          # bytes not accepted yet
+krantz journal attachment krantz report 2            # metadata + text excerpt
+krantz journal attach krantz ./notes.txt --thread 2026-11-29-imap-timeouts
+```
+
+`attach` reads one regular local file (symlinks are refused), checks the caps
+and storable type, computes the safe name and SHA-256, extracts text, files the
+document, rebuilds the attachment indexes, and audits the extract/version/filed
+events. It never writes `state.json`.
+
+### External links
+
+Every `http(s)` URL in the body, simple HTML anchors, and extracted attachment
+text is recorded. URLs are canonicalized (lowercase scheme/host, default ports
+dropped, tracking parameters and common Outlook/Google redirectors removed);
+deduplication keeps the first occurrence, with caps of 50 per mail and 500 per
+thread. `links.jsonl` is append-only and records every extracted link with its
+canonical URL, label, source, context snippet, mail-id hash, `selected` flag,
+and thread for selected links. Nothing is lost when the model omits a link.
+
+The model selects relevant links by writing them into `## Links` with the full
+URL visible, for example `- <https://example.org/design> — design doc`. Every
+URL there must have been extracted from that mail, its attachments, or the
+thread's existing page; a URL the mail never carried is a guard trip and queues
+the proposal. Selecting none is allowed and audited as `links found: N,
+listed: 0`. `LINKS.md` is generated from the selected sections and shows
+first/last seen. Krantz never fetches, previews, or expands a URL.
+
+```sh
+krantz journal links krantz                          # selected links
+krantz journal links krantz --thread 2026-11-29-imap-timeouts
+krantz journal links krantz --all                    # every links.jsonl record
+```
+
+`journal attachments`, `journal attachment`, and `journal links` are read-only.
+`journal attach` is the only asset verb that writes, and every asset write is
+audited.
 
 ## Commands
 
@@ -404,6 +497,10 @@ files, and audit.
 | `krantz journal pending` / `diff <project> <id>` | Guard-tripped proposals and their diffs |
 | `krantz journal accept <project> <id> [--force]` / `reject <project> <id>` | Re-validate and apply (force skips shrink/stale), or discard, a queued proposal |
 | `krantz journal history` / `undo <project> [thread]` | Snapshots and restoring the latest one |
+| `krantz journal attachments <project> [--thread <id>\|--unfiled]` | Filed documents/versions or bytes not accepted yet |
+| `krantz journal attachment <project> <doc> <version>` | One version's metadata, sidecar path, and text excerpt |
+| `krantz journal attach <project> <file> --thread <id>` | File a local regular file, rebuild indexes, audit |
+| `krantz journal links <project> [--all\|--thread <id>]` | Selected links, or every extracted link record |
 | `krantz journal audit <project>` / `reindex [project]` | Tail `AUDIT.md`; rebuild generated indexes |
 | `krantz clean --older-than 30d` | Delete stale failed items |
 | `krantz init [--journal]` | Write starter config, categories, and an optional sample journal project |
@@ -449,10 +546,11 @@ within a second. The CLI never executes mail actions and never edits
   when `log_message_bodies = true`.
 - Queued items keep subject and sender for `review`, never the body.
 - A journal update sends the project metadata, `SUMMARY.md`, generated index,
-  candidate thread metadata, the selected thread page, and the mail to the
-  journal model at the same endpoint (the body is empty when
-  `send_body = false`). The `PROJECT.md` notes body never leaves the machine,
-  and this milestone sends no attachments or extracted links.
+  candidate thread metadata, the selected thread page, the mail, capped
+  attachment excerpts, and the extracted link candidates to the journal model
+  at the same endpoint (the body is empty when `send_body = false`; set
+  `send_attachment_text = false` to omit attachment excerpts). The `PROJECT.md`
+  notes body and the raw attachment bytes never leave the machine.
 - API keys are read from the environment variable named by `llm.api_key_env`
   and sent only as a `Bearer` header. `check` never prints them. Command and
   notification-command children receive only
@@ -500,7 +598,7 @@ construction, the file queue, atomic state recovery, IMAP command construction,
 CalDAV XML/similarity, notification limits, command I/O, the daemon tick, the
 CLI, and an end-to-end poll → classify → queue → approve → act → audit loop.
 Real `openssl smime` sign/encrypt/decrypt round trips run when `openssl` is
-installed and skip with a note otherwise. 828 tests run by default; two are
+installed and skip with a note otherwise. 989 tests run by default; two are
 `#[ignore]`.
 
 Live tests are opt-in:
@@ -530,8 +628,9 @@ KRANTZ_IMAP_DESTRUCTIVE=1 \
   tools rather than PKCS#11, so the key is exported transiently per decryption.
 - **No OAuth2.** App passwords only (Gmail/M365 via app password or an
   app-password-capable provider).
-- **No Gmail label APIs or reply drafting.** Journal attachments, document
-  versions, and external-link indexes arrive in the next journal milestone.
+- **No Gmail label APIs or reply drafting.** Assets cover attachments, document
+  versions, extracted text, and link indexes; there is no OCR, full-text
+  search, attachment sync to CalDAV, or URL fetching and previews.
 - **STARTTLS session reads are not bounded** by the `imap` 2.4 API; implicit
   TLS (993) is fully bounded. Prefer 993.
 - **Single user, Linux desktop.** The socket-less design and notification

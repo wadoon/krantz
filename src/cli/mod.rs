@@ -117,6 +117,47 @@ pub enum JournalCmd {
         /// Thread id (omit for SUMMARY.md)
         thread: Option<String>,
     },
+    /// List filed attachment documents, or bytes still under `.unfiled`
+    Attachments {
+        /// Project slug
+        project: String,
+        /// Restrict to one thread id
+        #[arg(long, conflicts_with = "unfiled")]
+        thread: Option<String>,
+        /// List staged bytes that were never filed
+        #[arg(long)]
+        unfiled: bool,
+    },
+    /// Show one document version's metadata and extracted text excerpt
+    Attachment {
+        /// Project slug
+        project: String,
+        /// Document slug (for example `report`)
+        document: String,
+        /// Version number, starting at 1
+        version: u32,
+    },
+    /// File a local file as an attachment on one thread
+    Attach {
+        /// Project slug
+        project: String,
+        /// Regular file to store (symlinks are refused)
+        file: PathBuf,
+        /// Thread id the document is assigned to
+        #[arg(long)]
+        thread: String,
+    },
+    /// Print the selected links, or every extracted link record
+    Links {
+        /// Project slug
+        project: String,
+        /// Print every record from `links.jsonl`, selected or not
+        #[arg(long, conflicts_with = "thread")]
+        all: bool,
+        /// Restrict selected links to one thread id
+        #[arg(long)]
+        thread: Option<String>,
+    },
     /// Restore the latest snapshot of SUMMARY.md or one thread
     Undo {
         /// Project slug

@@ -746,6 +746,135 @@ pub(crate) fn read_thread_documents(
     Ok(documents)
 }
 
+/// One recorded version of a document, for `krantz journal attachment`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VersionInfo {
+    pub(crate) thread: String,
+    pub(crate) document: String,
+    pub(crate) version: u32,
+    pub(crate) file: String,
+    pub(crate) sha256: String,
+    pub(crate) size: u64,
+    pub(crate) mime: String,
+    pub(crate) received_at: String,
+    pub(crate) mail_id_hash: String,
+    pub(crate) account: String,
+    pub(crate) message_id: String,
+    pub(crate) text: bool,
+}
+
+/// Read every recorded version of one document, or `None` when it is unknown.
+///
+/// `document` must be a single normal path component; the manifest directory
+/// is still walked through [`real_dir`], so a symlinked document directory is
+/// refused rather than described. Read-only.
+pub(crate) fn read_document_versions(
+    base: &Path,
+    thread: &str,
+    document: &str,
+) -> Result<Option<Vec<VersionInfo>>> {
+    validate_thread(thread)?;
+    validate_manifest_filename(document)?;
+    let Some(manifest) = read_manifest(base, thread, document)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        manifest
+            .versions
+            .into_iter()
+            .map(|version| VersionInfo {
+                thread: thread.to_owned(),
+                document: manifest.document.clone(),
+                version: version.version,
+                file: version.file,
+                sha256: version.sha256,
+                size: version.size,
+                mime: version.mime,
+                received_at: version.received_at,
+                mail_id_hash: version.mail_id_hash,
+                account: version.account,
+                message_id: version.message_id,
+                text: version.text,
+            })
+            .collect(),
+    ))
+}
+
+/// One byte file staged under `.unfiled/<mail-hash>/`, for `journal attachments`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnfiledFile {
+    pub(crate) size: u64,
+    pub(crate) path: String,
+}
+
+/// List every file still staged under `.unfiled/`, sorted deterministically.
+///
+/// A missing `.unfiled/` means nothing is staged. Symlinked directories or
+/// files are refused: the CLI must never describe bytes outside the project.
+pub(crate) fn list_unfiled(base: &Path) -> Result<Vec<UnfiledFile>> {
+    let rel = Path::new(UNFILED_DIR);
+    if !real_dir(base, rel)? {
+        return Ok(Vec::new());
+    }
+    let dir = base.join(rel);
+    let mut files = Vec::new();
+    for hash_entry in fs::read_dir(&dir)
+        .with_context(|| format!("listing staged attachments {}", dir.display()))?
+    {
+        let hash_entry =
+            hash_entry.with_context(|| format!("listing staged attachments {}", dir.display()))?;
+        let hash_path = hash_entry.path();
+        let hash_type = hash_entry
+            .file_type()
+            .with_context(|| format!("reading file type of {}", hash_path.display()))?;
+        if hash_type.is_symlink() {
+            bail!(
+                "refusing symlinked staged directory {}",
+                hash_path.display()
+            );
+        }
+        if !hash_type.is_dir() {
+            continue;
+        }
+        let Some(mail_hash) = hash_entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        for file_entry in fs::read_dir(&hash_path)
+            .with_context(|| format!("listing staged attachments {}", hash_path.display()))?
+        {
+            let file_entry = file_entry
+                .with_context(|| format!("listing staged attachments {}", hash_path.display()))?;
+            let path = file_entry.path();
+            let file_type = file_entry
+                .file_type()
+                .with_context(|| format!("reading file type of {}", path.display()))?;
+            if file_type.is_symlink() {
+                bail!("refusing symlinked staged attachment {}", path.display());
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let Some(name) = file_entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let size = file_entry
+                .metadata()
+                .with_context(|| format!("reading metadata of {}", path.display()))?
+                .len();
+            files.push(UnfiledFile {
+                size,
+                path: Path::new(UNFILED_DIR)
+                    .join(&mail_hash)
+                    .join(&name)
+                    .display()
+                    .to_string(),
+            });
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
 /// Atomically rewrite the document manifest.
 fn write_manifest(
     store: &JournalStore,
