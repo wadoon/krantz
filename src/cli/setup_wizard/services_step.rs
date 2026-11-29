@@ -98,8 +98,9 @@ fn is_valid_calendar_name(name: &str) -> bool {
 /// config-wide `general.allow_insecure` opt-in; the caller applies it only
 /// after a successful probe. Declining re-asks the URL.
 ///
-/// The trailing slash is checked on the parsed path, so a slash in a query or
-/// fragment does not satisfy it.
+/// The accepted value is the normalized URL (`Url::to_string`), so the draft
+/// always satisfies both `Config::validate` and CalDAV client semantics:
+/// lowercase scheme, a root path for a bare host, no query and no fragment.
 fn ask_calendar_url(p: &mut dyn Prompter) -> Result<(String, bool)> {
     loop {
         let raw = p.ask("CalDAV URL", None)?;
@@ -110,20 +111,32 @@ fn ask_calendar_url(p: &mut dyn Prompter) -> Result<(String, bool)> {
                 continue;
             }
         };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            println!("The calendar URL must use http or https: {raw:?}");
+            continue;
+        }
+        if parsed.query().is_some() {
+            println!("The calendar URL must not have a query string: {raw:?}");
+            continue;
+        }
+        if parsed.fragment().is_some() {
+            println!("The calendar URL must not have a fragment: {raw:?}");
+            continue;
+        }
         if !parsed.path().ends_with('/') {
             println!("The calendar URL path must end with '/': {raw:?}");
             continue;
         }
-        if parsed.scheme() != "https" {
-            if !p.confirm(
+        let needs_insecure = parsed.scheme() != "https";
+        if needs_insecure
+            && !p.confirm(
                 "This URL is not https. Set general.allow_insecure = true?",
                 false,
-            )? {
-                continue;
-            }
-            return Ok((raw, true));
+            )?
+        {
+            continue;
         }
-        return Ok((raw, false));
+        return Ok((parsed.to_string(), needs_insecure));
     }
 }
 
@@ -462,6 +475,91 @@ mod tests {
             "the query-only slash must be rejected before the probe"
         );
         assert_eq!(probes.calendars[0].url, HAPPY_URL);
+    }
+
+    #[test]
+    fn a_bare_https_host_is_stored_with_a_root_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "cal-secret");
+        let mut p = ScriptedPrompter::new(calendar_answers("https://host", "work", &program, ""));
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        calendar(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.calendars["work"].url, "https://host/");
+        assert_eq!(probes.calendars[0].url, "https://host/");
+        draft
+            .build()
+            .expect("the normalized URL must satisfy Config::validate");
+    }
+
+    #[test]
+    fn an_uppercase_https_scheme_is_normalized_without_the_insecure_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "cal-secret");
+        // No extra answer for an allow_insecure confirmation: none is asked.
+        let mut p = ScriptedPrompter::new(calendar_answers(
+            "HTTPS://host/dav/cal/",
+            "work",
+            &program,
+            "",
+        ));
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        calendar(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.calendars["work"].url, "https://host/dav/cal/");
+        assert!(!draft.general.allow_insecure);
+        assert_eq!(probes.calendars[0].url, "https://host/dav/cal/");
+        draft.build().expect("a normalized https URL must validate");
+    }
+
+    #[test]
+    fn a_calendar_url_with_a_query_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "cal-secret");
+        let mut answers = calendar_answers(HAPPY_URL, "work", &program, "");
+        answers.insert(
+            2,
+            Answer::Text("https://cloud.example.org/dav/cal/?x=1".into()),
+        );
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        calendar(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.calendars["work"].url, HAPPY_URL);
+        assert_eq!(
+            probes.calendars.len(),
+            1,
+            "a query URL must be rejected before the probe"
+        );
+    }
+
+    #[test]
+    fn a_calendar_url_with_a_fragment_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "cal-secret");
+        let mut answers = calendar_answers(HAPPY_URL, "work", &program, "");
+        answers.insert(
+            2,
+            Answer::Text("https://cloud.example.org/dav/cal/#frag".into()),
+        );
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        calendar(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.calendars["work"].url, HAPPY_URL);
+        assert_eq!(
+            probes.calendars.len(),
+            1,
+            "a fragment URL must be rejected before the probe"
+        );
     }
 
     #[test]
