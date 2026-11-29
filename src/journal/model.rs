@@ -22,7 +22,7 @@
 //! nonce-tagged elements, so a `</mail>` or quote inside the data cannot break
 //! the prompt's structure.
 
-use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 
 use anyhow::{Result, bail};
@@ -41,7 +41,7 @@ pub const JOURNAL_MAX_OUTPUT_TOKENS: u32 = 32_768;
 
 /// Version recorded with every journal audit event (design §9). Bump this
 /// whenever either journal system prompt changes.
-pub const JOURNAL_PROMPT_VERSION: &str = "2026-11-28";
+pub const JOURNAL_PROMPT_VERSION: &str = "2026-11-29";
 
 /// Output bound for the route call: one id and an optional title.
 const ROUTE_MAX_OUTPUT_TOKENS: u32 = 256;
@@ -78,6 +78,11 @@ pub const MAX_PROMPT_LINKS: usize = 50;
 
 /// Total characters reserved for the rendered link section.
 const MAX_LINKS_CHARS: usize = 6_000;
+
+/// A canonical URL longer than this is skipped, never truncated. A shortened
+/// URL that the model then copied would be an invented link, so over-long
+/// candidates are counted as omitted instead.
+const MAX_LINK_URL_CHARS: usize = 500;
 
 /// Metadata fields (name, MIME, SHA-256) are capped to keep the prompt small.
 const MAX_ASSET_FIELD_CHARS: usize = 200;
@@ -318,9 +323,10 @@ fn validate_route(decision: &RouteDecision, req: &JournalRequest) -> Result<Opti
 
 /// Enforce the parts of the update contract serde cannot express.
 ///
-/// Returns the normalized attachment names: trimmed, deduplicated in request
-/// order, and every one present in the request. An invented name is an error,
-/// not silently ignored, because silently dropping it could lose an
+/// Returns the normalized attachment names: trimmed, deduplicated, and every
+/// one present in the request. The result follows request order, not the
+/// model's output order, so the proposal is deterministic. An invented name is
+/// an error, not silently ignored, because silently dropping it could lose an
 /// attachment the model meant to file.
 fn validate_draft(draft: &UpdateDraft, req: &JournalRequest) -> Result<Vec<String>> {
     if draft.thread_markdown.trim().is_empty() {
@@ -330,7 +336,7 @@ fn validate_draft(draft: &UpdateDraft, req: &JournalRequest) -> Result<Vec<Strin
         bail!("summary_markdown must not be empty");
     }
 
-    let mut attachments: Vec<String> = Vec::new();
+    let mut assigned: BTreeSet<&str> = BTreeSet::new();
     for raw in &draft.attachments {
         let name = raw.trim();
         if name.is_empty() {
@@ -339,8 +345,15 @@ fn validate_draft(draft: &UpdateDraft, req: &JournalRequest) -> Result<Vec<Strin
         if !req.attachments.iter().any(|a| a.name == name) {
             bail!("unknown attachment {name:?}: it is not in the request");
         }
-        if !attachments.iter().any(|seen| seen == name) {
-            attachments.push(name.to_owned());
+        assigned.insert(name);
+    }
+
+    let mut attachments: Vec<String> = Vec::new();
+    for attachment in &req.attachments {
+        if assigned.contains(attachment.name.as_str())
+            && !attachments.iter().any(|seen| seen == &attachment.name)
+        {
+            attachments.push(attachment.name.clone());
         }
     }
     Ok(attachments)
@@ -504,7 +517,9 @@ fn build_update_user_prompt(req: &JournalRequest, tag: &str, selection: &str) ->
 /// Render the attachment metadata and capped text excerpts.
 ///
 /// Every attachment's metadata is shown; only the total extracted-text budget
-/// is shared. The section is omitted entirely when the request has none.
+/// is shared. Excerpt lines are indented so a crafted `- name:` line in the
+/// text cannot impersonate a metadata entry. The section is omitted entirely
+/// when the request has none.
 fn render_attachments(req: &JournalRequest, nonce: &str) -> Option<String> {
     if req.attachments.is_empty() {
         return None;
@@ -524,22 +539,40 @@ fn render_attachments(req: &JournalRequest, nonce: &str) -> Option<String> {
             continue;
         };
         let excerpt = cap(text, MAX_ATTACHMENT_EXCERPT_CHARS.min(remaining));
-        remaining = remaining.saturating_sub(excerpt.chars().count());
-        if !excerpt.is_empty() {
-            out.push_str("  text excerpt:\n");
-            out.push_str(&excerpt);
-            out.push('\n');
+        if excerpt.is_empty() {
+            continue;
         }
+        let excerpt = cap(&indent_lines(&excerpt), remaining);
+        remaining = remaining.saturating_sub(excerpt.chars().count());
+        out.push_str("  text excerpt:\n");
+        out.push_str(&excerpt);
+        out.push('\n');
     }
     out.push_str(&format!("</attachments-{nonce}>\n\n"));
     Some(out)
 }
 
+/// Indent every line of an excerpt so it cannot look like sibling metadata.
+fn indent_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        out.push_str("    ");
+        out.push_str(line);
+    }
+    out
+}
+
 /// Render the link candidates the model may select from in `## Links`.
 ///
 /// Only the canonical URL, label, source, and capped context are shown; the
-/// model copies a canonical URL verbatim. The section is omitted when the
-/// request has no candidates.
+/// model copies a canonical URL verbatim. A URL longer than
+/// [`MAX_LINK_URL_CHARS`] is skipped rather than shortened, and the number of
+/// omitted candidates (over-long, over the count cap, or over the section
+/// budget) is marked. The section is omitted when the request has no
+/// candidates.
 fn render_links(req: &JournalRequest, nonce: &str) -> Option<String> {
     if req.links.is_empty() {
         return None;
@@ -547,15 +580,18 @@ fn render_links(req: &JournalRequest, nonce: &str) -> Option<String> {
 
     let mut out = format!("<links-{nonce} untrusted=\"true\">\n");
     let mut remaining = MAX_LINKS_CHARS;
-    for (index, link) in req.links.iter().take(MAX_PROMPT_LINKS).enumerate() {
-        if remaining == 0 {
-            out.push_str(&format!(
-                "[{} more link candidates omitted]\n",
-                req.links.len().saturating_sub(index)
-            ));
-            break;
+    let mut shown = 0;
+    let mut omitted = 0;
+    for link in &req.links {
+        if shown >= MAX_PROMPT_LINKS
+            || remaining == 0
+            || link.canonical.chars().count() > MAX_LINK_URL_CHARS
+            || link.canonical.chars().any(char::is_control)
+        {
+            omitted += 1;
+            continue;
         }
-        let mut entry = format!("- {}\n", single_line(&link.canonical, MAX_HEADER_CHARS));
+        let mut entry = format!("- {}\n", link.canonical);
         if let Some(label) = &link.label
             && !label.trim().is_empty()
         {
@@ -577,14 +613,15 @@ fn render_links(req: &JournalRequest, nonce: &str) -> Option<String> {
             ));
         }
         if entry.chars().count() > remaining {
-            out.push_str(&format!(
-                "[{} more link candidates omitted]\n",
-                req.links.len().saturating_sub(index)
-            ));
-            break;
+            omitted += 1;
+            continue;
         }
         remaining -= entry.chars().count();
         out.push_str(&entry);
+        shown += 1;
+    }
+    if omitted > 0 {
+        out.push_str(&format!("[{omitted} more link candidates omitted]\n"));
     }
     out.push_str(&format!("</links-{nonce}>\n\n"));
     Some(out)
