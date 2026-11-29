@@ -123,16 +123,7 @@ impl JournalEvent {
 
     /// Whether the event is a `journal.attachment` carrying attachment detail.
     fn is_attachment(self) -> bool {
-        matches!(
-            self,
-            Self::AttachmentStored
-                | Self::AttachmentVersioned
-                | Self::AttachmentDuplicate
-                | Self::AttachmentUnfiled
-                | Self::AttachmentFiled
-                | Self::AttachmentExtracted
-                | Self::AttachmentExtractFailed
-        )
+        self.kind() == "journal.attachment"
     }
 }
 
@@ -456,7 +447,7 @@ impl JournalAudit<'_> {
 }
 
 /// Render a byte count in the `AUDIT.md` human-readable unit.
-fn human_size(size: u64) -> String {
+pub(crate) fn human_size(size: u64) -> String {
     if size < 1024 {
         format!("{size} B")
     } else if size < 1024 * 1024 {

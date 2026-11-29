@@ -460,7 +460,7 @@ fn thread_link(thread: &ThreadMeta) -> String {
 /// Percent-encode the characters that would break a Markdown link
 /// destination; engine-generated ids never need this, but a hand-placed file
 /// must not corrupt the generated index.
-fn link_destination(id: &str) -> String {
+pub(crate) fn link_destination(id: &str) -> String {
     let mut escaped = String::with_capacity(id.len());
     for ch in id.chars() {
         match ch {
@@ -469,6 +469,7 @@ fn link_destination(id: &str) -> String {
             ' ' => escaped.push_str("%20"),
             '<' => escaped.push_str("%3C"),
             '>' => escaped.push_str("%3E"),
+            '|' => escaped.push_str("%7C"),
             '\\' => escaped.push_str("%5C"),
             _ => escaped.push(ch),
         }
@@ -486,7 +487,7 @@ fn cell(text: &str) -> String {
 }
 
 /// Escape a link label inside a table cell.
-fn cell_label(text: &str) -> String {
+pub(crate) fn cell_label(text: &str) -> String {
     cell(text).replace('[', "\\[").replace(']', "\\]")
 }
 

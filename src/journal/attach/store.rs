@@ -526,7 +526,7 @@ fn doc_rel(thread: &str, document: &str) -> PathBuf {
 }
 
 /// Resolve and canonicalize `<root>/<slug>` exactly like the store does.
-fn project_base(store: &JournalStore, project: &Project) -> Result<PathBuf> {
+pub(crate) fn project_base(store: &JournalStore, project: &Project) -> Result<PathBuf> {
     validate_slug(&project.slug)?;
     let root = store
         .root
@@ -705,16 +705,26 @@ pub(crate) fn read_thread_documents(
         let Some(document) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        let Some(manifest) = read_manifest(base, thread, &document)? else {
+        let Some(manifest) = (match read_manifest(base, thread, &document) {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                // One damaged document must not abort the whole index rebuild.
+                log::warn!("skipping attachment document {thread}/{document}: {err:#}");
+                continue;
+            }
+        }) else {
             continue;
         };
-        let latest = manifest
+        let Some(latest) = manifest
             .versions
             .iter()
             .max_by_key(|version| version.version)
-            .ok_or_else(|| {
-                anyhow!("attachment manifest for {thread}/{document} has no versions")
-            })?;
+        else {
+            log::warn!(
+                "skipping attachment document {thread}/{document}: manifest has no versions"
+            );
+            continue;
+        };
         let mut mails = BTreeSet::new();
         for version in &manifest.versions {
             mails.insert(version.mail_id_hash.clone());
