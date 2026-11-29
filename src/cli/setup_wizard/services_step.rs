@@ -41,7 +41,7 @@ fn add_calendar(
     draft: &mut Draft,
 ) -> Result<()> {
     let name = ask_calendar_name(p, draft)?;
-    let url = ask_calendar_url(p, draft)?;
+    let (url, mut needs_insecure) = ask_calendar_url(p)?;
     let username = p.ask("CalDAV username", None)?;
     let display_name = p.ask("Display name", Some(&name))?;
 
@@ -59,7 +59,12 @@ fn add_calendar(
         search_pad_days: 1,
     };
 
-    let detail = connect_calendar(p, probes, draft, &mut cal, &password)?;
+    let detail = connect_calendar(p, probes, &mut cal, &password, &mut needs_insecure)?;
+    // Only a calendar that passed its probe may widen the config-wide opt-in;
+    // an aborted attempt leaves `general.allow_insecure` untouched.
+    if needs_insecure {
+        draft.general.allow_insecure = true;
+    }
     println!("ok: calendar: {detail}");
     draft.calendars.insert(name.clone(), cal);
     println!("added calendar {name:?}");
@@ -89,36 +94,48 @@ fn is_valid_calendar_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// A collection URL: it must end with `/`, and a non-HTTPS URL needs the
-/// config-wide `general.allow_insecure` opt-in. Declining re-asks the URL.
-fn ask_calendar_url(p: &mut dyn Prompter, draft: &mut Draft) -> Result<String> {
+/// A collection URL whose path ends with `/`. A non-HTTPS URL needs the
+/// config-wide `general.allow_insecure` opt-in; the caller applies it only
+/// after a successful probe. Declining re-asks the URL.
+///
+/// The trailing slash is checked on the parsed path, so a slash in a query or
+/// fragment does not satisfy it.
+fn ask_calendar_url(p: &mut dyn Prompter) -> Result<(String, bool)> {
     loop {
-        let url = p.ask("CalDAV URL", None)?;
-        if !url.ends_with('/') {
-            println!("The calendar URL must end with '/': {url:?}");
+        let raw = p.ask("CalDAV URL", None)?;
+        let parsed = match url::Url::parse(&raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                println!("The calendar URL is not a valid URL: {err}");
+                continue;
+            }
+        };
+        if !parsed.path().ends_with('/') {
+            println!("The calendar URL path must end with '/': {raw:?}");
             continue;
         }
-        if !url.starts_with("https://") {
+        if parsed.scheme() != "https" {
             if !p.confirm(
                 "This URL is not https. Set general.allow_insecure = true?",
                 false,
             )? {
                 continue;
             }
-            draft.general.allow_insecure = true;
+            return Ok((raw, true));
         }
-        return Ok(url);
+        return Ok((raw, false));
     }
 }
 
 /// Probe the calendar. Retry reuses the same settings; Edit re-prompts the
-/// URL, username, and display name (the stored secret is kept).
+/// URL, username, and display name (the stored secret is kept). The returned
+/// `needs_insecure` reflects the last accepted URL.
 fn connect_calendar(
     p: &mut dyn Prompter,
     probes: &mut dyn WizardProbes,
-    draft: &mut Draft,
     cal: &mut CalendarConfig,
     password: &str,
+    needs_insecure: &mut bool,
 ) -> Result<String> {
     loop {
         match probes.probe_calendar(cal, password) {
@@ -126,7 +143,9 @@ fn connect_calendar(
             Err(err) => match failure_choice(p, "calendar", &err)? {
                 FailureChoice::Retry => continue,
                 FailureChoice::Edit => {
-                    cal.url = ask_calendar_url(p, draft)?;
+                    let (url, insecure) = ask_calendar_url(p)?;
+                    cal.url = url;
+                    *needs_insecure = insecure;
                     cal.username = p.ask("CalDAV username", None)?;
                     let default = cal.display_name.clone();
                     cal.display_name = p.ask("Display name", Some(&default))?;
@@ -149,6 +168,11 @@ pub fn llm(p: &mut dyn Prompter, probes: &mut dyn WizardProbes, draft: &mut Draf
         let choice = store_with_terminal(backend, "llm", "api", p)?;
         draft.llm.api_key_cmd = choice.password_cmd;
         // Mutual exclusion: `Config::validate` rejects both being set.
+        draft.llm.api_key_env = None;
+    } else {
+        // "No key" must remove a key left on the draft, not merely skip the
+        // question.
+        draft.llm.api_key_cmd.clear();
         draft.llm.api_key_env = None;
     }
 
@@ -417,6 +441,30 @@ mod tests {
     }
 
     #[test]
+    fn a_slash_in_the_query_does_not_satisfy_the_trailing_slash_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "cal-secret");
+        let mut answers = calendar_answers(HAPPY_URL, "work", &program, "");
+        answers.insert(
+            2,
+            Answer::Text("https://cloud.example.org/dav/cal?next=/".into()),
+        );
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        calendar(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.calendars["work"].url, HAPPY_URL);
+        assert_eq!(
+            probes.calendars.len(),
+            1,
+            "the query-only slash must be rejected before the probe"
+        );
+        assert_eq!(probes.calendars[0].url, HAPPY_URL);
+    }
+
+    #[test]
     fn a_non_https_calendar_url_sets_allow_insecure_on_confirm() {
         let dir = tempfile::tempdir().unwrap();
         let (_lock, program) = secret_script(dir.path(), "cal-secret");
@@ -431,6 +479,33 @@ mod tests {
 
         assert!(draft.general.allow_insecure);
         assert_eq!(draft.calendars["work"].url, url);
+        draft
+            .build()
+            .expect("a confirmed non-HTTPS calendar must validate");
+    }
+
+    #[test]
+    fn aborting_a_non_https_calendar_leaves_allow_insecure_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "cal-secret");
+        let mut answers = calendar_answers("http://localhost:5232/dav/cal/", "work", &program, "");
+        answers.insert(3, Answer::Text("y".into())); // allow_insecure?
+        answers.insert(9, Answer::Index(2)); // What now? Abort
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes {
+            fail_first_calendar: true,
+            ..FakeProbes::default()
+        };
+        let mut draft = Draft::new();
+
+        let err = calendar(&mut p, &mut probes, &mut draft).unwrap_err();
+
+        assert!(format!("{err:#}").contains("simulated 404"), "{err:#}");
+        assert!(draft.calendars.is_empty());
+        assert!(
+            !draft.general.allow_insecure,
+            "an aborted probe must not leave the insecure opt-in behind"
+        );
     }
 
     #[test]
@@ -612,6 +687,29 @@ mod tests {
     }
 
     #[test]
+    fn the_llm_no_key_answer_clears_a_stale_key() {
+        let mut p = ScriptedPrompter::new([
+            Answer::Text(String::new()), // base URL: draft default
+            Answer::Text(String::new()), // model: draft default
+            Answer::Text("n".into()),    // needs an API key?
+        ]);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+        draft.llm.api_key_cmd = vec!["pass".into(), "show".into(), "api".into()];
+        draft.llm.api_key_env = Some("STALE_KEY".into());
+
+        llm(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert!(
+            draft.llm.api_key_cmd.is_empty(),
+            "a no-key answer must clear a stale command"
+        );
+        assert_eq!(draft.llm.api_key_env, None);
+        assert!(probes.llm_configs[0].api_key_cmd.is_empty());
+        assert_eq!(probes.llm_configs[0].api_key_env, None);
+    }
+
+    #[test]
     fn an_invalid_llm_base_url_is_reasked() {
         let mut p = ScriptedPrompter::new([
             Answer::Text("ftp://127.0.0.1/v1".into()), // rejected
@@ -763,6 +861,9 @@ mod tests {
         assert_eq!(draft.notify.command_path.as_deref(), Some(path));
         assert_eq!(probes.notify_calls, 1);
         assert_eq!(probes.notify_configs[0].command_path.as_deref(), Some(path));
+        draft
+            .build()
+            .expect("a command backend with a path must validate");
     }
 
     #[test]
