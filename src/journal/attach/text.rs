@@ -9,6 +9,7 @@ use std::io::{Cursor, Read};
 
 use anyhow::{Result, anyhow};
 use roxmltree::{Document, Node};
+use zip::result::ZipError;
 
 use crate::config::JournalConfig;
 use crate::journal::attach::AttachmentData;
@@ -61,12 +62,14 @@ pub fn extract_text(a: &AttachmentData, cfg: &JournalConfig) -> TextExtract {
             ("text", Ok(String::from_utf8_lossy(&a.bytes).into_owned()))
         }
         "text/html" | "application/xhtml+xml" => ("html", html_text(&a.bytes)),
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
-            ("docx", extract_docx(&a.bytes, MAX_ZIP_ENTRY_BYTES))
-        }
-        "application/vnd.oasis.opendocument.text" => {
-            ("odt", extract_odt(&a.bytes, MAX_ZIP_ENTRY_BYTES))
-        }
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => (
+            "docx",
+            extract_docx_bounded(&a.bytes, MAX_ZIP_ENTRY_BYTES, cfg.max_extract_chars),
+        ),
+        "application/vnd.oasis.opendocument.text" => (
+            "odt",
+            extract_odt_bounded(&a.bytes, MAX_ZIP_ENTRY_BYTES, cfg.max_extract_chars),
+        ),
         "application/pdf" => (
             "pdf",
             Err(anyhow!("PDF text extraction is not implemented yet")),
@@ -96,35 +99,93 @@ pub fn extract_text(a: &AttachmentData, cfg: &JournalConfig) -> TextExtract {
 
 /// Extract text from the `word/document.xml` entry of a DOCX archive.
 ///
-/// `max` is both the uncompressed entry cap and the read cap. Paragraph ends
-/// become newlines, `w:tab` a tab and `w:br`/`w:cr` a newline; only `w:t`
-/// contributes text.
+/// `max` is both the uncompressed entry cap and the output character budget
+/// when called directly. Paragraph ends become newlines, `w:tab` a tab and
+/// `w:br`/`w:cr` a newline; only `w:t` contributes text.
 pub fn extract_docx(bytes: &[u8], max: usize) -> Result<String> {
-    let xml = read_zip_entry(bytes, DOCX_ENTRY, max)?;
+    extract_docx_bounded(bytes, max, max)
+}
+
+fn extract_docx_bounded(bytes: &[u8], zip_max: usize, char_budget: usize) -> Result<String> {
+    let xml = read_zip_entry(bytes, DOCX_ENTRY, zip_max)?;
     let xml =
         std::str::from_utf8(&xml).map_err(|err| anyhow!("{DOCX_ENTRY} is not UTF-8: {err}"))?;
     let doc = Document::parse(xml)
         .map_err(|err| anyhow!("{DOCX_ENTRY} is not well-formed XML: {err}"))?;
 
-    let mut out = String::new();
+    let mut out = BoundedText::new(char_budget);
     walk_docx(doc.root(), &mut out, 0)?;
-    Ok(out.trim_end().to_string())
+    Ok(out.finish())
 }
 
 /// Extract text from the `content.xml` entry of an ODT archive.
 ///
-/// `max` is both the uncompressed entry cap and the read cap. Paragraph and
-/// heading ends become newlines; nested spans and links are flattened.
+/// `max` is both the uncompressed entry cap and the output character budget
+/// when called directly. Paragraph and heading ends become newlines; nested
+/// spans and links are flattened.
 pub fn extract_odt(bytes: &[u8], max: usize) -> Result<String> {
-    let xml = read_zip_entry(bytes, ODT_ENTRY, max)?;
+    extract_odt_bounded(bytes, max, max)
+}
+
+fn extract_odt_bounded(bytes: &[u8], zip_max: usize, char_budget: usize) -> Result<String> {
+    let xml = read_zip_entry(bytes, ODT_ENTRY, zip_max)?;
     let xml =
         std::str::from_utf8(&xml).map_err(|err| anyhow!("{ODT_ENTRY} is not UTF-8: {err}"))?;
     let doc =
         Document::parse(xml).map_err(|err| anyhow!("{ODT_ENTRY} is not well-formed XML: {err}"))?;
 
-    let mut out = String::new();
+    let mut out = BoundedText::new(char_budget);
     walk_odt(doc.root(), &mut out, 0)?;
-    Ok(out.trim_end().to_string())
+    Ok(out.finish())
+}
+
+/// A UTF-8 string that never grows past a character budget.
+struct BoundedText {
+    text: String,
+    max_chars: usize,
+    chars: usize,
+}
+
+impl BoundedText {
+    fn new(max_chars: usize) -> Self {
+        BoundedText {
+            text: String::new(),
+            max_chars,
+            chars: 0,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.chars >= self.max_chars
+    }
+
+    fn push(&mut self, c: char) {
+        if self.is_full() {
+            return;
+        }
+        self.text.push(c);
+        self.chars += 1;
+    }
+
+    fn push_str(&mut self, value: &str) {
+        let remaining = self.max_chars.saturating_sub(self.chars);
+        if remaining == 0 {
+            return;
+        }
+        let end = value
+            .char_indices()
+            .nth(remaining)
+            .map_or(value.len(), |(index, _)| index);
+        let chunk = &value[..end];
+        self.text.push_str(chunk);
+        self.chars += chunk.chars().count();
+    }
+
+    fn finish(mut self) -> String {
+        let trimmed = self.text.trim_end().len();
+        self.text.truncate(trimmed);
+        self.text
+    }
 }
 
 fn mime_base(mime: &str) -> String {
@@ -139,17 +200,32 @@ fn html_text(bytes: &[u8]) -> Result<String> {
     html2text::from_read(bytes, HTML_WIDTH).map_err(|err| anyhow!("HTML conversion failed: {err}"))
 }
 
-fn cap_chars(text: String, max: usize) -> String {
-    text.chars().take(max).collect()
+fn cap_chars(mut text: String, max: usize) -> String {
+    let end = text
+        .char_indices()
+        .nth(max)
+        .map_or(text.len(), |(index, _)| index);
+    text.truncate(end);
+    text
 }
 
 /// Read one zip entry after checking its declared uncompressed size.
 fn read_zip_entry(bytes: &[u8], name: &str, max: usize) -> Result<Vec<u8>> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|err| anyhow!("{name}: not a readable zip archive: {err}"))?;
-    let entry = archive
-        .by_name(name)
-        .map_err(|err| anyhow!("{name}: zip entry missing: {err}"))?;
+    let entry = archive.by_name(name).map_err(|err| match err {
+        ZipError::FileNotFound => anyhow!("{name}: zip entry missing"),
+        ZipError::UnsupportedArchive(message) => {
+            anyhow!("{name}: zip entry uses unsupported archive features: {message}")
+        }
+        ZipError::CompressionMethodNotSupported(method) => {
+            anyhow!("{name}: zip entry uses unsupported compression method {method}")
+        }
+        ZipError::InvalidArchive(message) => {
+            anyhow!("{name}: zip entry has an invalid archive header: {message}")
+        }
+        other => anyhow!("{name}: zip entry could not be opened: {other}"),
+    })?;
 
     let declared = entry.size();
     if declared > max as u64 {
@@ -173,11 +249,17 @@ fn read_zip_entry(bytes: &[u8], name: &str, max: usize) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn walk_docx(node: Node<'_, '_>, out: &mut String, depth: usize) -> Result<()> {
+fn walk_docx(node: Node<'_, '_>, out: &mut BoundedText, depth: usize) -> Result<()> {
     if depth > MAX_XML_DEPTH {
         return Err(anyhow!("XML nesting deeper than {MAX_XML_DEPTH} elements"));
     }
+    if out.is_full() {
+        return Ok(());
+    }
     for child in node.children() {
+        if out.is_full() {
+            return Ok(());
+        }
         if child.is_element() {
             if is_word(child, "t") {
                 if let Some(text) = child.text() {
@@ -185,7 +267,9 @@ fn walk_docx(node: Node<'_, '_>, out: &mut String, depth: usize) -> Result<()> {
                 }
                 continue;
             }
-            if is_word(child, "tab") {
+            // `w:tab` is content only inside a run; `w:pPr/w:tabs/w:tab`
+            // defines tab stops and must not emit a tab character.
+            if is_word(child, "tab") && in_word_run(child) {
                 out.push('\t');
                 continue;
             }
@@ -202,16 +286,26 @@ fn walk_docx(node: Node<'_, '_>, out: &mut String, depth: usize) -> Result<()> {
     Ok(())
 }
 
+fn in_word_run(node: Node<'_, '_>) -> bool {
+    node.ancestors().any(|ancestor| is_word(ancestor, "r"))
+}
+
 fn is_word(node: Node<'_, '_>, local: &str) -> bool {
     let tag = node.tag_name();
     tag.name() == local && matches!(tag.namespace(), Some(WORD_NS | WORD_STRICT_NS))
 }
 
-fn walk_odt(node: Node<'_, '_>, out: &mut String, depth: usize) -> Result<()> {
+fn walk_odt(node: Node<'_, '_>, out: &mut BoundedText, depth: usize) -> Result<()> {
     if depth > MAX_XML_DEPTH {
         return Err(anyhow!("XML nesting deeper than {MAX_XML_DEPTH} elements"));
     }
+    if out.is_full() {
+        return Ok(());
+    }
     for child in node.children() {
+        if out.is_full() {
+            return Ok(());
+        }
         if child.is_element() && (is_text(child, "p") || is_text(child, "h")) {
             collect_odt_text(child, out, depth + 1)?;
             out.push('\n');
@@ -222,11 +316,17 @@ fn walk_odt(node: Node<'_, '_>, out: &mut String, depth: usize) -> Result<()> {
     Ok(())
 }
 
-fn collect_odt_text(node: Node<'_, '_>, out: &mut String, depth: usize) -> Result<()> {
+fn collect_odt_text(node: Node<'_, '_>, out: &mut BoundedText, depth: usize) -> Result<()> {
     if depth > MAX_XML_DEPTH {
         return Err(anyhow!("XML nesting deeper than {MAX_XML_DEPTH} elements"));
     }
+    if out.is_full() {
+        return Ok(());
+    }
     for child in node.children() {
+        if out.is_full() {
+            return Ok(());
+        }
         if child.is_text() {
             if let Some(text) = child.text() {
                 out.push_str(text);
@@ -243,6 +343,9 @@ fn collect_odt_text(node: Node<'_, '_>, out: &mut String, depth: usize) -> Resul
                 .unwrap_or(1)
                 .min(MAX_SPACE_RUN);
             for _ in 0..count {
+                if out.is_full() {
+                    break;
+                }
                 out.push(' ');
             }
         } else if is_text(child, "tab") {
@@ -289,8 +392,16 @@ mod tests {
     }
 
     fn zip_with(entries: &[(&str, &str)]) -> Vec<u8> {
+        zip_with_method(entries, CompressionMethod::Deflated)
+    }
+
+    fn zip_stored(entries: &[(&str, &str)]) -> Vec<u8> {
+        zip_with_method(entries, CompressionMethod::Stored)
+    }
+
+    fn zip_with_method(entries: &[(&str, &str)], method: CompressionMethod) -> Vec<u8> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let options = SimpleFileOptions::default().compression_method(method);
         for (name, body) in entries {
             writer.start_file(*name, options).expect("start zip entry");
             writer.write_all(body.as_bytes()).expect("write zip entry");
@@ -324,6 +435,23 @@ mod tests {
     <text:p>Second</text:p>
   </office:text></office:body>
 </office:document-content>"#;
+
+    const ODT_SPECIAL_XML: &str = r#"<office:document-content
+    xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+    xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:body><office:text>
+    <text:p>Alpha<text:s text:c="3"/>Beta<text:tab/>Gamma<text:line-break/>Delta<text:s/>Epsilon</text:p>
+  </office:text></office:body>
+</office:document-content>"#;
+
+    const DOCX_TABS_XML: &str = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>
+      <w:r><w:t>Left</w:t><w:tab/><w:t>Right</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
 
     #[test]
     fn plain_markdown_and_csv_are_decoded_as_text() {
@@ -403,11 +531,149 @@ mod tests {
     }
 
     #[test]
+    fn odt_space_tab_and_line_break_elements_are_rendered() {
+        assert_eq!(
+            extract_odt(&odt_with(ODT_SPECIAL_XML), 10_000).expect("odt"),
+            "Alpha   Beta\tGamma\nDelta Epsilon"
+        );
+    }
+
+    #[test]
+    fn docx_tab_inside_a_run_is_content_but_tab_stops_are_not() {
+        assert_eq!(
+            extract_docx(&docx_with(DOCX_TABS_XML), 10_000).expect("docx"),
+            "Left\tRight"
+        );
+    }
+
+    #[test]
+    fn odt_space_runs_stop_at_the_output_budget() {
+        let mut xml = String::from(
+            r#"<office:document-content
+                xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+                xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+              <office:body><office:text><text:p>start"#,
+        );
+        for _ in 0..10_000 {
+            xml.push_str(r#"<text:s text:c="4096"/>"#);
+        }
+        xml.push_str("end</text:p></office:text></office:body></office:document-content>");
+
+        let got = extract_text(
+            &data(
+                "application/vnd.oasis.opendocument.text",
+                "spaces.odt",
+                &odt_with(&xml),
+            ),
+            &cfg(1000),
+        );
+        let text = got.text.expect("odt text");
+        assert_eq!(text, "start");
+        assert!(text.chars().count() <= 1000);
+        assert_eq!(got.error, None);
+    }
+
+    /// A zip whose central directory precedes the EOCD, whose local entry
+    /// follows the EOCD (as its comment), and whose payload is empty even
+    /// though the entry declares `declared` bytes. A reader reaches EOF
+    /// before the declared size with a valid empty CRC.
+    fn crafted_short_entry(declared: u32) -> Vec<u8> {
+        const NAME: &[u8] = b"word/document.xml";
+        let name_len = NAME.len() as u16;
+        let central_size = 46u32 + u32::from(name_len);
+        let local_size = 30 + u32::from(name_len);
+        let local_offset = central_size + 22;
+        let mut out = Vec::new();
+
+        // Central directory at offset 0.
+        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // time
+        out.extend_from_slice(&0u16.to_le_bytes()); // date
+        out.extend_from_slice(&0u32.to_le_bytes()); // crc
+        out.extend_from_slice(&declared.to_le_bytes()); // compressed
+        out.extend_from_slice(&declared.to_le_bytes()); // uncompressed
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk
+        out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        out.extend_from_slice(&local_offset.to_le_bytes());
+        out.extend_from_slice(NAME);
+
+        // EOCD immediately after the central directory; the local header is
+        // its comment, so the EOCD record still ends exactly at EOF.
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&central_size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(local_size as u16).to_le_bytes());
+
+        // Local header at `local_offset`, followed by no payload bytes.
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // time
+        out.extend_from_slice(&0u16.to_le_bytes()); // date
+        out.extend_from_slice(&0u32.to_le_bytes()); // crc of empty payload
+        out.extend_from_slice(&declared.to_le_bytes()); // compressed
+        out.extend_from_slice(&declared.to_le_bytes()); // uncompressed
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra
+        out.extend_from_slice(NAME);
+        out
+    }
+
+    #[test]
+    fn zip_entry_shorter_than_its_declared_size_is_refused() {
+        let bytes = crafted_short_entry(1000);
+        let err = extract_docx(&bytes, 10_000).expect_err("short entry");
+        assert!(
+            err.to_string().contains("truncated or size mismatch"),
+            "error: {err}"
+        );
+    }
+
+    #[test]
+    fn corrupted_zip_entry_is_an_error_without_panicking() {
+        let mut bytes = zip_stored(&[("word/document.xml", DOCX_XML)]);
+        let marker = b"<w:document";
+        let offset = bytes
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .expect("document payload");
+        bytes[offset] = b'X';
+
+        let err = extract_docx(&bytes, 10_000).expect_err("corrupt entry");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("zip entry could not be read"),
+            "error: {message}"
+        );
+    }
+
+    #[test]
     fn missing_zip_entry_is_an_error() {
         let docx = zip_with(&[("word/styles.xml", "<styles/>")]);
-        assert!(extract_docx(&docx, 10_000).is_err());
+        let err = extract_docx(&docx, 10_000).expect_err("missing entry");
+        assert!(
+            err.to_string().contains("zip entry missing"),
+            "error: {err}"
+        );
         let odt = zip_with(&[("styles.xml", "<styles/>")]);
-        assert!(extract_odt(&odt, 10_000).is_err());
+        let err = extract_odt(&odt, 10_000).expect_err("missing entry");
+        assert!(
+            err.to_string().contains("zip entry missing"),
+            "error: {err}"
+        );
     }
 
     #[test]
@@ -426,7 +692,11 @@ mod tests {
         let bytes = docx_with(DOCX_XML);
         let truncated = &bytes[..bytes.len() / 2];
         assert!(extract_docx(truncated, 10_000).is_err());
-        assert!(extract_docx(b"not a zip archive", 10_000).is_err());
+        let err = extract_docx(b"not a zip archive", 10_000).expect_err("garbage archive");
+        assert!(
+            err.to_string().contains("not a readable zip archive"),
+            "error: {err}"
+        );
     }
 
     #[test]
