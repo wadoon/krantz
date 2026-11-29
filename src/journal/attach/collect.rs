@@ -47,6 +47,9 @@ pub fn collect(raw: &[u8], caps: &AttachmentCaps) -> Result<Vec<AttachmentData>>
     let mut skipped_count = 0usize;
 
     for part in msg.parts() {
+        // `parts()` also walks nested `message/rfc822` parts, so attachments
+        // of a forwarded mail are selected here too. Task 5 owns deduplicating
+        // identical staged bytes; this module deliberately does not.
         // Selection: an attached part with a usable name. `attachment_name`
         // already falls back from the disposition filename to the
         // Content-Type `name` parameter.
@@ -67,7 +70,7 @@ pub fn collect(raw: &[u8], caps: &AttachmentCaps) -> Result<Vec<AttachmentData>>
         let name = safe_name(raw_name);
         let mime = part_mime(&part);
         if !is_storable(&mime, &name) {
-            log::debug!("journal attachment {name:?} ({mime}) is not storable");
+            log::debug!("journal attachment {name:?} ({mime:?}) is not storable");
             continue;
         }
 
@@ -142,21 +145,17 @@ pub fn safe_name(name: &str) -> String {
         .find(|component| !component.is_empty())
         .unwrap_or("");
 
-    let mut clean: String = base
-        .chars()
-        .filter(|c| !c.is_control() && !is_bidi_control(*c))
-        .collect();
-    clean = clean
-        .trim_start_matches(|c: char| c == '-' || c.is_whitespace())
-        .to_string();
+    let mut clean: String = base.chars().filter(|c| !is_invisible(*c)).collect();
 
     // Collapse any remaining dot runs: `..` has no legitimate role in a
     // single filename.
     while clean.contains("..") {
         clean = clean.replace("..", ".");
     }
+    // One final pass removes dots, dashes and whitespace from both ends,
+    // including a dash exposed only after the dot runs collapsed.
     clean = clean
-        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_matches(|c: char| c == '.' || c == '-' || c.is_whitespace())
         .to_string();
 
     if clean.is_empty() {
@@ -206,20 +205,57 @@ fn part_mime(part: &MessagePart) -> String {
     }
 }
 
-/// Characters that can reorder or hide the visible filename.
-fn is_bidi_control(c: char) -> bool {
+/// Controls, Unicode format characters, zero-width characters and
+/// variation selectors that can hide part of a filename or split its
+/// extension.
+fn is_invisible(c: char) -> bool {
+    if c.is_control() {
+        return true;
+    }
     matches!(
         c,
-        '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        '\u{00ad}'                       // soft hyphen
+        | '\u{0600}'..='\u{0605}'       // Arabic number signs
+        | '\u{061c}'                    // Arabic letter mark
+        | '\u{06dd}'                    // Arabic end of ayah
+        | '\u{070f}'                    // Syriac abbreviation mark
+        | '\u{0890}'..='\u{0891}'       // Arabic pound/piastre marks
+        | '\u{08e2}'                    // Arabic disputed end of ayah
+        | '\u{110bd}' | '\u{110cd}'     // Kaithi number signs
+        | '\u{115f}'..='\u{1160}'       // Hangul fillers
+        | '\u{17b4}'..='\u{17b5}'       // Khmer inherent vowels
+        | '\u{180b}'..='\u{180f}'       // Mongolian free variations
+        | '\u{200b}'..='\u{200f}'       // zero-width spaces/joiners, LRM/RLM
+        | '\u{202a}'..='\u{202e}'       // bidi embeddings/overrides
+        | '\u{2060}'..='\u{206f}'       // invisible operators, bidi isolates
+        | '\u{3164}' | '\u{ffa0}'       // Hangul fillers (compat)
+        | '\u{13430}'..='\u{1343f}'     // Egyptian format controls
+        | '\u{1bca0}'..='\u{1bca3}'      // shorthand format controls
+        | '\u{1d173}'..='\u{1d17a}'      // musical format controls
+        | '\u{fe00}'..='\u{fe0f}'       // variation selectors
+        | '\u{feff}'                    // byte-order mark / zero-width no-break
+        | '\u{fff9}'..='\u{fffb}'       // interlinear annotation
+        | '\u{e0001}'                   // language tag
+        | '\u{e0020}'..='\u{e007f}'     // tag characters
+        | '\u{e0100}'..='\u{e01ef}'     // variation selectors supplement
     )
 }
 
 /// Lowercase extension without the dot, empty when absent or implausible.
+///
+/// Trailing non-alphanumeric characters are trimmed so a zero-width or
+/// punctuation suffix cannot hide an executable extension.
 fn extension(name: &str) -> String {
-    name.rsplit_once('.')
-        .map(|(_, extension)| extension.trim().to_ascii_lowercase())
-        .filter(|extension| !extension.is_empty() && extension.len() <= 16)
-        .unwrap_or_default()
+    let Some((_, extension)) = name.rsplit_once('.') else {
+        return String::new();
+    };
+    let extension = extension
+        .trim()
+        .trim_end_matches(|c: char| !c.is_alphanumeric());
+    if extension.is_empty() || extension.len() > 16 {
+        return String::new();
+    }
+    extension.to_ascii_lowercase()
 }
 
 /// Cap a cleaned name while keeping a short extension intact.
@@ -371,6 +407,18 @@ mod tests {
     }
 
     #[test]
+    fn content_type_name_is_a_filename_fallback() {
+        let raw = multipart(&[part(
+            "Content-Type: text/plain; name=\"fallback.txt\"\r\n\
+             Content-Disposition: attachment",
+            "body",
+        )]);
+        let got = collect(&raw, &caps()).expect("parse");
+        assert_eq!(names(&got), ["fallback.txt"]);
+        assert_eq!(got[0].bytes, b"body");
+    }
+
+    #[test]
     fn skips_calendar_signatures_and_inline_without_name() {
         let raw = multipart(&[
             attachment(
@@ -458,6 +506,33 @@ mod tests {
     }
 
     #[test]
+    fn caps_accept_exactly_the_limits() {
+        let raw = multipart(&[attachment("text/plain", "exact.txt", b"12345")]);
+        let cases = [
+            AttachmentCaps {
+                max_file: 5,
+                max_mail: 5,
+                max_count: 10,
+            },
+            AttachmentCaps {
+                max_file: 5,
+                max_mail: 100,
+                max_count: 10,
+            },
+            AttachmentCaps {
+                max_file: 100,
+                max_mail: 5,
+                max_count: 10,
+            },
+        ];
+        for caps in cases {
+            let got = collect(&raw, &caps).expect("parse");
+            assert_eq!(names(&got), ["exact.txt"], "caps: {caps:?}");
+            assert_eq!(got[0].size, 5);
+        }
+    }
+
+    #[test]
     fn count_cap_limits_number_of_parts() {
         let caps = AttachmentCaps {
             max_file: 100,
@@ -473,6 +548,23 @@ mod tests {
     }
 
     #[test]
+    fn count_cap_ignores_non_storable_parts() {
+        let caps = AttachmentCaps {
+            max_file: 100,
+            max_mail: 100,
+            max_count: 1,
+        };
+        let raw = multipart(&[
+            attachment("application/x-msdownload", "skip.exe", b"MZ"),
+            attachment("text/plain", "a.txt", b"a"),
+            attachment("text/calendar", "skip.ics", b"BEGIN:VCALENDAR"),
+            attachment("text/plain", "b.txt", b"b"),
+        ]);
+        let got = collect(&raw, &caps).expect("parse");
+        assert_eq!(names(&got), ["a.txt"]);
+    }
+
+    #[test]
     fn traversal_and_control_names_are_sanitized() {
         assert_eq!(safe_name("../../etc/passwd"), "passwd");
         assert_eq!(safe_name("..\\..\\evil.txt"), "evil.txt");
@@ -481,6 +573,8 @@ mod tests {
         assert_eq!(safe_name("bad\x01na\x07me.txt"), "badname.txt");
         assert_eq!(safe_name("-rf.txt"), "rf.txt");
         assert_eq!(safe_name(" - -rf.txt"), "rf.txt");
+        assert_eq!(safe_name("...-rf.txt"), "rf.txt");
+        assert_eq!(safe_name("-.-rf.txt"), "rf.txt");
         assert_eq!(safe_name(".."), "attachment");
         assert_eq!(safe_name(""), "attachment");
         assert_eq!(safe_name("a..b.txt"), "a.b.txt");
@@ -492,6 +586,41 @@ mod tests {
         )]);
         let got = collect(&raw, &caps()).expect("parse");
         assert_eq!(names(&got), ["x.txt"]);
+    }
+
+    #[test]
+    fn zero_width_format_characters_are_stripped() {
+        for name in [
+            "setup.exe\u{200b}", // zero-width space
+            "setup.exe\u{00ad}", // soft hyphen
+            "setup.exe\u{2060}", // word joiner
+            "setup.exe\u{180e}", // Mongolian vowel separator
+            "setup.exe\u{202e}", // right-to-left override
+            "\u{feff}setup.exe", // byte-order mark
+        ] {
+            assert_eq!(safe_name(name), "setup.exe", "name: {name:?}");
+            assert!(
+                !is_storable("application/octet-stream", name),
+                "name: {name:?}"
+            );
+        }
+
+        let raw = multipart(&[attachment(
+            "application/octet-stream",
+            "setup.exe\u{200b}",
+            b"MZ",
+        )]);
+        assert!(collect(&raw, &caps()).expect("parse").is_empty());
+    }
+
+    #[test]
+    fn unicode_homograph_keeps_the_ascii_executable_suffix_refused() {
+        let homograph = "s\u{0435}tup.exe"; // Cyrillic e
+        assert_eq!(safe_name(homograph), homograph);
+        assert!(!is_storable("application/octet-stream", homograph));
+
+        let raw = multipart(&[attachment("application/octet-stream", homograph, b"MZ")]);
+        assert!(collect(&raw, &caps()).expect("parse").is_empty());
     }
 
     #[test]
