@@ -1,0 +1,879 @@
+//! The calendar, LLM, and notification steps (design §3, §6).
+//!
+//! Each step asks for its settings, proves them with the same probe
+//! `krantz check` runs, and stores only a secret command in the draft. The
+//! steps never write files: Task 8 owns the final install.
+
+#![allow(dead_code)]
+
+use anyhow::{Context, Result};
+
+use crate::categories::CategorySet;
+use crate::config::{CalendarConfig, NotifyBackend};
+
+use super::draft::{Draft, starter_categories};
+use super::{
+    FailureChoice, Prompter, WizardProbes, ask_backend, failure_choice, resolve_choice,
+    store_with_terminal,
+};
+
+/// Ask for zero or more CalDAV calendars and add them to the draft.
+pub fn calendar(
+    p: &mut dyn Prompter,
+    probes: &mut dyn WizardProbes,
+    draft: &mut Draft,
+) -> Result<()> {
+    if !p.confirm("Configure a CalDAV calendar?", false)? {
+        return Ok(());
+    }
+    loop {
+        add_calendar(p, probes, draft)?;
+        if !p.confirm("Add another calendar?", false)? {
+            return Ok(());
+        }
+    }
+}
+
+/// One calendar, from the first prompt through the live probe.
+fn add_calendar(
+    p: &mut dyn Prompter,
+    probes: &mut dyn WizardProbes,
+    draft: &mut Draft,
+) -> Result<()> {
+    let name = ask_calendar_name(p, draft)?;
+    let url = ask_calendar_url(p, draft)?;
+    let username = p.ask("CalDAV username", None)?;
+    let display_name = p.ask("Display name", Some(&name))?;
+
+    let backend = ask_backend(p)?;
+    let choice = store_with_terminal(backend, "calendar", &name, p)?;
+    let password = resolve_choice(&choice)
+        .with_context(|| format!("resolving the secret for calendar {name:?}"))?;
+
+    let mut cal = CalendarConfig {
+        url,
+        username,
+        password: None,
+        password_cmd: choice.password_cmd,
+        display_name,
+        search_pad_days: 1,
+    };
+
+    let detail = connect_calendar(p, probes, draft, &mut cal, &password)?;
+    println!("ok: calendar: {detail}");
+    draft.calendars.insert(name.clone(), cal);
+    println!("added calendar {name:?}");
+    Ok(())
+}
+
+/// An unused calendar name: non-empty, `[A-Za-z0-9_-]+`.
+fn ask_calendar_name(p: &mut dyn Prompter, draft: &Draft) -> Result<String> {
+    loop {
+        let name = p.ask("Calendar name", Some("personal"))?;
+        if !is_valid_calendar_name(&name) {
+            println!("The calendar name must match [A-Za-z0-9_-]+: {name:?}");
+            continue;
+        }
+        if draft.calendars.contains_key(&name) {
+            println!("A calendar named {name:?} already exists");
+            continue;
+        }
+        return Ok(name);
+    }
+}
+
+fn is_valid_calendar_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// A collection URL: it must end with `/`, and a non-HTTPS URL needs the
+/// config-wide `general.allow_insecure` opt-in. Declining re-asks the URL.
+fn ask_calendar_url(p: &mut dyn Prompter, draft: &mut Draft) -> Result<String> {
+    loop {
+        let url = p.ask("CalDAV URL", None)?;
+        if !url.ends_with('/') {
+            println!("The calendar URL must end with '/': {url:?}");
+            continue;
+        }
+        if !url.starts_with("https://") {
+            if !p.confirm(
+                "This URL is not https. Set general.allow_insecure = true?",
+                false,
+            )? {
+                continue;
+            }
+            draft.general.allow_insecure = true;
+        }
+        return Ok(url);
+    }
+}
+
+/// Probe the calendar. Retry reuses the same settings; Edit re-prompts the
+/// URL, username, and display name (the stored secret is kept).
+fn connect_calendar(
+    p: &mut dyn Prompter,
+    probes: &mut dyn WizardProbes,
+    draft: &mut Draft,
+    cal: &mut CalendarConfig,
+    password: &str,
+) -> Result<String> {
+    loop {
+        match probes.probe_calendar(cal, password) {
+            Ok(detail) => return Ok(detail),
+            Err(err) => match failure_choice(p, "calendar", &err)? {
+                FailureChoice::Retry => continue,
+                FailureChoice::Edit => {
+                    cal.url = ask_calendar_url(p, draft)?;
+                    cal.username = p.ask("CalDAV username", None)?;
+                    let default = cal.display_name.clone();
+                    cal.display_name = p.ask("Display name", Some(&default))?;
+                }
+                FailureChoice::Abort => return Err(err),
+            },
+        }
+    }
+}
+
+/// Ask for the OpenAI-compatible endpoint and prove one classification.
+pub fn llm(p: &mut dyn Prompter, probes: &mut dyn WizardProbes, draft: &mut Draft) -> Result<()> {
+    let default = draft.llm.base_url.clone();
+    draft.llm.base_url = ask_base_url(p, &default)?;
+    let default = draft.llm.model.clone();
+    draft.llm.model = p.ask("LLM model", Some(&default))?;
+
+    if p.confirm("Does the LLM endpoint need an API key?", false)? {
+        let backend = ask_backend(p)?;
+        let choice = store_with_terminal(backend, "llm", "api", p)?;
+        draft.llm.api_key_cmd = choice.password_cmd;
+        // Mutual exclusion: `Config::validate` rejects both being set.
+        draft.llm.api_key_env = None;
+    }
+
+    // The journal step runs later, so the probe has no project summaries yet;
+    // Task 8 runs the full `krantz check` against the written config.
+    let cats = CategorySet::parse(starter_categories())
+        .context("parsing the starter categories for the LLM probe")?;
+    loop {
+        match probes.probe_llm(&draft.llm, &cats, &[]) {
+            Ok(detail) => {
+                println!("ok: LLM: {detail}");
+                return Ok(());
+            }
+            Err(err) => match failure_choice(p, "LLM", &err)? {
+                FailureChoice::Retry => continue,
+                FailureChoice::Edit => {
+                    let default = draft.llm.base_url.clone();
+                    draft.llm.base_url = ask_base_url(p, &default)?;
+                    let default = draft.llm.model.clone();
+                    draft.llm.model = p.ask("LLM model", Some(&default))?;
+                }
+                FailureChoice::Abort => return Err(err),
+            },
+        }
+    }
+}
+
+/// A base URL with a scheme the client accepts.
+fn ask_base_url(p: &mut dyn Prompter, default: &str) -> Result<String> {
+    loop {
+        let url = p.ask("LLM base URL", Some(default))?;
+        if url.starts_with("http://") || url.starts_with("https://") {
+            return Ok(url);
+        }
+        println!("The LLM base URL must start with http:// or https://: {url:?}");
+    }
+}
+
+/// Ask for the notification backend and prove it can run.
+pub fn notifications(
+    p: &mut dyn Prompter,
+    probes: &mut dyn WizardProbes,
+    draft: &mut Draft,
+) -> Result<()> {
+    let options = vec![
+        "desktop".to_string(),
+        "command".to_string(),
+        "none".to_string(),
+    ];
+    let backend = match p.select("Notification backend", &options)? {
+        0 => NotifyBackend::Desktop,
+        1 => NotifyBackend::Command,
+        _ => NotifyBackend::None,
+    };
+    draft.notify.backend = backend;
+    draft.notify.command_path = match backend {
+        NotifyBackend::Command => Some(p.ask("Notification command path", None)?),
+        _ => None,
+    };
+
+    if backend == NotifyBackend::None {
+        println!("ok: notifications: disabled");
+        return Ok(());
+    }
+
+    loop {
+        match probes.probe_notifications(&draft.notify) {
+            Ok(detail) => {
+                println!("ok: notifications: {detail}");
+                return Ok(());
+            }
+            Err(err) => match failure_choice(p, "notifications", &err)? {
+                FailureChoice::Retry => continue,
+                // Only the command backend has a setting worth editing.
+                FailureChoice::Edit if backend == NotifyBackend::Command => {
+                    draft.notify.command_path = Some(p.ask("Notification command path", None)?);
+                }
+                FailureChoice::Edit => continue,
+                FailureChoice::Abort => return Err(err),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::bail;
+
+    use super::*;
+    use crate::cli::setup_wizard::prompt::{Answer, ScriptedPrompter};
+    use crate::config::{AccountConfig, JournalConfig, LlmConfig, NotifyConfig};
+    use crate::journal::ProjectSummary;
+    use crate::paths::Paths;
+
+    const HAPPY_URL: &str = "https://cloud.example.org/remote.php/dav/calendars/me/personal/";
+    const OTHER_URL: &str = "https://cloud.example.net/remote.php/dav/calendars/me/work/";
+
+    /// A probe set that records the service calls and can fail the first one.
+    #[derive(Default)]
+    struct FakeProbes {
+        calendar_calls: usize,
+        calendar_passwords: Vec<String>,
+        calendars: Vec<CalendarConfig>,
+        fail_first_calendar: bool,
+
+        llm_calls: usize,
+        llm_configs: Vec<LlmConfig>,
+        llm_prompt_versions: Vec<String>,
+        llm_category_counts: Vec<usize>,
+        llm_project_counts: Vec<usize>,
+        fail_first_llm: bool,
+
+        notify_calls: usize,
+        notify_configs: Vec<NotifyConfig>,
+        fail_first_notify: bool,
+    }
+
+    impl WizardProbes for FakeProbes {
+        fn probe_imap(&mut self, _acct: &AccountConfig, _password: &str) -> Result<String> {
+            unreachable!("the services step must not probe IMAP")
+        }
+
+        fn imap_folders(&mut self, _acct: &AccountConfig, _password: &str) -> Result<Vec<String>> {
+            unreachable!("the services step must not list IMAP folders")
+        }
+
+        fn probe_calendar(&mut self, cal: &CalendarConfig, password: &str) -> Result<String> {
+            self.calendar_calls += 1;
+            self.calendars.push(cal.clone());
+            self.calendar_passwords.push(password.to_string());
+            if self.fail_first_calendar && self.calendar_calls == 1 {
+                bail!("calendar {}: simulated 404", cal.url);
+            }
+            Ok("7 event(s) today".to_string())
+        }
+
+        fn probe_llm(
+            &mut self,
+            cfg: &LlmConfig,
+            cats: &CategorySet,
+            projects: &[ProjectSummary],
+        ) -> Result<String> {
+            self.llm_calls += 1;
+            self.llm_configs.push(cfg.clone());
+            self.llm_prompt_versions.push(cats.prompt_version.clone());
+            self.llm_category_counts.push(cats.categories.len());
+            self.llm_project_counts.push(projects.len());
+            if self.fail_first_llm && self.llm_calls == 1 {
+                bail!("simulated LLM failure for model {:?}", cfg.model);
+            }
+            Ok(format!("model {:?} answered \"inbox\" (1.00)", cfg.model))
+        }
+
+        fn probe_notifications(&mut self, cfg: &NotifyConfig) -> Result<String> {
+            self.notify_calls += 1;
+            self.notify_configs.push(cfg.clone());
+            if self.fail_first_notify && self.notify_calls == 1 {
+                bail!("simulated notification failure");
+            }
+            Ok("fake notify".to_string())
+        }
+
+        fn probe_smime(&mut self, _acct: &AccountConfig) -> Result<String> {
+            unreachable!("the services step must not probe S/MIME")
+        }
+
+        fn probe_journal(&mut self, _cfg: &JournalConfig, _paths: &Paths) -> Result<String> {
+            unreachable!("the services step must not probe the journal")
+        }
+    }
+
+    /// Write a POSIX-shell fake secret command and return its absolute path.
+    ///
+    /// The guard serializes the write/exec with every other fake-tool test;
+    /// callers keep it alive for the whole test.
+    fn secret_script(
+        dir: &std::path::Path,
+        secret: &str,
+    ) -> (std::sync::MutexGuard<'static, ()>, String) {
+        let lock = crate::smime::test_support::lock_fake_tools();
+        let path = dir.join("secret-command");
+        std::fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{secret}'\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+        (lock, path.to_string_lossy().into_owned())
+    }
+
+    /// The prompts for one calendar using the `command` secret backend.
+    fn calendar_answers(url: &str, name: &str, program: &str, another: &str) -> Vec<Answer> {
+        vec![
+            Answer::Text("y".into()),              // Configure a CalDAV calendar?
+            Answer::Text(name.into()),             // Calendar name
+            Answer::Text(url.into()),              // CalDAV URL
+            Answer::Text("me@example.org".into()), // username
+            Answer::Text(String::new()),           // display name: default = name
+            Answer::Index(2),                      // secret backend: command
+            Answer::Text(program.into()),          // secret program
+            Answer::Text(String::new()),           // secret arguments
+            Answer::Text(another.into()),          // Add another calendar?
+        ]
+    }
+
+    fn expected_categories() -> CategorySet {
+        CategorySet::parse(starter_categories()).unwrap()
+    }
+
+    #[test]
+    fn calendar_is_optional_and_skipped_by_default() {
+        let mut p = ScriptedPrompter::new([Answer::Text(String::new())]);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        calendar(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert!(draft.calendars.is_empty());
+        assert_eq!(
+            probes.calendar_calls, 0,
+            "a skipped calendar must not be probed"
+        );
+    }
+
+    #[test]
+    fn the_calendar_happy_path_stores_the_secret_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "cal-secret");
+        let mut p = ScriptedPrompter::new(calendar_answers(HAPPY_URL, "", &program, ""));
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        calendar(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.calendars.len(), 1);
+        let cal = &draft.calendars["personal"];
+        assert_eq!(cal.url, HAPPY_URL);
+        assert_eq!(cal.username, "me@example.org");
+        assert_eq!(cal.password, None);
+        assert_eq!(cal.password_cmd, [program]);
+        assert_eq!(cal.display_name, "personal");
+        assert_eq!(cal.search_pad_days, 1);
+
+        assert_eq!(probes.calendar_calls, 1);
+        assert_eq!(probes.calendar_passwords, ["cal-secret"]);
+        assert_eq!(probes.calendars[0].url, HAPPY_URL);
+        assert_eq!(probes.calendars[0].username, "me@example.org");
+    }
+
+    #[test]
+    fn a_calendar_url_without_a_trailing_slash_is_reasked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "cal-secret");
+        let mut answers = calendar_answers(HAPPY_URL, "work", &program, "");
+        answers.insert(2, Answer::Text("https://cloud.example.org/dav/cal".into()));
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        calendar(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.calendars["work"].url, HAPPY_URL);
+        assert_eq!(probes.calendars[0].url, HAPPY_URL);
+    }
+
+    #[test]
+    fn a_non_https_calendar_url_sets_allow_insecure_on_confirm() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "cal-secret");
+        let url = "http://localhost:5232/dav/cal/";
+        let mut answers = calendar_answers(url, "work", &program, "");
+        answers.insert(3, Answer::Text("y".into())); // allow_insecure?
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        calendar(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert!(draft.general.allow_insecure);
+        assert_eq!(draft.calendars["work"].url, url);
+    }
+
+    #[test]
+    fn declining_the_insecure_opt_in_reasks_the_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "cal-secret");
+        let mut answers = calendar_answers("http://localhost:5232/dav/cal/", "work", &program, "");
+        answers.insert(3, Answer::Text("n".into())); // decline allow_insecure
+        answers.insert(4, Answer::Text(HAPPY_URL.into())); // re-ask the URL
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        calendar(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert!(!draft.general.allow_insecure);
+        assert_eq!(draft.calendars["work"].url, HAPPY_URL);
+    }
+
+    #[test]
+    fn an_invalid_or_duplicate_calendar_name_is_reasked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "cal-secret");
+        let mut p = ScriptedPrompter::new([
+            Answer::Text("y".into()),              // Configure a CalDAV calendar?
+            Answer::Text("bad name".into()),       // rejected: space
+            Answer::Text(String::new()),           // rejected: default is taken
+            Answer::Text("work".into()),           // accepted name
+            Answer::Text(HAPPY_URL.into()),        // CalDAV URL
+            Answer::Text("me@example.org".into()), // username
+            Answer::Text(String::new()),           // display name
+            Answer::Index(2),                      // secret backend: command
+            Answer::Text(program),                 // secret program
+            Answer::Text(String::new()),           // secret arguments
+            Answer::Text(String::new()),           // Add another calendar?
+        ]);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+        let existing = CalendarConfig {
+            url: OTHER_URL.into(),
+            username: "me@example.org".into(),
+            password: None,
+            password_cmd: vec!["true".into()],
+            display_name: "Personal".into(),
+            search_pad_days: 1,
+        };
+        draft.calendars.insert("personal".into(), existing);
+
+        calendar(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.calendars.len(), 2);
+        assert_eq!(draft.calendars["work"].url, HAPPY_URL);
+        assert_eq!(probes.calendar_calls, 1);
+    }
+
+    #[test]
+    fn a_second_calendar_is_added_then_the_loop_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "cal-secret");
+        let mut answers = calendar_answers(HAPPY_URL, "personal", &program, "y");
+        let mut second = calendar_answers(OTHER_URL, "work", &program, "");
+        // "Configure a CalDAV calendar?" is asked once for the whole step.
+        second.remove(0);
+        answers.extend(second);
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        calendar(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.calendars.len(), 2);
+        assert_eq!(draft.calendars["personal"].url, HAPPY_URL);
+        assert_eq!(draft.calendars["work"].url, OTHER_URL);
+        assert_eq!(probes.calendar_calls, 2);
+        assert_eq!(probes.calendar_passwords, ["cal-secret", "cal-secret"]);
+    }
+
+    #[test]
+    fn a_failed_calendar_probe_is_retried_with_the_same_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "cal-secret");
+        let mut answers = calendar_answers(HAPPY_URL, "work", &program, "");
+        answers.insert(8, Answer::Index(0)); // What now? Retry
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes {
+            fail_first_calendar: true,
+            ..FakeProbes::default()
+        };
+        let mut draft = Draft::new();
+
+        calendar(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(probes.calendar_calls, 2);
+        assert_eq!(probes.calendars[0], probes.calendars[1]);
+        assert_eq!(probes.calendar_passwords, ["cal-secret", "cal-secret"]);
+        assert_eq!(draft.calendars["work"].url, HAPPY_URL);
+    }
+
+    #[test]
+    fn editing_a_failed_calendar_keeps_the_secret_and_updates_the_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "cal-secret");
+        let mut answers = calendar_answers(HAPPY_URL, "work", &program, "");
+        answers.insert(8, Answer::Index(1)); // What now? Edit settings
+        answers.insert(9, Answer::Text(OTHER_URL.into()));
+        answers.insert(10, Answer::Text("you@example.org".into()));
+        answers.insert(11, Answer::Text("Work calendar".into()));
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes {
+            fail_first_calendar: true,
+            ..FakeProbes::default()
+        };
+        let mut draft = Draft::new();
+
+        calendar(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(probes.calendar_calls, 2);
+        assert_eq!(probes.calendars[0].url, HAPPY_URL);
+        assert_eq!(probes.calendars[1].url, OTHER_URL);
+        assert_eq!(probes.calendars[1].username, "you@example.org");
+        assert_eq!(probes.calendars[1].display_name, "Work calendar");
+        assert_eq!(probes.calendar_passwords, ["cal-secret", "cal-secret"]);
+        let cal = &draft.calendars["work"];
+        assert_eq!(cal.url, OTHER_URL);
+        assert_eq!(cal.password_cmd, [program]);
+    }
+
+    #[test]
+    fn aborting_a_failed_calendar_returns_the_original_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "cal-secret");
+        let mut answers = calendar_answers(HAPPY_URL, "work", &program, "");
+        answers.insert(8, Answer::Index(2)); // What now? Abort
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes {
+            fail_first_calendar: true,
+            ..FakeProbes::default()
+        };
+        let mut draft = Draft::new();
+
+        let err = calendar(&mut p, &mut probes, &mut draft).unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(message.contains("simulated 404"), "{message}");
+        assert!(message.contains("calendar"), "{message}");
+        assert!(draft.calendars.is_empty());
+    }
+
+    #[test]
+    fn the_llm_step_uses_the_draft_defaults_and_the_starter_categories() {
+        let mut p = ScriptedPrompter::new([
+            Answer::Text(String::new()), // base URL: draft default
+            Answer::Text(String::new()), // model: draft default
+            Answer::Text("n".into()),    // needs an API key?
+        ]);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        llm(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.llm.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(draft.llm.model, "qwen2.5:7b-instruct");
+        assert!(
+            draft.llm.api_key_cmd.is_empty(),
+            "the no-key path must leave api_key_cmd empty"
+        );
+        assert_eq!(draft.llm.api_key_env, None);
+
+        assert_eq!(probes.llm_calls, 1);
+        assert_eq!(probes.llm_configs[0], draft.llm);
+        assert_eq!(
+            probes.llm_project_counts,
+            [0],
+            "the journal step runs later; no projects are passed"
+        );
+        let expected = expected_categories();
+        assert_eq!(probes.llm_prompt_versions[0], expected.prompt_version);
+        assert_eq!(probes.llm_category_counts[0], expected.categories.len());
+    }
+
+    #[test]
+    fn an_invalid_llm_base_url_is_reasked() {
+        let mut p = ScriptedPrompter::new([
+            Answer::Text("ftp://127.0.0.1/v1".into()), // rejected
+            Answer::Text(String::new()),               // accepted default
+            Answer::Text(String::new()),               // model default
+            Answer::Text("n".into()),                  // needs an API key?
+        ]);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        llm(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.llm.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(probes.llm_calls, 1);
+    }
+
+    #[test]
+    fn the_llm_api_key_is_stored_as_a_command_and_env_is_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "api-key");
+        let mut p = ScriptedPrompter::new([
+            Answer::Text("https://api.example.org/v1".into()),
+            Answer::Text("gpt-4o-mini".into()),
+            Answer::Text("y".into()), // needs an API key?
+            Answer::Index(2),         // secret backend: command
+            Answer::Text(program.clone()),
+            Answer::Text(String::new()), // secret arguments
+        ]);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+        draft.llm.api_key_env = Some("OLD_KEY".into());
+
+        llm(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.llm.api_key_cmd, [program]);
+        assert_eq!(
+            draft.llm.api_key_env, None,
+            "api_key_cmd and api_key_env are mutually exclusive"
+        );
+        assert_eq!(probes.llm_configs[0].api_key_cmd, draft.llm.api_key_cmd);
+        assert_eq!(probes.llm_configs[0].api_key_env, None);
+        draft
+            .build()
+            .expect("the key path must leave a config the validator accepts");
+    }
+
+    #[test]
+    fn a_failed_llm_probe_is_retried_with_the_same_settings() {
+        let mut p = ScriptedPrompter::new([
+            Answer::Text(String::new()),
+            Answer::Text(String::new()),
+            Answer::Text("n".into()),
+            Answer::Index(0), // What now? Retry
+        ]);
+        let mut probes = FakeProbes {
+            fail_first_llm: true,
+            ..FakeProbes::default()
+        };
+        let mut draft = Draft::new();
+
+        llm(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(probes.llm_calls, 2);
+        assert_eq!(probes.llm_configs[0], probes.llm_configs[1]);
+        assert_eq!(draft.llm.model, "qwen2.5:7b-instruct");
+    }
+
+    #[test]
+    fn editing_a_failed_llm_keeps_the_api_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "api-key");
+        let mut p = ScriptedPrompter::new([
+            Answer::Text("https://old.example.org/v1".into()),
+            Answer::Text("old-model".into()),
+            Answer::Text("y".into()),
+            Answer::Index(2),
+            Answer::Text(program.clone()),
+            Answer::Text(String::new()),
+            Answer::Index(1), // What now? Edit settings
+            Answer::Text("https://new.example.org/v1".into()),
+            Answer::Text("new-model".into()),
+        ]);
+        let mut probes = FakeProbes {
+            fail_first_llm: true,
+            ..FakeProbes::default()
+        };
+        let mut draft = Draft::new();
+
+        llm(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(probes.llm_calls, 2);
+        assert_eq!(probes.llm_configs[0].base_url, "https://old.example.org/v1");
+        assert_eq!(probes.llm_configs[1].base_url, "https://new.example.org/v1");
+        assert_eq!(probes.llm_configs[1].model, "new-model");
+        assert_eq!(
+            probes.llm_configs[1].api_key_cmd,
+            [program],
+            "an edit must keep the key choice"
+        );
+        assert_eq!(probes.llm_configs[1].api_key_env, None);
+    }
+
+    #[test]
+    fn aborting_a_failed_llm_returns_the_original_error() {
+        let mut p = ScriptedPrompter::new([
+            Answer::Text(String::new()),
+            Answer::Text(String::new()),
+            Answer::Text("n".into()),
+            Answer::Index(2), // What now? Abort
+        ]);
+        let mut probes = FakeProbes {
+            fail_first_llm: true,
+            ..FakeProbes::default()
+        };
+        let mut draft = Draft::new();
+
+        let err = llm(&mut p, &mut probes, &mut draft).unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(message.contains("simulated LLM failure"), "{message}");
+        assert!(message.contains("qwen2.5:7b-instruct"), "{message}");
+    }
+
+    #[test]
+    fn the_desktop_notification_backend_is_probed_without_a_command() {
+        let mut p = ScriptedPrompter::new([Answer::Index(0)]);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        notifications(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.notify.backend, NotifyBackend::Desktop);
+        assert_eq!(draft.notify.command_path, None);
+        assert_eq!(probes.notify_calls, 1);
+        assert_eq!(probes.notify_configs[0].backend, NotifyBackend::Desktop);
+        assert_eq!(probes.notify_configs[0].command_path, None);
+    }
+
+    #[test]
+    fn the_command_notification_backend_stores_and_probes_the_path() {
+        let path = "/usr/local/bin/krantz-notify";
+        let mut p = ScriptedPrompter::new([Answer::Index(1), Answer::Text(path.into())]);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        notifications(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.notify.backend, NotifyBackend::Command);
+        assert_eq!(draft.notify.command_path.as_deref(), Some(path));
+        assert_eq!(probes.notify_calls, 1);
+        assert_eq!(probes.notify_configs[0].command_path.as_deref(), Some(path));
+    }
+
+    #[test]
+    fn notifications_none_is_never_probed() {
+        let mut p = ScriptedPrompter::new([Answer::Index(2)]);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        notifications(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.notify.backend, NotifyBackend::None);
+        assert_eq!(draft.notify.command_path, None);
+        assert_eq!(
+            probes.notify_calls, 0,
+            "the none backend must not be probed"
+        );
+    }
+
+    #[test]
+    fn a_failed_notification_probe_is_retried() {
+        let path = "/usr/local/bin/krantz-notify";
+        let mut p = ScriptedPrompter::new([
+            Answer::Index(1),
+            Answer::Text(path.into()),
+            Answer::Index(0), // What now? Retry
+        ]);
+        let mut probes = FakeProbes {
+            fail_first_notify: true,
+            ..FakeProbes::default()
+        };
+        let mut draft = Draft::new();
+
+        notifications(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(probes.notify_calls, 2);
+        assert_eq!(probes.notify_configs[0], probes.notify_configs[1]);
+        assert_eq!(draft.notify.backend, NotifyBackend::Command);
+    }
+
+    #[test]
+    fn editing_a_failed_command_backend_reasks_the_path() {
+        let mut p = ScriptedPrompter::new([
+            Answer::Index(1),
+            Answer::Text("/usr/local/bin/old-notify".into()),
+            Answer::Index(1), // What now? Edit settings
+            Answer::Text("/usr/local/bin/new-notify".into()),
+        ]);
+        let mut probes = FakeProbes {
+            fail_first_notify: true,
+            ..FakeProbes::default()
+        };
+        let mut draft = Draft::new();
+
+        notifications(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(probes.notify_calls, 2);
+        assert_eq!(
+            probes.notify_configs[0].command_path.as_deref(),
+            Some("/usr/local/bin/old-notify")
+        );
+        assert_eq!(
+            probes.notify_configs[1].command_path.as_deref(),
+            Some("/usr/local/bin/new-notify")
+        );
+    }
+
+    #[test]
+    fn editing_a_failed_desktop_backend_retries_it() {
+        let mut p = ScriptedPrompter::new([
+            Answer::Index(0),
+            Answer::Index(1), // What now? Edit settings
+        ]);
+        let mut probes = FakeProbes {
+            fail_first_notify: true,
+            ..FakeProbes::default()
+        };
+        let mut draft = Draft::new();
+
+        notifications(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(probes.notify_calls, 2);
+        assert_eq!(draft.notify.backend, NotifyBackend::Desktop);
+    }
+
+    #[test]
+    fn the_steps_write_no_files_and_leave_only_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let (_lock, program) = secret_script(dir.path(), "secret");
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        let mut p = ScriptedPrompter::new(calendar_answers(HAPPY_URL, "", &program, ""));
+        calendar(&mut p, &mut probes, &mut draft).unwrap();
+
+        let mut p = ScriptedPrompter::new([
+            Answer::Text(String::new()),
+            Answer::Text(String::new()),
+            Answer::Text("n".into()),
+        ]);
+        llm(&mut p, &mut probes, &mut draft).unwrap();
+
+        let mut p = ScriptedPrompter::new([Answer::Index(2)]);
+        notifications(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.calendars.len(), 1);
+        assert!(!paths.config_file.exists());
+        assert!(!paths.config_dir.exists());
+        assert!(
+            !paths.state_dir.exists(),
+            "the steps must not create the state directory"
+        );
+    }
+}

@@ -4,6 +4,7 @@ mod draft;
 mod imap_step;
 mod prompt;
 mod secrets;
+mod services_step;
 
 pub use prompt::{Prompter, TerminalPrompter};
 // Consumed by the IMAP, calendar, LLM, S/MIME, and journal steps. The
@@ -81,6 +82,36 @@ impl WizardProbes for RealWizardProbes {
     fn probe_journal(&mut self, cfg: &JournalConfig, paths: &Paths) -> Result<String> {
         crate::cli::check::probe_journal(cfg, paths)
     }
+}
+
+/// What to do after a failed probe.
+pub(super) enum FailureChoice {
+    Retry,
+    Edit,
+    Abort,
+}
+
+/// Report a failed probe attempt and ask how to proceed. Abort keeps the
+/// current error, so its `{:#}` chain survives to the caller.
+///
+/// Shared by the IMAP, calendar, LLM, S/MIME, and notification steps so a
+/// failure offers the same three ways forward everywhere.
+pub(super) fn failure_choice(
+    p: &mut dyn Prompter,
+    what: &str,
+    err: &anyhow::Error,
+) -> Result<FailureChoice> {
+    println!("fail: {what}: {err:#}");
+    let options = vec![
+        "Retry".to_string(),
+        "Edit settings".to_string(),
+        "Abort".to_string(),
+    ];
+    Ok(match p.select("What now?", &options)? {
+        0 => FailureChoice::Retry,
+        1 => FailureChoice::Edit,
+        _ => FailureChoice::Abort,
+    })
 }
 
 /// Run the interactive wizard. Task 1 only establishes the TTY guard; the

@@ -17,7 +17,10 @@ use crate::config::{AccountConfig, TlsMode};
 use crate::folders;
 
 use super::draft::{Draft, starter_categories};
-use super::{Prompter, WizardProbes, ask_backend, resolve_choice, store_with_terminal};
+use super::{
+    FailureChoice, Prompter, WizardProbes, ask_backend, failure_choice, resolve_choice,
+    store_with_terminal,
+};
 
 /// The default size limit written for a wizard-created account.
 const MAX_MESSAGE_BYTES: usize = 1_048_576;
@@ -85,29 +88,6 @@ fn add_account(
 
     println!("added account {name:?}");
     Ok(())
-}
-
-/// What to do after a failed probe.
-enum FailureChoice {
-    Retry,
-    Edit,
-    Abort,
-}
-
-/// Report a failed connection/LIST attempt and ask how to proceed. Abort
-/// keeps the current error, so its `{:#}` chain survives to the caller.
-fn failure_choice(p: &mut dyn Prompter, what: &str, err: &anyhow::Error) -> Result<FailureChoice> {
-    println!("fail: {what}: {err:#}");
-    let options = vec![
-        "Retry".to_string(),
-        "Edit connection settings".to_string(),
-        "Abort".to_string(),
-    ];
-    Ok(match p.select("What now?", &options)? {
-        0 => FailureChoice::Retry,
-        1 => FailureChoice::Edit,
-        _ => FailureChoice::Abort,
-    })
 }
 
 /// Probe the connection. Retry reuses the same settings; Edit re-prompts the
