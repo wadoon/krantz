@@ -38,6 +38,13 @@ pub struct PendingItem {
     pub from: String,
     pub category: String,
     pub confidence: f64,
+    /// The classifier's project slug (design §3); `default` keeps queue
+    /// files written before the journal feature parseable.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// The model's confidence in `project`, in `[0, 1]`.
+    #[serde(default)]
+    pub project_confidence: f64,
     pub facts: Facts,
     /// S/MIME facts of the message (spec §5); `default` keeps queue files
     /// written before S/MIME parseable.
@@ -342,6 +349,8 @@ mod tests {
             from: "Alice <alice@example.org>".into(),
             category: "invoice".into(),
             confidence: 0.92,
+            project: None,
+            project_confidence: 0.0,
             facts: Facts {
                 deadline: None,
                 amount: None,

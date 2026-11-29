@@ -40,6 +40,8 @@ fn seed_pending(tmp: &Path, id: &str, subject: &str) {
         from: "Alice <alice@example.org>".into(),
         category: "invoice".into(),
         confidence: 0.9,
+        project: None,
+        project_confidence: 0.0,
         facts: Default::default(),
         smime: Default::default(),
         plan: vec![PlanItem {

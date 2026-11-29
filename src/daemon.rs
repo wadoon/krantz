@@ -44,6 +44,9 @@ use crate::categories::CategorySet;
 use crate::config::{Config, NotifyBackend};
 use crate::folders;
 use crate::imapx::{ImapSession, MailSource};
+use crate::journal::{
+    JournalRegistry, JournalService, JournalStore, LlmJournalModel, MailDigest, ProjectSummary,
+};
 use crate::llm::{Classifier, LlmClient};
 use crate::model::{Action, Facts, MessageRef, Mode, PlanItem, SmimeFacts};
 use crate::notify::{
@@ -89,6 +92,9 @@ pub struct Runtime {
     /// The notification sink (`Service` wrapping the configured backend).
     notifier: Box<dyn Notifier>,
     classifier: Box<dyn Classifier>,
+    /// The journal updater; built only when `[journal] enabled`, and left
+    /// `None` by `with_deps` (tests inject fakes at the pipeline level).
+    journal: Option<JournalService>,
     /// When the next poll cycle runs; `None` = poll immediately.
     next_poll: Option<DateTime<Utc>>,
     /// Timestamps of new messages in the burst window (spec §9 burst breaker).
@@ -148,6 +154,7 @@ impl Runtime {
             cal: Some(cal),
             notifier,
             classifier,
+            journal: None,
             next_poll: None,
             recent_messages: Vec::new(),
             burst_notified_at: None,
@@ -206,6 +213,7 @@ impl Runtime {
 
         let projects = crate::journal::classifier_projects(&cfg, &paths)
             .context("loading journal projects for the classifier")?;
+        let journal = build_journal(&cfg, &cats, &paths, projects.clone())?;
         let mut classifier = LlmClient::new(cfg.llm.clone(), cats.clone(), projects)
             .with_context(|| "building the LLM client")?;
         // Restore the negotiated caps from the previous run (spec §8/§12).
@@ -227,6 +235,7 @@ impl Runtime {
             cal,
             notifier,
             classifier: Box::new(classifier),
+            journal,
             next_poll: None,
             recent_messages: Vec::new(),
             burst_notified_at: None,
@@ -337,6 +346,8 @@ impl Runtime {
         let notifier = build_notifier(&cfg).context("rebuilding the notifier")?;
         let projects = crate::journal::classifier_projects(&cfg, &self.paths)
             .context("reloading journal projects for the classifier")?;
+        let journal = build_journal(&cfg, &cats, &self.paths, projects.clone())
+            .context("rebuilding the journal service")?;
         let mut classifier = LlmClient::new(cfg.llm.clone(), cats.clone(), projects)
             .context("rebuilding the LLM client")?;
         classifier.set_response_format(self.state.llm_caps.clone());
@@ -347,6 +358,7 @@ impl Runtime {
         self.cats = cats;
         self.notifier = notifier;
         self.classifier = Box::new(classifier);
+        self.journal = journal;
         // The new config may point at a different NSS DB, identity, tools, or
         // trusted CA file; drop the process-local S/MIME caches only after the
         // swap succeeded. A failed reload above returns before this point and
@@ -606,6 +618,10 @@ impl Runtime {
                 cats: &self.cats,
                 cfg: &self.cfg,
                 policy,
+                journal: self
+                    .journal
+                    .as_mut()
+                    .map(|j| j as &mut dyn crate::pipeline::JournalSink),
             };
             pipeline::poll_folder(&mut deps, account, folder, acct)
         }?;
@@ -667,6 +683,8 @@ impl Runtime {
                 from: notice.from.clone().unwrap_or_default(),
                 category: "failed".into(),
                 confidence: 0.0,
+                project: None,
+                project_confidence: 0.0,
                 facts: Facts::default(),
                 smime: SmimeFacts::default(),
                 plan: Vec::new(),
@@ -731,6 +749,8 @@ impl Runtime {
             from: cm.from.clone(),
             category: cm.category.clone(),
             confidence: cm.confidence,
+            project: cm.project.clone(),
+            project_confidence: cm.project_confidence,
             facts: cm.facts.clone(),
             smime: cm.smime.clone(),
             plan: vec![PlanItem {
@@ -962,6 +982,8 @@ impl Runtime {
             from: cm.from.clone(),
             category: cm.category.clone(),
             confidence: cm.confidence,
+            project: cm.project.clone(),
+            project_confidence: cm.project_confidence,
             facts: cm.facts.clone(),
             smime: cm.smime.clone(),
             plan: vec![PlanItem {
@@ -1652,6 +1674,62 @@ fn build_notifier(cfg: &Config) -> Result<Box<dyn Notifier>> {
     Ok(Box::new(Service::new(inner, max)))
 }
 
+/// Build the journal service when `[journal] enabled`; `None` otherwise.
+///
+/// Discovery is fatal on a broken root (design §11/§12), so startup and a
+/// SIGHUP reload refuse a misconfigured journal instead of silently
+/// disabling it. The service gets its own `Audit` handle on the existing
+/// audit log and a journal-only LLM client (`[journal] model` may override
+/// `[llm] model`).
+fn build_journal(
+    cfg: &Config,
+    cats: &CategorySet,
+    paths: &Paths,
+    projects: Vec<ProjectSummary>,
+) -> Result<Option<JournalService>> {
+    if !cfg.journal.enabled {
+        return Ok(None);
+    }
+    let root = paths
+        .journal_root(&cfg.journal)
+        .context("resolving journal.root")?;
+    let registry = JournalRegistry::discover(&root)
+        .with_context(|| format!("discovering journal projects under {}", root.display()))?;
+    let store = JournalStore::new(root);
+    let model =
+        LlmJournalModel::from_config(cfg.llm.clone(), cats.clone(), projects, &cfg.journal.model)
+            .context("building the journal model")?;
+    let audit = Audit::open(&paths.audit_file, AUDIT_MAX_BYTES, AUDIT_GENERATIONS)
+        .with_context(|| format!("opening audit log {}", paths.audit_file.display()))?;
+    Ok(Some(JournalService::new(
+        registry,
+        store,
+        Box::new(model),
+        cfg.journal.clone(),
+        audit,
+    )))
+}
+
+/// The poll pipeline's best-effort journal writer.
+///
+/// The service already audits model, guard, and I/O failures; the pipeline
+/// only needs a logged, non-fatal result, so every error stops here and the
+/// mail plan continues (design §12).
+impl crate::pipeline::JournalSink for JournalService {
+    fn update(&mut self, project: &str, mail: &MailDigest, _raw: &[u8]) -> Result<()> {
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        match JournalService::update(self, project, mail, &now) {
+            Ok(outcome) => {
+                log::debug!("journal update for {project:?}: {outcome:?}");
+            }
+            Err(err) => {
+                log::warn!("journal update for {project:?} failed: {err:#}");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Append `bytes` to `path` (creating it with mode `0600`).
 fn append_0600(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -2137,6 +2215,21 @@ backend = "none"
         Config::parse(CONFIG_TOML).unwrap()
     }
 
+    /// A journal-enabled config whose root holds one `krantz` project.
+    fn journal_cfg(root: &Path) -> Config {
+        let dir = root.join("krantz");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("PROJECT.md"),
+            "+++\nslug = \"krantz\"\nname = \"Krantz\"\ndescription = \"Test.\"\nenabled = true\n+++\n# Krantz\n",
+        )
+        .unwrap();
+        let mut config = cfg();
+        config.journal.enabled = true;
+        config.journal.root = root.display().to_string();
+        config
+    }
+
     fn cats() -> CategorySet {
         CategorySet {
             version: 1,
@@ -2230,6 +2323,8 @@ backend = "none"
             from: "Alice <alice@example.org>".into(),
             category: "invoice".into(),
             confidence: 0.9,
+            project: None,
+            project_confidence: 0.0,
             facts,
             plan,
             reason: "test".into(),
@@ -2261,6 +2356,8 @@ backend = "none"
             from: "Alice <alice@example.org>".into(),
             category: "invoice".into(),
             confidence: 0.9,
+            project: None,
+            project_confidence: 0.0,
             facts: Facts::default(),
             smime: SmimeFacts::default(),
             plan,
@@ -3444,6 +3541,76 @@ confidence_threshold = 0.75
 ## Needs review
 Fallback.
 "#;
+
+    #[test]
+    fn journal_service_is_not_built_when_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        assert!(
+            build_journal(&cfg(), &cats(), &paths, Vec::new())
+                .unwrap()
+                .is_none(),
+            "with_deps and a disabled journal leave the sink off"
+        );
+    }
+
+    #[test]
+    fn journal_service_is_built_when_enabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let root = tmp.path().join("journal");
+        let config = journal_cfg(&root);
+
+        let service = build_journal(&config, &cats(), &paths, Vec::new()).unwrap();
+        assert!(service.is_some(), "an enabled journal builds a service");
+    }
+
+    #[test]
+    fn a_broken_journal_root_is_fatal_at_startup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let mut config = cfg();
+        config.journal.enabled = true;
+        config.journal.root = tmp.path().join("missing").display().to_string();
+
+        let err = match build_journal(&config, &cats(), &paths, Vec::new()) {
+            Ok(_) => panic!("a broken root must be fatal"),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err:#}").contains("journal root"),
+            "a broken root must be named: {err:#}"
+        );
+    }
+
+    #[test]
+    fn reload_builds_and_keeps_the_journal_service() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut rt, _paths) = make_runtime(
+            &tmp,
+            FakeMail::new(tmp.path().join("mail.log")),
+            FakeClassifier::new(),
+        );
+        assert!(rt.journal.is_none(), "with_deps starts disabled");
+
+        let root = tmp.path().join("journal");
+        let config = journal_cfg(&root);
+        rt.reload(config, cats()).unwrap();
+        assert!(
+            rt.journal.is_some(),
+            "a successful reload builds the service"
+        );
+
+        // A broken root fails the reload and keeps the previous service.
+        let mut bad = cfg();
+        bad.journal.enabled = true;
+        bad.journal.root = tmp.path().join("gone").display().to_string();
+        rt.reload(bad, cats()).unwrap_err();
+        assert!(
+            rt.journal.is_some(),
+            "a failed reload must keep the old journal service"
+        );
+    }
 
     #[test]
     fn failed_auto_action_is_persisted_and_notified() {

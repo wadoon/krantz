@@ -36,6 +36,7 @@ use crate::categories::CategorySet;
 use crate::config::{AccountConfig, Config};
 use crate::extract;
 use crate::imapx::MailSource;
+use crate::journal::MailDigest;
 use crate::llm::Classifier;
 use crate::model::{
     Action, Classification, Extracted, Facts, MessageRef, Mode, PlanItem, SmimeDecryption,
@@ -180,6 +181,16 @@ pub fn prepare_and_extract(
     })
 }
 
+/// The journal writer the poll calls after a project-labeled classification.
+///
+/// The runtime implements it with the journal service; tests use a fake. A
+/// failure is logged by the pipeline and never aborts the mail plan (design
+/// §12). `raw` is the fetched message, available for later journal work
+/// (attachment bytes) without another fetch.
+pub trait JournalSink {
+    fn update(&mut self, project: &str, mail: &MailDigest, raw: &[u8]) -> Result<()>;
+}
+
 /// The inputs of one `poll_folder` call, all owned by the runtime loop.
 pub struct PollDeps<'a> {
     pub mail: &'a mut dyn MailSource,
@@ -189,6 +200,9 @@ pub struct PollDeps<'a> {
     pub cfg: &'a Config,
     /// Gating state for this poll cycle (pause, hourly budget, burst).
     pub policy: PolicyCtx,
+    /// Journal updates are enabled only when the runtime built one; `None`
+    /// (including `Runtime::with_deps`) leaves the journal off.
+    pub journal: Option<&'a mut dyn JournalSink>,
 }
 
 /// One message the poll gave up on: the runtime persists it as a failed
@@ -235,6 +249,10 @@ pub struct ClassifiedMessage {
     pub category: String,
     pub confidence: f64,
     pub facts: Facts,
+    /// The classifier's project slug, or `None` (design §3).
+    pub project: Option<String>,
+    /// The model's confidence in `project`, in `[0, 1]`.
+    pub project_confidence: f64,
     pub plan: Vec<PlanItem>,
     /// The classifier's reason, including `"invalid calendar invite"` when
     /// the message carried a broken `text/calendar` part.
@@ -454,8 +472,42 @@ pub fn poll_folder(
         let mut policy_ctx = deps.policy;
         policy_ctx.smime_gate = SmimeGate::for_message(&ex.smime, queue_dangerous);
         let mut plan = policy::resolve(deps.cats, &cls, &policy_ctx);
-        if ics_outcome == IcsOutcome::Rejected || decryption_failed || nested_smime {
+        // The forced fallbacks above carry untrustworthy categories/facts;
+        // they are journaled neither as updates nor as audit events.
+        let forced_fallback =
+            ics_outcome == IcsOutcome::Rejected || decryption_failed || nested_smime;
+        if forced_fallback {
             force_queue_non_notify(&mut plan);
+        }
+        // Journal updates are best-effort and never block mail actions
+        // (design §12): only a normal classification with a confident
+        // project label is journaled.
+        if let Some(sink) = deps.journal.as_mut()
+            && let Some(project) = cls.project.as_deref()
+            && cls.project_confidence >= deps.cfg.journal.min_confidence
+            && !forced_fallback
+        {
+            let digest = MailDigest {
+                account: account.to_string(),
+                message_id: ex.message_id.clone(),
+                subject: ex.subject.clone(),
+                from: ex.from.clone(),
+                date: ex.date.clone(),
+                category: cls.category.clone(),
+                confidence: cls.confidence,
+                body: if deps.cfg.llm.send_body {
+                    cap_chars(&ex.text, deps.cfg.llm.max_input_chars)
+                } else {
+                    String::new()
+                },
+                facts: cls.facts.clone(),
+                smime: ex.smime.clone(),
+            };
+            if let Err(err) = sink.update(project, &digest, &raw) {
+                log::warn!(
+                    "{account}/{folder} uid {uid}: journal update for {project:?} failed: {err:#}"
+                );
+            }
         }
         deps.state.clear_attempt(&skey);
         deps.state.mark_seen(
@@ -484,6 +536,8 @@ pub fn poll_folder(
             category: cls.category,
             confidence: cls.confidence,
             facts: cls.facts,
+            project: cls.project,
+            project_confidence: cls.project_confidence,
             plan,
             reason: cls.reason,
             ics_override,
@@ -614,6 +668,15 @@ fn cursor_key(account: &str, folder: &str) -> String {
     format!("{account}/{folder}")
 }
 
+/// Truncate `text` to at most `max` characters (the journal prompt has its
+/// own, smaller cap; this only enforces the configured input bound).
+fn cap_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    text.chars().take(max).collect()
+}
+
 /// The RFC 3339 `at` stamp of a `seen` entry, whole seconds, UTC.
 fn now_rfc3339() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
@@ -636,6 +699,7 @@ mod tests {
     use crate::categories::{Category, CategorySet};
     use crate::config::{Config, SmimeConfig};
     use crate::imapx::{Capabilities, MailSource};
+    use crate::journal::MailDigest;
     use crate::llm::Classifier;
     use crate::model::{
         Action, Classification, EventFacts, Extracted, Facts, Mode, PlanItem, SmimeDecryption,
@@ -778,6 +842,8 @@ mod tests {
         fail_for: Option<String>,
         fail_message: String,
         facts: Facts,
+        project: Option<String>,
+        project_confidence: f64,
         calls: Vec<String>,
     }
 
@@ -789,6 +855,8 @@ mod tests {
                 fail_for: None,
                 fail_message: "LLM endpoint kept failing (fake)".to_string(),
                 facts: Facts::default(),
+                project: None,
+                project_confidence: 0.0,
                 calls: Vec::new(),
             }
         }
@@ -811,6 +879,12 @@ mod tests {
             self.facts = facts;
             self
         }
+
+        fn with_project(mut self, project: &str, confidence: f64) -> Self {
+            self.project = Some(project.to_string());
+            self.project_confidence = confidence;
+            self
+        }
     }
 
     impl Classifier for FakeClassifier {
@@ -824,9 +898,28 @@ mod tests {
                 confidence: self.confidence,
                 reason: "fake classifier".to_string(),
                 facts: self.facts.clone(),
-                project: None,
-                project_confidence: 0.0,
+                project: self.project.clone(),
+                project_confidence: self.project_confidence,
             })
+        }
+    }
+
+    /// A `JournalSink` that records every update; `fail` makes it error.
+    #[derive(Default)]
+    struct FakeSink {
+        calls: Vec<(String, MailDigest)>,
+        raw_lens: Vec<usize>,
+        fail: bool,
+    }
+
+    impl JournalSink for FakeSink {
+        fn update(&mut self, project: &str, mail: &MailDigest, raw: &[u8]) -> Result<()> {
+            self.calls.push((project.to_string(), mail.clone()));
+            self.raw_lens.push(raw.len());
+            if self.fail {
+                anyhow::bail!("journal store exploded");
+            }
+            Ok(())
         }
     }
 
@@ -938,6 +1031,30 @@ backend = "none"
             cats: &cats,
             cfg: &config,
             policy: ctx(),
+            journal: None,
+        };
+        let (stats, msgs) =
+            poll_folder(&mut deps, "work", "INBOX", &config.accounts["work"]).unwrap();
+        (stats, msgs, state)
+    }
+
+    /// Poll with a journal sink attached, so journal tests can inspect calls.
+    fn run_poll_journal(
+        mut mail: FakeMail,
+        mut classifier: FakeClassifier,
+        mut state: State,
+        config: Config,
+        sink: &mut FakeSink,
+    ) -> (PollStats, Vec<ClassifiedMessage>, State) {
+        let cats = cats();
+        let mut deps = PollDeps {
+            mail: &mut mail,
+            classifier: &mut classifier,
+            state: &mut state,
+            cats: &cats,
+            cfg: &config,
+            policy: ctx(),
+            journal: Some(sink),
         };
         let (stats, msgs) =
             poll_folder(&mut deps, "work", "INBOX", &config.accounts["work"]).unwrap();
@@ -1020,6 +1137,7 @@ backend = "none"
                 cats: &cats,
                 cfg: &config,
                 policy: ctx(),
+                journal: None,
             };
             let (first, _) =
                 poll_folder(&mut deps, "work", "INBOX", &config.accounts["work"]).unwrap();
@@ -1033,6 +1151,7 @@ backend = "none"
                 cats: &cats,
                 cfg: &config,
                 policy: ctx(),
+                journal: None,
             };
             let (stats, msgs) =
                 poll_folder(&mut deps, "work", "INBOX", &config.accounts["work"]).unwrap();
@@ -1073,6 +1192,7 @@ backend = "none"
                 cats: &cats,
                 cfg: &config,
                 policy: ctx(),
+                journal: None,
             };
             let (first, _) =
                 poll_folder(&mut deps, "work", "INBOX", &config.accounts["work"]).unwrap();
@@ -1087,6 +1207,7 @@ backend = "none"
                 cats: &cats,
                 cfg: &config,
                 policy: ctx(),
+                journal: None,
             };
             let (stats, msgs) =
                 poll_folder(&mut deps, "work", "INBOX", &config.accounts["work"]).unwrap();
@@ -1225,6 +1346,7 @@ backend = "none"
                 cats: &cats,
                 cfg: &config,
                 policy: ctx(),
+                journal: None,
             };
             let (stats, _) =
                 poll_folder(&mut deps, "work", "INBOX", &config.accounts["work"]).unwrap();
@@ -1253,6 +1375,7 @@ backend = "none"
             cats: &cats,
             cfg: &config,
             policy: ctx(),
+            journal: None,
         };
         let (stats, _) = poll_folder(&mut deps, "work", "INBOX", &config.accounts["work"]).unwrap();
         assert_eq!(stats.errors, 1);
@@ -1545,6 +1668,7 @@ backend = "none"
             cats: &cats,
             cfg: &config,
             policy: ctx(),
+            journal: None,
         };
         let (stats, msgs) =
             poll_folder(&mut deps, "work", "INBOX", &config.accounts["work"]).unwrap();
@@ -1812,6 +1936,7 @@ exit 2
             cats: &cats,
             cfg: &config,
             policy: ctx(),
+            journal: None,
         };
 
         let (stats, msgs) =
@@ -1877,6 +2002,7 @@ exit 2
             cats: &cats,
             cfg: &config,
             policy: ctx(),
+            journal: None,
         };
 
         let (stats, msgs) =
@@ -1999,6 +2125,7 @@ exit 2
             cats: &cats,
             cfg: &config,
             policy: ctx(),
+            journal: None,
         };
 
         let (stats, msgs) =
@@ -2105,6 +2232,8 @@ exit 2
             from: "Alice <alice@example.org>".into(),
             category: "invoice".into(),
             confidence: 0.9,
+            project: Some("krantz".into()),
+            project_confidence: 0.81,
             facts: Facts::default(),
             plan: Vec::new(),
             reason: "r".into(),
@@ -2134,5 +2263,175 @@ exit 2
         assert_eq!(event.result, "ok");
         assert_eq!(event.trust, Some(SmimeTrust::Trusted));
         assert_eq!(event.duration_ms, 12);
+    }
+
+    // --- journal sink (design §3, §12) ---
+
+    fn one_mail() -> FakeMail {
+        let mut mail = FakeMail::new(1);
+        mail.add(1, "<m1@example.org>", "Invoice 7", "Please pay.");
+        mail
+    }
+
+    #[test]
+    fn project_labeled_mail_calls_the_sink_once_with_the_digest() {
+        let mut sink = FakeSink::default();
+        let mut config = cfg();
+        config.llm.send_body = true;
+        let (stats, msgs, _state) = run_poll_journal(
+            one_mail(),
+            FakeClassifier::new("invoice", 0.9).with_project("krantz", 0.81),
+            State::default(),
+            config,
+            &mut sink,
+        );
+
+        assert_eq!(stats.fetched, 1);
+        assert_eq!(sink.calls.len(), 1, "one call per project-labeled mail");
+        let (project, digest) = &sink.calls[0];
+        assert_eq!(project, "krantz");
+        assert_eq!(digest.account, "work");
+        assert_eq!(digest.message_id, "m1@example.org");
+        assert_eq!(digest.subject, "Invoice 7");
+        assert_eq!(digest.from, "Alice <alice@example.org>");
+        assert!(!digest.date.is_empty(), "the mail date is carried");
+        assert_eq!(digest.category, "invoice");
+        assert_eq!(digest.confidence, 0.9);
+        assert_eq!(digest.body.trim(), "Please pay.");
+        assert_eq!(digest.facts, Facts::default());
+        assert_eq!(digest.smime, SmimeFacts::default());
+        assert!(sink.raw_lens[0] > 0, "the raw message is available");
+
+        // The message also carries its project label for `why`.
+        assert_eq!(msgs[0].project.as_deref(), Some("krantz"));
+        assert_eq!(msgs[0].project_confidence, 0.81);
+    }
+
+    #[test]
+    fn low_project_confidence_skips_the_journal() {
+        let mut sink = FakeSink::default();
+        let (stats, msgs, _state) = run_poll_journal(
+            one_mail(),
+            FakeClassifier::new("invoice", 0.9).with_project("krantz", 0.2),
+            State::default(),
+            cfg(),
+            &mut sink,
+        );
+
+        assert_eq!(stats.fetched, 1, "mail triage still runs");
+        assert!(
+            sink.calls.is_empty(),
+            "below min_confidence: no journal call"
+        );
+        assert_eq!(
+            msgs[0].project.as_deref(),
+            Some("krantz"),
+            "the label is still reported"
+        );
+    }
+
+    #[test]
+    fn mail_without_a_project_skips_the_journal() {
+        let mut sink = FakeSink::default();
+        let (stats, _msgs, _state) = run_poll_journal(
+            one_mail(),
+            FakeClassifier::new("invoice", 0.9),
+            State::default(),
+            cfg(),
+            &mut sink,
+        );
+
+        assert_eq!(stats.fetched, 1);
+        assert!(sink.calls.is_empty(), "no project means no journal");
+    }
+
+    #[test]
+    fn a_sink_error_does_not_abort_the_poll_or_the_plan() {
+        let mut sink = FakeSink {
+            fail: true,
+            ..FakeSink::default()
+        };
+        let (stats, msgs, state) = run_poll_journal(
+            one_mail(),
+            FakeClassifier::new("invoice", 0.9).with_project("krantz", 0.81),
+            State::default(),
+            cfg(),
+            &mut sink,
+        );
+
+        assert_eq!(stats.fetched, 1, "the mail was still classified");
+        assert_eq!(stats.errors, 0, "a journal failure is not a poll failure");
+        assert_eq!(sink.calls.len(), 1, "the sink was called and failed");
+        assert_eq!(msgs.len(), 1);
+        assert!(
+            !msgs[0].plan.is_empty(),
+            "the mail action plan still exists: {:?}",
+            msgs[0].plan
+        );
+        assert!(state.is_seen(&key("m1@example.org")));
+    }
+
+    #[test]
+    fn a_forced_fallback_is_not_journaled() {
+        let raw = "From: Carol <carol@example.org>\r\nTo: me@example.org\r\n\
+                   Subject: Broken invite\r\nMessage-ID: <bad-ics@example.org>\r\n\
+                   MIME-Version: 1.0\r\n\
+                   Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+                   --b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhello\r\n\
+                   --b\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\n\
+                   BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:t-1\r\n\
+                   DTSTART:20261202T100000\r\nSUMMARY:x\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n\
+                   --b--\r\n";
+        let mut mail = FakeMail::new(1);
+        mail.add_raw(1, raw.as_bytes());
+        let mut config = cfg();
+        config.accounts.get_mut("work").unwrap().max_message_bytes = 65_536;
+        let mut sink = FakeSink::default();
+
+        let (stats, msgs, _state) = run_poll_journal(
+            mail,
+            FakeClassifier::new("invoice", 0.9).with_project("krantz", 0.81),
+            State::default(),
+            config,
+            &mut sink,
+        );
+
+        assert_eq!(stats.fetched, 1);
+        assert_eq!(msgs[0].reason, "invalid calendar invite");
+        assert!(
+            sink.calls.is_empty(),
+            "a rejected invite is untrustworthy and must not be journaled"
+        );
+    }
+
+    #[test]
+    fn send_body_false_keeps_the_digest_body_empty() {
+        let mut sink = FakeSink::default();
+        let mut config = cfg();
+        config.llm.send_body = false;
+        run_poll_journal(
+            one_mail(),
+            FakeClassifier::new("invoice", 0.9).with_project("krantz", 0.81),
+            State::default(),
+            config,
+            &mut sink,
+        );
+
+        assert_eq!(sink.calls.len(), 1);
+        assert_eq!(
+            sink.calls[0].1.body, "",
+            "send_body = false must never send the body"
+        );
+    }
+
+    #[test]
+    fn the_digest_body_is_capped_by_characters() {
+        assert_eq!(cap_chars("abcdef", 3), "abc");
+        assert_eq!(cap_chars("abc", 3), "abc");
+        assert_eq!(
+            cap_chars("äöü", 2),
+            "äö",
+            "the cap counts characters, not bytes"
+        );
     }
 }

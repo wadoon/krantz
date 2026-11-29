@@ -116,6 +116,9 @@ fn render_item(item: &PendingItem, error: Option<&str>) -> String {
     let _ = writeln!(out, "id: {}", item.id);
     let _ = writeln!(out, "created: {}", item.created_at);
     let _ = writeln!(out, "category: {} ({:.2})", item.category, item.confidence);
+    if let Some(project) = &item.project {
+        let _ = writeln!(out, "project: {project} ({:.2})", item.project_confidence);
+    }
     let _ = writeln!(out, "from: {}", item.from);
     let _ = writeln!(out, "subject: {}", item.subject);
     let _ = writeln!(out, "reason: {}", item.reason);
@@ -214,6 +217,8 @@ mod tests {
             confidence: 0.9,
             facts: Facts::default(),
             smime,
+            project: None,
+            project_confidence: 0.0,
             plan: Vec::new(),
             reason: "test".into(),
         }
@@ -259,5 +264,20 @@ mod tests {
             out.contains("smime: encrypted=failed signed=no trust=n/a error=decrypt_failed"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn why_prints_the_project_label() {
+        let mut item = item(SmimeFacts::default());
+        item.project = Some("krantz".into());
+        item.project_confidence = 0.81;
+        let out = render_item(&item, None);
+        assert!(out.contains("project: krantz (0.81)"), "{out}");
+    }
+
+    #[test]
+    fn why_omits_the_project_when_unlabeled() {
+        let out = render_item(&item(SmimeFacts::default()), None);
+        assert!(!out.contains("project:"), "{out}");
     }
 }
