@@ -7,9 +7,12 @@
 //! store.
 //!
 //! A proposal is stored together with `pending/<id>.diff`, a human-readable
-//! unified diff against the files that existed when it was queued. The diff
+//! unified diff against the files that existed when it was queued, and the
+//! SHA-256 of those files (`base_thread_hash`, `base_summary_hash`). The diff
 //! is only for review: accepting re-validates the stored Markdown and applies
-//! it through the service's normal transaction, never by patching.
+//! it through the service's normal transaction, never by patching. A changed
+//! base is refused as stale; `accept --force` is the explicit human override
+//! that skips the shrink heuristic and the stale check.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -65,6 +68,14 @@ pub struct PendingJournal {
     /// mail (design §9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mail_id_hash: Option<String>,
+    /// SHA-256 of the thread file at queue time; `None` when the thread did
+    /// not exist yet. Accept refuses a stale base unless `--force` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_thread_hash: Option<String>,
+    /// SHA-256 of `SUMMARY.md` at queue time; `None` when there was no
+    /// summary yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_summary_hash: Option<String>,
 }
 
 /// Write `p` to `<project_dir>/pending/<id>.json` and its unified diff to
@@ -306,8 +317,9 @@ pub fn accept_pending(
     project_dir: &Path,
     id: &str,
     now: &str,
+    force: bool,
 ) -> Result<UpdateOutcome> {
-    service.accept_pending(project_dir, id, now)
+    service.accept_pending(project_dir, id, now, force)
 }
 
 /// The project directory must be a real directory, never a symlink.
@@ -448,6 +460,8 @@ mod tests {
             model: Some("qwen3:32b".into()),
             prompt_version: Some("2026-11-28".into()),
             mail_id_hash: Some("ab12cd34ef567890".into()),
+            base_thread_hash: None,
+            base_summary_hash: None,
         }
     }
 
@@ -530,6 +544,32 @@ mod tests {
         assert!(parsed.model.is_none());
         assert!(parsed.prompt_version.is_none());
         assert!(parsed.mail_id_hash.is_none());
+        assert!(
+            parsed.base_thread_hash.is_none(),
+            "a legacy proposal has no pinned base"
+        );
+        assert!(parsed.base_summary_hash.is_none());
+    }
+
+    #[test]
+    fn base_hashes_round_trip_and_are_omitted_when_absent() {
+        let (_tmp, dir) = fixture();
+        let mut p = pending("review-1");
+        p.base_thread_hash = Some("a".repeat(64));
+        p.base_summary_hash = Some("b".repeat(64));
+        write_pending(&dir, &p).unwrap();
+
+        let parsed = read_pending(&dir, "review-1").unwrap();
+        assert_eq!(parsed.base_thread_hash, Some("a".repeat(64)));
+        assert_eq!(parsed.base_summary_hash, Some("b".repeat(64)));
+
+        let mut legacy = pending("legacy-1");
+        legacy.base_thread_hash = None;
+        legacy.base_summary_hash = None;
+        write_pending(&dir, &legacy).unwrap();
+        let raw = fs::read_to_string(dir.join("pending/legacy-1.json")).unwrap();
+        assert!(!raw.contains("base_thread_hash"), "{raw}");
+        assert!(!raw.contains("base_summary_hash"), "{raw}");
     }
 
     #[cfg(unix)]

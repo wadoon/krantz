@@ -435,11 +435,26 @@ fn pending_for(id: &str, path: &str, thread: String, summary: String) -> Pending
         model: None,
         prompt_version: None,
         mail_id_hash: None,
+        base_thread_hash: None,
+        base_summary_hash: None,
     }
 }
 
+/// Lowercase hex SHA-256, matching the journal store's base hashes.
+fn text_hash(text: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(text.as_bytes()))
+}
+
+/// The summary hash a queued proposal would pin at write time.
+fn summary_base(tmp: &Path) -> Option<String> {
+    std::fs::read_to_string(journal_dir(tmp).join("SUMMARY.md"))
+        .ok()
+        .map(|text| text_hash(&text))
+}
+
 fn seed_pending_new_thread(tmp: &Path) -> PendingJournal {
-    let p = pending_for(
+    let mut p = pending_for(
         "imap-1",
         "threads/2026-11-29-imap-timeouts.md",
         thread_md(
@@ -451,6 +466,7 @@ fn seed_pending_new_thread(tmp: &Path) -> PendingJournal {
         ),
         "# Krantz\n\n## Status\n\nQueued.\n\n## Focus\n\nIMAP.\n".into(),
     );
+    p.base_summary_hash = summary_base(tmp);
     write_pending(&journal_dir(tmp), &p).unwrap();
     p
 }
@@ -596,6 +612,61 @@ fn journal_accept_applies_the_proposal_and_audits_it() {
         audit_jsonl.contains("\"decision_source\":\"cli\""),
         "{audit_jsonl}"
     );
+}
+
+#[test]
+fn journal_accept_force_overrides_a_stale_proposal_and_audits_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    seed_journal(tmp.path());
+    let mut p = pending_for(
+        "stale-1",
+        &format!("threads/{ACTIVE_THREAD}.md"),
+        thread_md(
+            ACTIVE_THREAD,
+            "IMAP timeout hardening",
+            "active",
+            "2026-11-29",
+            "Forced text.",
+        ),
+        SUMMARY_MD.into(),
+    );
+    // The proposal was computed against a page that is no longer there.
+    p.base_thread_hash = Some(text_hash("a different old page"));
+    p.base_summary_hash = summary_base(tmp.path());
+    write_pending(&journal_dir(tmp.path()), &p).unwrap();
+
+    let out = run(tmp.path(), &["journal", "accept", "krantz", "stale-1"]);
+    assert!(
+        !out.status.success(),
+        "default accept must refuse a stale base"
+    );
+    assert!(stderr(&out).contains("stale proposal"), "{}", stderr(&out));
+    assert!(
+        journal_dir(tmp.path())
+            .join("pending/stale-1.json")
+            .is_file()
+    );
+
+    let out = run(
+        tmp.path(),
+        &["journal", "accept", "krantz", "stale-1", "--force"],
+    );
+    assert_success(&out);
+    assert!(stdout(&out).contains("forced"), "{}", stdout(&out));
+    let thread = std::fs::read_to_string(
+        journal_dir(tmp.path()).join(format!("threads/{ACTIVE_THREAD}.md")),
+    )
+    .unwrap();
+    assert!(thread.contains("Forced text."), "{thread}");
+
+    let records = audit_records(tmp.path());
+    let update = records
+        .iter()
+        .find(|record| record["kind"] == "journal.update" && record["event"] == "accepted")
+        .expect("the forced update is audited");
+    assert_eq!(update["decision_source"], "cli");
+    assert_eq!(update["forced"], true);
+    assert_eq!(update["pending_id"], "stale-1");
 }
 
 #[test]
@@ -784,6 +855,7 @@ fn journal_accept_preserves_the_queued_provenance() {
     p.model = Some("queued-model".into());
     p.prompt_version = Some("2026-01-01".into());
     p.mail_id_hash = Some("0123456789abcdef".into());
+    p.base_summary_hash = summary_base(tmp.path());
     write_pending(&journal_dir(tmp.path()), &p).unwrap();
 
     let out = run(tmp.path(), &["journal", "accept", "krantz", "provenance-1"]);
@@ -951,7 +1023,12 @@ fn journal_accept_old_pending_without_provenance_omits_the_fields() {
         &serde_json::to_string_pretty(&old).unwrap(),
     );
 
-    let out = run(tmp.path(), &["journal", "accept", "krantz", "old-1"]);
+    // The legacy file has no base hashes, so the strict stale check asks for
+    // the explicit override. Parsing itself still works.
+    let out = run(
+        tmp.path(),
+        &["journal", "accept", "krantz", "old-1", "--force"],
+    );
     assert_success(&out);
 
     let records = audit_records(tmp.path());

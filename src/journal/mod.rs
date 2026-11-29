@@ -24,7 +24,7 @@ pub mod types;
 
 pub use audit::{DecisionSource, JournalAudit, JournalDetail, JournalEvent};
 pub use diff::unified_diff;
-pub use guard::{GuardFailure, GuardLimits, check_summary, check_thread};
+pub use guard::{GuardFailure, GuardLimits, GuardMode, check_summary, check_thread};
 pub use model::{JournalModel, JournalProposal, JournalRequest, LlmJournalModel, MailDigest};
 pub use pending::{PendingJournal, accept_pending, list_pending, read_pending, write_pending};
 pub use registry::{JournalRegistry, Project, ProjectSummary, classifier_projects, parse_project};

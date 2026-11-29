@@ -325,7 +325,8 @@ history_limit = 100                # snapshots kept per thread
 - **`SUMMARY.md`** is the model-written status page with `# <project>`,
   `## Status`, and `## Focus`.
 - **`INDEX.md`** is rebuilt from the thread files: open threads, deadlines,
-  recently closed threads, and links to the audit. Do not hand-edit it.
+  recently closed threads, and links to the audit. The `ATTACHMENTS.md` and
+  `LINKS.md` links arrive with the assets milestone. Do not hand-edit it.
 - **`AUDIT.md`** is the readable event log; the same events go to
   `audit.jsonl`.
 
@@ -333,7 +334,9 @@ The classifier labels each mail with a project and `project_confidence`. A
 mail is journaled only when the project exists, is enabled, and the confidence
 is at least `min_confidence`; one mail updates one thread (or opens one new
 thread). `dry_run = true` never calls the journal model and never touches the
-journal.
+journal. Forced fallbacks also skip the journal: a rejected `text/calendar`
+invite, a failed decryption, and nested S/MIME carry untrustworthy content and
+still take their normal review path.
 
 ### Review, history, and audit
 
@@ -350,6 +353,7 @@ krantz journal show krantz [thread]
 krantz journal pending [project]
 krantz journal diff krantz 2026-11-29-imap-timeouts-1
 krantz journal accept krantz 2026-11-29-imap-timeouts-1
+krantz journal accept krantz 2026-11-29-imap-timeouts-1 --force
 krantz journal reject krantz 2026-11-29-imap-timeouts-1
 krantz journal history krantz [thread]
 krantz journal undo krantz [thread]
@@ -357,13 +361,22 @@ krantz journal audit krantz
 krantz journal reindex [project]
 ```
 
-`accept` re-validates the stored proposal and never bypasses a guard; if the
-current page makes it invalid, Krantz reports the reason and leaves the queue
-in place. `reject` discards it. Review needs no LLM endpoint or network access.
+Default `accept` is strict: the thread and summary must hash to the pages the
+proposal was computed against, and the structure, size, id/path, and shrink
+guards all apply. A changed base is reported as `stale proposal`; a guard
+failure leaves the queue in place. `--force` is the explicit human override:
+it skips the shrink heuristic and accepts a stale base, but still enforces
+front matter, required headings, title/id, path safety, size, the enabled
+switch, and project ownership. A forced apply is snapshotted before writing
+and audited with `forced: true` and `decision_source = "cli"`. `reject`
+discards the proposal. Review needs no LLM endpoint or network access.
+
 `audit.jsonl`/`AUDIT.md` record accepted updates, guard trips, review
 decisions, undo/reindex, and errors with the model, prompt version, hashed
-mail id, content hashes, line counts, and guard verdict — never bodies,
-attachment contents, or URLs.
+mail id, content hashes, line counts, and guard verdict. The model's one-line
+`note` is also recorded and may quote a URL or a short excerpt from the mail;
+the logs never contain full bodies, attachment contents, or extracted-link
+lists.
 
 `krantz check` validates the journal root, every `PROJECT.md`, unique slugs,
 and every thread file. A broken registry is fatal at startup; one bad thread is
@@ -389,7 +402,7 @@ files, and audit.
 | `krantz check` | Verify config, folders, S/MIME tools and identity, journals, CalDAV, notifications, LLM |
 | `krantz journal list` / `show <project> [thread]` | Projects with open/pending counts; a project or thread page |
 | `krantz journal pending` / `diff <project> <id>` | Guard-tripped proposals and their diffs |
-| `krantz journal accept` / `reject <project> <id>` | Re-validate and apply, or discard, a queued proposal |
+| `krantz journal accept <project> <id> [--force]` / `reject <project> <id>` | Re-validate and apply (force skips shrink/stale), or discard, a queued proposal |
 | `krantz journal history` / `undo <project> [thread]` | Snapshots and restoring the latest one |
 | `krantz journal audit <project>` / `reindex [project]` | Tail `AUDIT.md`; rebuild generated indexes |
 | `krantz clean --older-than 30d` | Delete stale failed items |
@@ -436,10 +449,10 @@ within a second. The CLI never executes mail actions and never edits
   when `log_message_bodies = true`.
 - Queued items keep subject and sender for `review`, never the body.
 - A journal update sends the project metadata, `SUMMARY.md`, generated index,
-  candidate thread pages, and the mail to the journal model at the same
-  endpoint (the body is empty when `send_body = false`). The `PROJECT.md` notes
-  body never leaves the machine, and this milestone sends no attachments or
-  extracted links.
+  candidate thread metadata, the selected thread page, and the mail to the
+  journal model at the same endpoint (the body is empty when
+  `send_body = false`). The `PROJECT.md` notes body never leaves the machine,
+  and this milestone sends no attachments or extracted links.
 - API keys are read from the environment variable named by `llm.api_key_env`
   and sent only as a `Bearer` header. `check` never prints them. Command and
   notification-command children receive only
@@ -487,7 +500,7 @@ construction, the file queue, atomic state recovery, IMAP command construction,
 CalDAV XML/similarity, notification limits, command I/O, the daemon tick, the
 CLI, and an end-to-end poll → classify → queue → approve → act → audit loop.
 Real `openssl smime` sign/encrypt/decrypt round trips run when `openssl` is
-installed and skip with a note otherwise. 822 tests run by default; two are
+installed and skip with a note otherwise. 828 tests run by default; two are
 `#[ignore]`.
 
 Live tests are opt-in:

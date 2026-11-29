@@ -24,6 +24,25 @@ pub struct GuardLimits {
     pub shrink_guard_percent: u8,
 }
 
+/// How strictly a proposed page is checked.
+///
+/// `skip_shrink` is the explicit human override used by
+/// `krantz journal accept --force`: it disables only the shrink heuristic.
+/// Front matter, headings, title/id, path safety, and the size cap are always
+/// enforced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuardMode {
+    /// Skip the shrink heuristic (force override).
+    pub skip_shrink: bool,
+}
+
+impl GuardMode {
+    /// Normal automatic and default review mode.
+    pub const STRICT: Self = Self { skip_shrink: false };
+    /// Explicit human override: structure and size still apply.
+    pub const FORCE: Self = Self { skip_shrink: true };
+}
+
 /// Why a proposed journal file was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GuardFailure {
@@ -75,6 +94,7 @@ pub fn check_thread(
     previous: Option<&str>,
     expected_id: &str,
     limits: &GuardLimits,
+    mode: GuardMode,
 ) -> Result<ThreadMeta, GuardFailure> {
     if !is_safe_thread_id(expected_id) {
         return Err(GuardFailure::InvalidPath);
@@ -91,7 +111,9 @@ pub fn check_thread(
         return Err(GuardFailure::UnknownThread);
     }
 
-    check_shrink(previous, markdown, limits.shrink_guard_percent)?;
+    if !mode.skip_shrink {
+        check_shrink(previous, markdown, limits.shrink_guard_percent)?;
+    }
     Ok(meta)
 }
 
@@ -104,11 +126,15 @@ pub fn check_summary(
     previous: Option<&str>,
     project: &Project,
     limits: &GuardLimits,
+    mode: GuardMode,
 ) -> Result<(), GuardFailure> {
     if markdown.len() > limits.max_file_bytes {
         return Err(GuardFailure::TooLarge);
     }
     validate_summary_at(markdown, project).map_err(map_failure)?;
+    if mode.skip_shrink {
+        return Ok(());
+    }
     check_shrink(previous, markdown, limits.shrink_guard_percent)
 }
 
@@ -215,11 +241,11 @@ IMAP timeouts.
     }
 
     fn check(markdown: &str) -> Result<ThreadMeta, GuardFailure> {
-        check_thread(markdown, None, THREAD_ID, &limits())
+        check_thread(markdown, None, THREAD_ID, &limits(), GuardMode::STRICT)
     }
 
     fn check_summary(markdown: &str) -> Result<(), GuardFailure> {
-        super::check_summary(markdown, None, &project(), &limits())
+        super::check_summary(markdown, None, &project(), &limits(), GuardMode::STRICT)
     }
 
     fn without_line(markdown: &str, needle: &str) -> String {
@@ -292,7 +318,7 @@ IMAP timeouts.
         let mut limits = limits();
         limits.max_file_bytes = THREAD.len() - 1;
         assert_eq!(
-            check_thread(THREAD, None, THREAD_ID, &limits),
+            check_thread(THREAD, None, THREAD_ID, &limits, GuardMode::STRICT),
             Err(GuardFailure::TooLarge)
         );
     }
@@ -301,14 +327,20 @@ IMAP timeouts.
     fn the_size_limit_includes_the_boundary() {
         let mut limits = limits();
         limits.max_file_bytes = THREAD.len();
-        assert!(check_thread(THREAD, None, THREAD_ID, &limits).is_ok());
+        assert!(check_thread(THREAD, None, THREAD_ID, &limits, GuardMode::STRICT).is_ok());
     }
 
     #[test]
     fn a_shrink_worse_than_the_configured_percentage_is_refused() {
         let previous = previous_for_shrink(50);
         assert_eq!(
-            check_thread(THREAD, Some(&previous), THREAD_ID, &limits()),
+            check_thread(
+                THREAD,
+                Some(&previous),
+                THREAD_ID,
+                &limits(),
+                GuardMode::STRICT
+            ),
             Err(GuardFailure::Shrunk {
                 before: previous.len(),
                 after: THREAD.len(),
@@ -319,13 +351,106 @@ IMAP timeouts.
     #[test]
     fn a_shrink_within_the_configured_percentage_passes() {
         let previous = previous_for_shrink(20);
-        assert!(check_thread(THREAD, Some(&previous), THREAD_ID, &limits()).is_ok());
+        assert!(
+            check_thread(
+                THREAD,
+                Some(&previous),
+                THREAD_ID,
+                &limits(),
+                GuardMode::STRICT
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn a_shrink_of_exactly_the_configured_percentage_passes() {
         let previous = previous_for_shrink(40);
-        assert!(check_thread(THREAD, Some(&previous), THREAD_ID, &limits()).is_ok());
+        assert!(
+            check_thread(
+                THREAD,
+                Some(&previous),
+                THREAD_ID,
+                &limits(),
+                GuardMode::STRICT
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn force_skips_only_the_shrink_guard() {
+        let previous = previous_for_shrink(60);
+        assert!(matches!(
+            check_thread(
+                THREAD,
+                Some(&previous),
+                THREAD_ID,
+                &limits(),
+                GuardMode::STRICT
+            ),
+            Err(GuardFailure::Shrunk { .. })
+        ));
+        assert!(
+            check_thread(
+                THREAD,
+                Some(&previous),
+                THREAD_ID,
+                &limits(),
+                GuardMode::FORCE
+            )
+            .is_ok()
+        );
+
+        let broken = THREAD.replace("## Log", "## Diary");
+        assert_eq!(
+            check_thread(
+                &broken,
+                Some(&previous),
+                THREAD_ID,
+                &limits(),
+                GuardMode::FORCE
+            ),
+            Err(GuardFailure::MissingHeading("## Log"))
+        );
+        let mut too_small = limits();
+        too_small.max_file_bytes = THREAD.len() - 1;
+        assert_eq!(
+            check_thread(
+                THREAD,
+                Some(&previous),
+                THREAD_ID,
+                &too_small,
+                GuardMode::FORCE
+            ),
+            Err(GuardFailure::TooLarge)
+        );
+    }
+
+    #[test]
+    fn force_skips_the_summary_shrink_guard_but_not_headings() {
+        let previous = SUMMARY.repeat(2);
+        assert!(
+            super::check_summary(
+                SUMMARY,
+                Some(&previous),
+                &project(),
+                &limits(),
+                GuardMode::FORCE
+            )
+            .is_ok()
+        );
+        let broken = SUMMARY.replace("## Focus", "## Plans");
+        assert_eq!(
+            super::check_summary(
+                &broken,
+                Some(&previous),
+                &project(),
+                &limits(),
+                GuardMode::FORCE
+            ),
+            Err(GuardFailure::MissingHeading("## Focus"))
+        );
     }
 
     #[test]
@@ -333,16 +458,28 @@ IMAP timeouts.
         let previous = previous_for_shrink(90);
         // The same pair would trip the shrink guard when a previous file exists.
         assert!(matches!(
-            check_thread(THREAD, Some(&previous), THREAD_ID, &limits()),
+            check_thread(
+                THREAD,
+                Some(&previous),
+                THREAD_ID,
+                &limits(),
+                GuardMode::STRICT
+            ),
             Err(GuardFailure::Shrunk { .. })
         ));
-        assert!(check_thread(THREAD, None, THREAD_ID, &limits()).is_ok());
+        assert!(check_thread(THREAD, None, THREAD_ID, &limits(), GuardMode::STRICT).is_ok());
     }
 
     #[test]
     fn an_id_that_names_another_thread_is_unknown() {
         assert_eq!(
-            check_thread(THREAD, None, "2026-10-02-caldav-sync", &limits()),
+            check_thread(
+                THREAD,
+                None,
+                "2026-10-02-caldav-sync",
+                &limits(),
+                GuardMode::STRICT
+            ),
             Err(GuardFailure::UnknownThread)
         );
     }
@@ -361,7 +498,7 @@ IMAP timeouts.
             "a\tb",
         ] {
             assert_eq!(
-                check_thread(THREAD, None, id, &limits()),
+                check_thread(THREAD, None, id, &limits(), GuardMode::STRICT),
                 Err(GuardFailure::InvalidPath),
                 "id {id:?}"
             );
@@ -434,7 +571,7 @@ IMAP timeouts.
         let mut limits = limits();
         limits.max_file_bytes = SUMMARY.len() - 1;
         assert_eq!(
-            super::check_summary(SUMMARY, None, &project(), &limits),
+            super::check_summary(SUMMARY, None, &project(), &limits, GuardMode::STRICT),
             Err(GuardFailure::TooLarge)
         );
     }
@@ -443,24 +580,47 @@ IMAP timeouts.
     fn the_summary_shrink_guard_uses_the_configured_percentage() {
         let previous = SUMMARY.repeat(2);
         assert_eq!(
-            super::check_summary(SUMMARY, Some(&previous), &project(), &limits()),
+            super::check_summary(
+                SUMMARY,
+                Some(&previous),
+                &project(),
+                &limits(),
+                GuardMode::STRICT
+            ),
             Err(GuardFailure::Shrunk {
                 before: previous.len(),
                 after: SUMMARY.len(),
             })
         );
         let previous = format!("{SUMMARY}{}", "x".repeat(SUMMARY.len() / 10));
-        assert!(super::check_summary(SUMMARY, Some(&previous), &project(), &limits()).is_ok());
+        assert!(
+            super::check_summary(
+                SUMMARY,
+                Some(&previous),
+                &project(),
+                &limits(),
+                GuardMode::STRICT
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn a_first_summary_write_skips_the_shrink_guard() {
         let previous = format!("{SUMMARY}{}", "x".repeat(100_000));
         assert!(matches!(
-            super::check_summary(SUMMARY, Some(&previous), &project(), &limits()),
+            super::check_summary(
+                SUMMARY,
+                Some(&previous),
+                &project(),
+                &limits(),
+                GuardMode::STRICT
+            ),
             Err(GuardFailure::Shrunk { .. })
         ));
-        assert!(super::check_summary(SUMMARY, None, &project(), &limits()).is_ok());
+        assert!(
+            super::check_summary(SUMMARY, None, &project(), &limits(), GuardMode::STRICT).is_ok()
+        );
     }
 
     #[test]

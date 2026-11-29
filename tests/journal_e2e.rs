@@ -4,7 +4,7 @@
 //! real policy engine, the real journal registry/store/guard/audit — while the
 //! network edges (IMAP, the classifier, and the journal model) are fakes.
 //!
-//! The test proves four things a unit test cannot:
+//! The test proves five things a unit test cannot:
 //!
 //! 1. a project-labeled classification reaches the runtime's journal sink, and
 //!    a new thread plus `SUMMARY.md`, `INDEX.md`, and `AUDIT.md` appear;
@@ -12,17 +12,14 @@
 //!    candidate), the thread grows, and the summary changes;
 //! 3. a guard-tripped proposal is written to `pending/` and leaves every
 //!    journal file untouched;
-//! 4. accepting a queued proposal applies it through the audited review path.
-//!
-//! Point 4 needs one deliberate step. The design says `journal accept` never
-//! bypasses validation, so a proposal that shrank when it was queued would
-//! still be refused on accept. The test first asserts that refusal, then uses
-//! the documented `undo` to restore the page the proposal was valid against
-//! and accepts the same pending proposal. Nothing is forced.
+//! 4. default `accept` still refuses a shrinking proposal, while the explicit
+//!    `accept --force` override skips the shrink heuristic, preserves the
+//!    second mail's key fact, and is audited as forced;
+//! 5. even `--force` refuses a structurally invalid proposal.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 
 use krantz::audit::Audit;
@@ -188,6 +185,8 @@ impl JournalSink for PollJournal<'_> {
 
 const NOW: &str = "2026-11-29T12:00:00Z";
 const THREAD_ID: &str = "2026-11-29-imap-timeouts";
+/// The fact the condensation must not lose.
+const KEY_FACT: &str = "Alice needs the timeout fixture by 2026-12-03.";
 
 const PROJECT_MD: &str = r#"+++
 slug = "krantz"
@@ -293,8 +292,9 @@ fn new_thread_proposal() -> JournalProposal {
 }
 
 fn existing_thread_proposal() -> JournalProposal {
-    let mut log =
-        String::from("- 2026-11-29: opened from mail.\n- 2026-11-29: second message adds detail.");
+    let mut log = format!(
+        "- 2026-11-29: opened from mail.\n- 2026-11-29: second message adds detail.\n- 2026-11-29: {KEY_FACT}"
+    );
     for n in 0..40 {
         log.push_str(&format!("\n- 2026-11-29: follow-up {n} from Alice."));
     }
@@ -307,9 +307,25 @@ fn existing_thread_proposal() -> JournalProposal {
     }
 }
 
-/// A valid thread page that is far smaller than the second version, so the
-/// shrink guard queues it instead of replacing a page that lost content.
+/// A real condensation: valid, much smaller than the second version, but it
+/// keeps the second mail's key fact. The shrink guard queues it.
 fn shrunken_thread_proposal() -> JournalProposal {
+    JournalProposal {
+        thread: THREAD_ID.into(),
+        thread_title: None,
+        thread_markdown: thread(
+            "waiting",
+            &format!("Condensed page. {KEY_FACT}"),
+            &format!("- 2026-11-29: waiting; {KEY_FACT}"),
+        ),
+        // The summary is unchanged, so only the thread shrink guard trips.
+        summary_markdown: summary("Waiting on Alice for the timeout fixture."),
+        note: Some("condensed the page".into()),
+    }
+}
+
+/// A structurally invalid proposal: the required `## Log` heading is missing.
+fn structurally_invalid_proposal() -> JournalProposal {
     JournalProposal {
         thread: THREAD_ID.into(),
         thread_title: None,
@@ -317,10 +333,10 @@ fn shrunken_thread_proposal() -> JournalProposal {
             "waiting",
             "Waiting on Alice.",
             "- 2026-11-29: waiting for the fixture.",
-        ),
-        // The summary is unchanged, so only the thread shrink guard trips.
+        )
+        .replace("## Log", "## Diary"),
         summary_markdown: summary("Waiting on Alice for the timeout fixture."),
-        note: Some("condensed the page".into()),
+        note: Some("missing the required log section".into()),
     }
 }
 
@@ -579,13 +595,13 @@ fn mail_reaches_a_thread_summary_index_and_review_queue() {
     assert_eq!(trip["pending_id"], pending_id);
     assert!(trip["guard"].as_str().unwrap().contains("shrank"), "{trip}");
 
-    // --- 4) accept never forces; undo the page, then accept ------------
+    // --- 4) default accept refuses the shrink; --force applies it -------
     let error = service
-        .accept_pending(&project_dir, &pending_id, NOW)
-        .expect_err("an unchanged shrinking proposal must not be forced");
+        .accept_pending(&project_dir, &pending_id, NOW, false)
+        .expect_err("default accept must refuse a shrinking proposal");
     assert!(
         format!("{error:#}").contains("shrank"),
-        "accept must report the guard: {error:#}"
+        "default accept must report the shrink guard: {error:#}"
     );
     assert!(pending_json.is_file(), "a refused accept keeps the queue");
     assert_eq!(
@@ -594,18 +610,9 @@ fn mail_reaches_a_thread_summary_index_and_review_queue() {
         "a refused accept writes nothing"
     );
 
-    // The reviewer restores the page the proposal was computed before; the
-    // shrink guard is relative to the current page, so the same proposal now
-    // validates. This is the documented `krantz journal undo` operation.
-    let rel = PathBuf::from("threads").join(format!("{THREAD_ID}.md"));
-    JournalStore::new(root.clone())
-        .undo("krantz", &rel)
-        .expect("undo restores the first thread version");
-    assert_eq!(std::fs::read_to_string(&thread_file).unwrap(), first_thread);
-
     let outcome = service
-        .accept_pending(&project_dir, &pending_id, NOW)
-        .expect("the restored page makes the proposal valid");
+        .accept_pending(&project_dir, &pending_id, NOW, true)
+        .expect("--force applies the reviewed condensation");
     assert_eq!(
         outcome,
         UpdateOutcome::Applied {
@@ -613,11 +620,14 @@ fn mail_reaches_a_thread_summary_index_and_review_queue() {
             new_thread: false,
         }
     );
+    let condensed = std::fs::read_to_string(&thread_file).unwrap();
     assert!(
-        std::fs::read_to_string(&thread_file)
-            .unwrap()
-            .contains("Waiting on Alice."),
-        "accept applies the queued proposal"
+        condensed.contains(KEY_FACT),
+        "the key fact survives: {condensed}"
+    );
+    assert!(
+        condensed.len() < second_thread.len(),
+        "the forced proposal is still the reviewed condensation"
     );
     assert!(!pending_json.exists(), "accept removes the pending JSON");
     assert!(!pending_diff.exists(), "accept removes the pending diff");
@@ -629,15 +639,62 @@ fn mail_reaches_a_thread_summary_index_and_review_queue() {
     let records = audit_records(&audit_path);
     let applied = last_of(&records, "journal.update", "accepted");
     assert_eq!(applied["decision_source"], "cli");
+    assert_eq!(applied["forced"], true);
     assert_eq!(applied["pending_id"], pending_id);
     assert_eq!(applied["thread"], THREAD_ID);
     let review = last_of(&records, "journal.review", "accept");
     assert_eq!(review["decision_source"], "cli");
+    assert_eq!(review["forced"], true);
     assert_eq!(review["pending_id"], pending_id);
     let audit_md = std::fs::read_to_string(project_dir.join("AUDIT.md")).unwrap();
     assert!(audit_md.contains("update accepted"), "{audit_md}");
     assert!(audit_md.contains("guard tripped"), "{audit_md}");
     assert!(audit_md.contains("review accepted"), "{audit_md}");
+    assert!(audit_md.contains("forced"), "{audit_md}");
+
+    // --- 5) --force still refuses a structurally invalid proposal ------
+    let condensed_before = std::fs::read_to_string(&thread_file).unwrap();
+    mail.add(
+        4,
+        "<imap-timeouts-4@example.org>",
+        "Re: IMAP timeouts",
+        "Please add the missing log.",
+    );
+    proposals
+        .borrow_mut()
+        .push_back(structurally_invalid_proposal());
+    let outcomes = poll_once(
+        &mut mail,
+        &mut classifier,
+        &mut state,
+        &cfg,
+        &cats,
+        &mut service,
+    );
+    let invalid_id = match outcomes.as_slice() {
+        [UpdateOutcome::Queued { id, reason }] => {
+            assert!(reason.contains("## Log"), "{reason}");
+            id.clone()
+        }
+        other => panic!("the invalid proposal must be queued, got {other:?}"),
+    };
+    let invalid_json = project_dir
+        .join("pending")
+        .join(format!("{invalid_id}.json"));
+
+    let error = service
+        .accept_pending(&project_dir, &invalid_id, NOW, true)
+        .expect_err("--force must not bypass structure");
+    assert!(
+        format!("{error:#}").contains("## Log"),
+        "the structural guard still applies: {error:#}"
+    );
+    assert!(invalid_json.is_file(), "the invalid proposal stays queued");
+    assert_eq!(
+        std::fs::read_to_string(&thread_file).unwrap(),
+        condensed_before,
+        "--force must not write an invalid page"
+    );
 }
 
 /// The shipped example project is discoverable and parses with the real

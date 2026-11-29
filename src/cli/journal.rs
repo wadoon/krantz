@@ -49,7 +49,7 @@ pub fn journal(paths: &Paths, cmd: JournalCmd) -> Result<()> {
         JournalCmd::Show { project, thread } => show(&ctx, &project, thread.as_deref()),
         JournalCmd::Pending { project } => pending(&ctx, project.as_deref()),
         JournalCmd::Diff { project, id } => diff(&ctx, &project, &id),
-        JournalCmd::Accept { project, id } => accept(paths, &ctx, &project, &id),
+        JournalCmd::Accept { project, id, force } => accept(paths, &ctx, &project, &id, force),
         JournalCmd::Reject { project, id } => reject(paths, &ctx, &project, &id),
         JournalCmd::History { project, thread } => history(&ctx, &project, thread.as_deref()),
         JournalCmd::Undo { project, thread } => undo(paths, &ctx, &project, thread.as_deref()),
@@ -218,16 +218,17 @@ fn diff(ctx: &JournalCtx, slug: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// `journal accept <project> <id>`: re-validate and apply a proposal through
-/// the audited service path.
-fn accept(paths: &Paths, ctx: &JournalCtx, slug: &str, id: &str) -> Result<()> {
+/// `journal accept <project> <id> [--force]`: re-validate and apply a
+/// proposal through the audited service path.
+fn accept(paths: &Paths, ctx: &JournalCtx, slug: &str, id: &str, force: bool) -> Result<()> {
     let project = ctx.project(slug)?;
     let mut service = ctx.service(paths)?;
     let now = now_rfc3339();
-    match service.accept_pending(&project.dir, id, &now)? {
+    match service.accept_pending(&project.dir, id, &now, force)? {
         UpdateOutcome::Applied { thread, new_thread } => {
             let kind = if new_thread { "new" } else { "existing" };
-            println!("accepted {id}: {kind} thread {thread}");
+            let forced = if force { " (forced)" } else { "" };
+            println!("accepted {id}: {kind} thread {thread}{forced}");
             Ok(())
         }
         UpdateOutcome::Queued { reason, .. } => {

@@ -27,7 +27,7 @@ use sha2::Digest;
 use crate::audit::{Audit, message_id_hash};
 use crate::config::JournalConfig;
 use crate::journal::audit::{DecisionSource, JournalAudit, JournalDetail, JournalEvent};
-use crate::journal::guard::{GuardFailure, GuardLimits, check_summary, check_thread};
+use crate::journal::guard::{GuardFailure, GuardLimits, GuardMode, check_summary, check_thread};
 use crate::journal::model::{
     JOURNAL_PROMPT_VERSION, JournalModel, JournalProposal, JournalRequest, MailDigest,
 };
@@ -87,6 +87,9 @@ struct Proposal<'a> {
     mail_id_hash: Option<&'a str>,
     /// Pending proposal resolved by this update, when it came from review.
     pending_id: Option<&'a str>,
+    /// True when a human explicitly forced a review past the shrink/stale
+    /// checks.
+    forced: bool,
 }
 
 /// Result of the shared validate-snapshot-write transaction.
@@ -271,6 +274,7 @@ impl JournalService {
                     &id,
                     &proposal.thread_markdown,
                     &proposal.summary_markdown,
+                    &summary,
                     GuardFailure::UnknownThread,
                     proposal.note.as_deref(),
                 );
@@ -293,6 +297,7 @@ impl JournalService {
                 source: DecisionSource::Auto,
                 mail_id_hash: Some(&mail_id_hash),
                 pending_id: None,
+                forced: false,
             },
         ) {
             ApplyOutcome::Applied { new_thread } => Ok(UpdateOutcome::Applied {
@@ -307,6 +312,7 @@ impl JournalService {
                 &thread_id,
                 &thread_markdown,
                 &proposal.summary_markdown,
+                &summary,
                 failure,
                 proposal.note.as_deref(),
             ),
@@ -318,10 +324,18 @@ impl JournalService {
     /// apply it through the same transaction as [`update`](Self::update),
     /// audit the review, and remove the pending JSON and diff.
     ///
-    /// A proposal that no longer validates leaves the pending files intact
-    /// and is reported as an error; it is never forced. An I/O failure during
-    /// the shared transaction is audited and returned as
-    /// [`UpdateOutcome::Failed`], again leaving the pending files in place.
+    /// Default review (`force = false`) is strict: the thread and summary must
+    /// still hash to the values stored when the proposal was queued, and the
+    /// shrink heuristic still applies. A changed base is a
+    /// `stale proposal` error; a structural, size, or shrink failure leaves
+    /// the pending files intact.
+    ///
+    /// `force = true` is the explicit human override used by
+    /// `krantz journal accept --force`: it skips the shrink heuristic and
+    /// allows a stale base, but front matter, required headings, title/id,
+    /// path safety, size, the enabled switch, and project ownership are still
+    /// enforced. The override is audited (`forced: true`, decision source
+    /// `cli`) and the current files are snapshotted before the write.
     ///
     /// A disabled journal or project is refused: accepting is a manual write
     /// and must not bypass the same enable switch as the automatic path.
@@ -335,6 +349,7 @@ impl JournalService {
         project_dir: &Path,
         id: &str,
         now: &str,
+        force: bool,
     ) -> Result<UpdateOutcome> {
         let pending = read_pending(project_dir, id)?;
         let project = self.project_for_pending_dir(&pending.project, project_dir)?;
@@ -385,6 +400,27 @@ impl JournalService {
             );
         }
 
+        // A proposal is stale when the page it was computed against changed
+        // after queue time. Nothing is applied until a human either re-runs
+        // the update or explicitly forces it.
+        let current_thread_hash = threads
+            .iter()
+            .find(|thread| thread.id == thread_id)
+            .map(|thread| content_hash(&thread.markdown));
+        let current_summary_hash = project
+            .dir
+            .join(SUMMARY)
+            .exists()
+            .then(|| content_hash(&summary));
+        if !force
+            && (current_thread_hash != pending.base_thread_hash
+                || current_summary_hash != pending.base_summary_hash)
+        {
+            bail!(
+                "pending proposal {id:?} is a stale proposal: the thread or summary changed since it was queued; re-run the update or pass --force to apply it anyway"
+            );
+        }
+
         match self.apply_proposal(
             &project,
             now,
@@ -400,12 +436,14 @@ impl JournalService {
                 source: DecisionSource::Cli,
                 mail_id_hash: pending.mail_id_hash.as_deref(),
                 pending_id: Some(&pending.id),
+                forced: force,
             },
         ) {
             ApplyOutcome::Applied { new_thread } => {
                 let detail = JournalDetail {
                     decision_source: Some(DecisionSource::Cli),
                     pending_id: Some(pending.id.clone()),
+                    forced: force,
                     path: Some(pending.thread_path.clone()),
                     ..JournalDetail::default()
                 };
@@ -432,9 +470,16 @@ impl JournalService {
                     new_thread,
                 })
             }
-            ApplyOutcome::Refused { failure } => Err(anyhow!(
-                "pending proposal {id:?} no longer validates: {failure}; it was left in place"
-            )),
+            ApplyOutcome::Refused { failure } => {
+                let hint = if force {
+                    "even with --force"
+                } else {
+                    "without --force"
+                };
+                Err(anyhow!(
+                    "pending proposal {id:?} no longer validates {hint}: {failure}; it was left in place"
+                ))
+            }
             ApplyOutcome::Failed => Ok(UpdateOutcome::Failed),
         }
     }
@@ -518,11 +563,17 @@ impl JournalService {
         let had_summary = project.dir.join(SUMMARY).exists();
         let previous_summary = had_summary.then_some(proposal.current_summary);
 
+        let mode = if proposal.forced {
+            GuardMode::FORCE
+        } else {
+            GuardMode::STRICT
+        };
         if let Err(failure) = check_thread(
             proposal.thread_markdown,
             previous_thread,
             proposal.thread_id,
             &self.limits,
+            mode,
         ) {
             return ApplyOutcome::Refused { failure };
         }
@@ -531,6 +582,7 @@ impl JournalService {
             previous_summary,
             project,
             &self.limits,
+            mode,
         ) {
             return ApplyOutcome::Refused { failure };
         }
@@ -646,6 +698,7 @@ impl JournalService {
             guard: Some(GUARD_PASSED.to_owned()),
             decision_source: Some(proposal.source),
             pending_id: proposal.pending_id.map(str::to_owned),
+            forced: proposal.forced,
             ..JournalDetail::default()
         };
         if let Err(err) = self.log(
@@ -729,6 +782,7 @@ impl JournalService {
         thread_id: &str,
         thread_markdown: &str,
         summary_markdown: &str,
+        current_summary: &str,
         failure: GuardFailure,
         note: Option<&str>,
     ) -> Result<UpdateOutcome> {
@@ -737,6 +791,14 @@ impl JournalService {
             .iter()
             .find(|thread| thread.id == thread_id)
             .map(|thread| thread.markdown.as_str());
+        // The hashes pin the page the proposal was computed against. Accept
+        // compares them and refuses a stale base unless forced.
+        let base_thread_hash = previous.map(content_hash);
+        let base_summary_hash = project
+            .dir
+            .join(SUMMARY)
+            .exists()
+            .then(|| content_hash(current_summary));
         let pending = PendingJournal {
             id: id.clone(),
             project: project.slug.clone(),
@@ -750,6 +812,8 @@ impl JournalService {
             model: Some(self.model.model_name().to_owned()),
             prompt_version: Some(JOURNAL_PROMPT_VERSION.to_owned()),
             mail_id_hash: Some(mail_id_hash.to_owned()),
+            base_thread_hash,
+            base_summary_hash,
         };
         if let Err(err) = write_pending(&project.dir, &pending) {
             return self.fail(
@@ -1295,6 +1359,17 @@ mod tests {
         fx.records().pop().expect("an audit record")
     }
 
+    /// Pin a pending proposal to the pages it was queued against.
+    fn with_base(
+        mut pending: PendingJournal,
+        thread: Option<&str>,
+        summary: Option<&str>,
+    ) -> PendingJournal {
+        pending.base_thread_hash = thread.map(content_hash);
+        pending.base_summary_hash = summary.map(content_hash);
+        pending
+    }
+
     fn pending_proposal(
         id: &str,
         thread_path: &str,
@@ -1314,6 +1389,8 @@ mod tests {
             model: Some("fake-model".into()),
             prompt_version: Some(JOURNAL_PROMPT_VERSION.into()),
             mail_id_hash: Some("fixture-hash".into()),
+            base_thread_hash: None,
+            base_summary_hash: None,
         }
     }
 
@@ -1472,6 +1549,16 @@ mod tests {
         assert_eq!(
             pending.mail_id_hash.as_deref(),
             Some(message_id_hash("work", "<imap-timeouts@example.org>").as_str())
+        );
+        assert_eq!(
+            pending.base_thread_hash,
+            Some(content_hash(&old_thread)),
+            "the queued proposal pins the thread it was computed against"
+        );
+        assert_eq!(
+            pending.base_summary_hash,
+            Some(content_hash(&old_summary)),
+            "the queued proposal pins the summary it was computed against"
         );
 
         let diff_path = format!("pending/{id}.diff");
@@ -1873,17 +1960,21 @@ mod tests {
         fx.put(&format!("threads/{EXISTING}.md"), &old_thread);
         fx.put("SUMMARY.md", &old_summary);
         let new_thread = thread_markdown(EXISTING, "CalDAV sync", "Old text.\n\nNew detail.");
-        let pending = pending_proposal(
-            "review-1",
-            &format!("threads/{EXISTING}.md"),
-            new_thread.clone(),
-            summary_markdown("After."),
+        let pending = with_base(
+            pending_proposal(
+                "review-1",
+                &format!("threads/{EXISTING}.md"),
+                new_thread.clone(),
+                summary_markdown("After."),
+            ),
+            Some(&old_thread),
+            Some(&old_summary),
         );
         write_pending(&fx.dir, &pending).unwrap();
         let mut service = fx.service(Box::new(FakeModel::err("must not be called")));
 
         let outcome =
-            crate::journal::pending::accept_pending(&mut service, &fx.dir, "review-1", NOW)
+            crate::journal::pending::accept_pending(&mut service, &fx.dir, "review-1", NOW, false)
                 .unwrap();
 
         assert_eq!(
@@ -1925,6 +2016,130 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_pending_requires_force_and_audits_the_override() {
+        let fx = Fixture::new();
+        let queued_against = thread_markdown(EXISTING, "CalDAV sync", "Old text.");
+        let current = thread_markdown(EXISTING, "CalDAV sync", "Changed after queueing.");
+        let summary = summary_markdown("Before.");
+        fx.put(&format!("threads/{EXISTING}.md"), &queued_against);
+        fx.put("SUMMARY.md", &summary);
+        let proposed = thread_markdown(EXISTING, "CalDAV sync", "Old text.\n\nReviewed.");
+        let pending = with_base(
+            pending_proposal(
+                "review-1",
+                &format!("threads/{EXISTING}.md"),
+                proposed.clone(),
+                summary.clone(),
+            ),
+            Some(&queued_against),
+            Some(&summary),
+        );
+        write_pending(&fx.dir, &pending).unwrap();
+        // The page changed after the proposal was queued.
+        fx.put(&format!("threads/{EXISTING}.md"), &current);
+        let mut service = fx.service(Box::new(FakeModel::err("must not be called")));
+
+        let error = service
+            .accept_pending(&fx.dir, "review-1", NOW, false)
+            .expect_err("a stale proposal must not apply by default");
+        assert!(error.to_string().contains("stale proposal"), "{error}");
+        assert!(fx.exists("pending/review-1.json"));
+        assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), current);
+        assert!(fx.records().is_empty(), "a stale refusal writes no audit");
+
+        let outcome = service
+            .accept_pending(&fx.dir, "review-1", NOW, true)
+            .unwrap();
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Applied {
+                thread: EXISTING.into(),
+                new_thread: false,
+            }
+        );
+        assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), proposed);
+        assert_eq!(fx.snapshots(&format!("threads/{EXISTING}.md")).len(), 1);
+        let records = fx.records();
+        let update = records
+            .iter()
+            .find(|record| record["kind"] == "journal.update")
+            .expect("the forced update is audited");
+        assert_eq!(update["event"], "accepted");
+        assert_eq!(update["decision_source"], "cli");
+        assert_eq!(update["forced"], true);
+        let review = records.last().unwrap();
+        assert_eq!(review["kind"], "journal.review");
+        assert_eq!(review["forced"], true);
+        assert!(fx.read("AUDIT.md").contains("forced"));
+    }
+
+    #[test]
+    fn force_skips_only_the_shrink_guard_not_structure() {
+        let fx = Fixture::new();
+        let padded = thread_markdown(
+            EXISTING,
+            "CalDAV sync",
+            &format!("Old text. {}", "x".repeat(8_000)),
+        );
+        let summary = summary_markdown("Before.");
+        fx.put(&format!("threads/{EXISTING}.md"), &padded);
+        fx.put("SUMMARY.md", &summary);
+        let short = thread_markdown(EXISTING, "CalDAV sync", "Short.");
+        let broken = short.replace("## Log", "## Diary");
+        let pending = with_base(
+            pending_proposal(
+                "review-1",
+                &format!("threads/{EXISTING}.md"),
+                short.clone(),
+                summary.clone(),
+            ),
+            Some(&padded),
+            Some(&summary),
+        );
+        write_pending(&fx.dir, &pending).unwrap();
+        let mut service = fx.service(Box::new(FakeModel::err("must not be called")));
+
+        let error = service
+            .accept_pending(&fx.dir, "review-1", NOW, false)
+            .expect_err("default review still applies the shrink guard");
+        assert!(error.to_string().contains("shrank"), "{error}");
+        assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), padded);
+
+        // Structure still has veto power even when the shrink guard is off.
+        let mut invalid = pending.clone();
+        invalid.thread_markdown = broken;
+        fs::write(
+            fx.dir.join("pending/review-1.json"),
+            serde_json::to_vec_pretty(&invalid).unwrap(),
+        )
+        .unwrap();
+        let error = service
+            .accept_pending(&fx.dir, "review-1", NOW, true)
+            .expect_err("--force must not bypass required headings");
+        assert!(error.to_string().contains("## Log"), "{error}");
+        assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), padded);
+        assert!(fx.exists("pending/review-1.json"));
+
+        // Restore the valid condensation and force it through.
+        fs::write(
+            fx.dir.join("pending/review-1.json"),
+            serde_json::to_vec_pretty(&pending).unwrap(),
+        )
+        .unwrap();
+        let outcome = service
+            .accept_pending(&fx.dir, "review-1", NOW, true)
+            .unwrap();
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Applied {
+                thread: EXISTING.into(),
+                new_thread: false,
+            }
+        );
+        assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), short);
+    }
+
+    #[test]
     fn accepting_an_invalid_pending_proposal_leaves_it_untouched() {
         let fx = Fixture::new();
         let old_thread = thread_markdown(EXISTING, "CalDAV sync", "Old text.");
@@ -1933,17 +2148,22 @@ mod tests {
         fx.put("SUMMARY.md", &old_summary);
         let broken =
             thread_markdown(EXISTING, "CalDAV sync", "New text.").replace("## Log", "## Diary");
-        let pending = pending_proposal(
-            "review-1",
-            &format!("threads/{EXISTING}.md"),
-            broken,
-            summary_markdown("After."),
+        let pending = with_base(
+            pending_proposal(
+                "review-1",
+                &format!("threads/{EXISTING}.md"),
+                broken,
+                summary_markdown("After."),
+            ),
+            Some(&old_thread),
+            Some(&old_summary),
         );
         write_pending(&fx.dir, &pending).unwrap();
         let mut service = fx.service(Box::new(FakeModel::err("must not be called")));
 
-        let error = crate::journal::pending::accept_pending(&mut service, &fx.dir, "review-1", NOW)
-            .expect_err("an invalid proposal must not be forced");
+        let error =
+            crate::journal::pending::accept_pending(&mut service, &fx.dir, "review-1", NOW, false)
+                .expect_err("an invalid proposal must not be forced");
 
         assert!(error.to_string().contains("## Log"), "{error}");
         assert!(fx.exists("pending/review-1.json"));
@@ -1971,7 +2191,7 @@ mod tests {
         let mut service = fx.service(Box::new(FakeModel::err("must not be called")));
 
         let outcome =
-            crate::journal::pending::accept_pending(&mut service, &fx.dir, "review-1", NOW)
+            crate::journal::pending::accept_pending(&mut service, &fx.dir, "review-1", NOW, false)
                 .unwrap();
 
         assert_eq!(
@@ -1999,11 +2219,15 @@ mod tests {
         fx.put(&format!("threads/{EXISTING}.md"), &old_thread);
         fx.put("SUMMARY.md", &old_summary);
         let new_thread = thread_markdown(EXISTING, "CalDAV sync", "Old text.\n\nNew detail.");
-        let pending = pending_proposal(
-            "review-1",
-            &format!("threads/{EXISTING}.md"),
-            new_thread.clone(),
-            summary_markdown("After."),
+        let pending = with_base(
+            pending_proposal(
+                "review-1",
+                &format!("threads/{EXISTING}.md"),
+                new_thread.clone(),
+                summary_markdown("After."),
+            ),
+            Some(&old_thread),
+            Some(&old_summary),
         );
         write_pending(&fx.dir, &pending).unwrap();
         // A directory where the diff file was makes its removal fail, even
@@ -2012,7 +2236,9 @@ mod tests {
         fs::create_dir(fx.dir.join("pending/review-1.diff")).unwrap();
         let mut service = fx.service(Box::new(FakeModel::err("must not be called")));
 
-        let outcome = service.accept_pending(&fx.dir, "review-1", NOW).unwrap();
+        let outcome = service
+            .accept_pending(&fx.dir, "review-1", NOW, false)
+            .unwrap();
 
         assert_eq!(
             outcome,
@@ -2054,7 +2280,7 @@ mod tests {
         let mut service = fx.service(Box::new(FakeModel::err("must not be called")));
 
         let error = service
-            .accept_pending(&fx.dir, "review-1", NOW)
+            .accept_pending(&fx.dir, "review-1", NOW, false)
             .expect_err("a disabled project must not accept");
         assert!(error.to_string().contains("disabled"), "{error}");
         assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), old_thread);
@@ -2087,7 +2313,7 @@ mod tests {
         let mut service = fx.service_with_cfg(Box::new(FakeModel::err("must not be called")), cfg);
 
         let error = service
-            .accept_pending(&fx.dir, "review-1", NOW)
+            .accept_pending(&fx.dir, "review-1", NOW, false)
             .expect_err("a disabled journal must not accept");
         assert!(error.to_string().contains("disabled"), "{error}");
         assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), old_thread);
@@ -2156,7 +2382,9 @@ mod tests {
         let mut service = fx.service(Box::new(FakeModel::err("must not be called")));
 
         assert!(
-            service.accept_pending(&fx.dir, "review-1", NOW).is_err(),
+            service
+                .accept_pending(&fx.dir, "review-1", NOW, false)
+                .is_err(),
             "a pending proposal must not apply to a different project directory"
         );
         assert!(

@@ -99,6 +99,9 @@ pub enum JournalCmd {
         project: String,
         /// Pending proposal id
         id: String,
+        /// Skip the shrink guard and accept a stale base (explicit override)
+        #[arg(long)]
+        force: bool,
     },
     /// Discard a pending proposal without writing the journal
     Reject {

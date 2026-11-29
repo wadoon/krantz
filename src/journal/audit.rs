@@ -132,6 +132,8 @@ pub struct JournalDetail {
     pub decision_source: Option<DecisionSource>,
     /// Id of the pending proposal a review resolved.
     pub pending_id: Option<String>,
+    /// True when a human explicitly overrode the shrink/stale checks.
+    pub forced: bool,
     /// Relative path an undo restored.
     pub path: Option<String>,
     /// Snapshot an undo restored from.
@@ -262,6 +264,9 @@ impl JournalAudit<'_> {
                 fields.insert(key.into(), serde_json::json!(one_line(value)));
             }
         }
+        if detail.forced {
+            fields.insert("forced".into(), serde_json::json!(true));
+        }
         if let Some(source) = detail.decision_source {
             fields.insert("decision_source".into(), serde_json::json!(source.as_str()));
         }
@@ -300,6 +305,9 @@ impl JournalAudit<'_> {
             && event == JournalEvent::GuardTripped
         {
             line.push_str(&format!(" — guard {}", inline_code(guard)));
+        }
+        if detail.forced {
+            line.push_str(" — forced");
         }
         if !note.is_empty() {
             line.push_str(&format!(" — \"{note}\""));
