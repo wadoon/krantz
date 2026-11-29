@@ -129,3 +129,25 @@ fn classify_accepts_eml_and_reports_a_missing_config() {
         "the CLI must accept --eml: {stderr}"
     );
 }
+
+#[test]
+fn setup_without_a_tty_fails_and_points_at_init() {
+    let tmp = tempfile::tempdir().unwrap();
+    for args in [&["setup"][..], &["setup", "--force"][..]] {
+        let out = run(tmp.path(), args);
+        assert!(!out.status.success(), "setup must refuse without a TTY");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("krantz init"),
+            "the refusal must point at the non-interactive alternative: {stderr}"
+        );
+        assert!(
+            stderr.contains("terminal"),
+            "the refusal must say a terminal is required: {stderr}"
+        );
+        assert!(
+            !tmp.path().join("config/krantz/config.toml").exists(),
+            "a refused setup must not write a config"
+        );
+    }
+}

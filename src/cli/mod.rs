@@ -6,6 +6,7 @@ mod inspect;
 mod journal;
 mod mutate;
 mod setup;
+mod setup_wizard;
 
 use std::path::PathBuf;
 
@@ -17,6 +18,7 @@ pub use inspect::{review, status, why};
 pub use journal::journal;
 pub use mutate::{approve, clean, pause, reject, resume, undo};
 pub use setup::init;
+pub use setup_wizard::{Prompter, TerminalPrompter, setup};
 
 use anyhow::{Result, bail};
 use chrono::{SecondsFormat, Utc};
@@ -57,6 +59,12 @@ pub enum Cmd {
     Clean(CleanArgs),
     /// Write starter config and category files
     Init(InitArgs),
+    /// Interactively build a config and verify every connection
+    Setup {
+        /// Replace an existing config instead of offering a backup
+        #[arg(long)]
+        force: bool,
+    },
     /// Inspect and review project journals
     Journal(JournalArgs),
 }
@@ -250,4 +258,24 @@ pub(crate) fn validate_id(id: &str) -> Result<()> {
 /// The current UTC time as RFC 3339 (whole seconds).
 pub(crate) fn now_rfc3339() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_setup_and_its_force_flag() {
+        let cli = Cli::try_parse_from(["krantz", "setup"]).unwrap();
+        assert!(
+            matches!(cli.cmd, Cmd::Setup { force: false }),
+            "plain `setup` must set force = false"
+        );
+
+        let cli = Cli::try_parse_from(["krantz", "setup", "--force"]).unwrap();
+        assert!(
+            matches!(cli.cmd, Cmd::Setup { force: true }),
+            "`setup --force` must set force = true"
+        );
+    }
 }

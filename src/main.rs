@@ -3,7 +3,7 @@
 use anyhow::Result;
 use clap::Parser;
 use krantz::cli::{
-    Cli, Cmd, approve, check, classify, clean, init, journal, pause, reject, resume, review,
+    Cli, Cmd, approve, check, classify, clean, init, journal, pause, reject, resume, review, setup,
     status, undo, why,
 };
 
@@ -21,6 +21,7 @@ fn dispatch(cmd: Cmd) -> Result<()> {
     let paths = krantz::paths::Paths::from_env()?;
     match cmd {
         Cmd::Init(args) => init(&paths, args.force, args.journal),
+        Cmd::Setup { force } => setup(&paths, force),
         Cmd::Run => krantz::daemon::run(paths),
         Cmd::Status => status(&paths),
         Cmd::Pause => pause(&paths),
