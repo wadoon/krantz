@@ -198,7 +198,8 @@ fn html_text(bytes: &[u8]) -> Result<String> {
     html2text::from_read(bytes, HTML_WIDTH).map_err(|err| anyhow!("HTML conversion failed: {err}"))
 }
 
-fn cap_chars(mut text: String, max: usize) -> String {
+/// Truncate `text` to at most `max` characters on a UTF-8 boundary.
+pub(crate) fn cap_chars(mut text: String, max: usize) -> String {
     let end = text
         .char_indices()
         .nth(max)

@@ -12,7 +12,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 
 use crate::bounded;
+use crate::child;
 use crate::config::JournalConfig;
+
+use super::text::cap_chars;
 
 /// Hard wall-clock limit for one `pdftotext` run.
 const PDF_TIMEOUT: Duration = Duration::from_secs(30);
@@ -42,6 +45,7 @@ fn pdf_text_bounded(
     let mut cmd = Command::new(tool);
     // `-` is stdin, the second `-` is stdout: no temp path and no shell.
     cmd.args(["-", "-"]);
+    child::remove_sensitive_env(&mut cmd);
 
     let out = bounded::run(&mut cmd, bytes, timeout, stdout_cap)
         .with_context(|| format!("extracting PDF text with {tool}"))?;
@@ -63,24 +67,13 @@ fn pdf_text_bounded(
     ))
 }
 
-/// Truncate `text` to at most `max` characters on a UTF-8 boundary.
-fn cap_chars(mut text: String, max: usize) -> String {
-    let end = text
-        .char_indices()
-        .nth(max)
-        .map_or(text.len(), |(index, _)| index);
-    text.truncate(end);
-    text
-}
-
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
 
     /// Write an executable fake `pdftotext` whose body runs under `/bin/sh`.
-    #[cfg(unix)]
     fn script(dir: &Path, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
 
@@ -91,7 +84,6 @@ mod tests {
         path
     }
 
-    #[cfg(unix)]
     fn cfg_for(tool: &Path, max_extract_chars: usize) -> JournalConfig {
         JournalConfig {
             pdftotext: tool.display().to_string(),
@@ -103,7 +95,6 @@ mod tests {
     /// Retry only `ETXTBSY`. Tests run in parallel: another thread can fork
     /// while this script's write fd is still open, so the first `exec` may see
     /// the script as busy until that unrelated child execs and closes it.
-    #[cfg(unix)]
     fn retry_busy<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
         for _ in 0..10 {
             match attempt() {
@@ -116,7 +107,6 @@ mod tests {
         attempt()
     }
 
-    #[cfg(unix)]
     #[test]
     fn reads_stdin_and_writes_stdout_with_dash_arguments() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -137,7 +127,6 @@ cat"#,
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn non_zero_exit_names_the_tool_and_hides_output() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -163,7 +152,6 @@ exit 7"#,
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn timeout_names_the_tool_and_hides_content() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -192,7 +180,6 @@ exit 7"#,
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn missing_tool_names_the_configured_path() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -208,7 +195,6 @@ exit 7"#,
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn stdout_is_capped_at_eight_mib() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -220,7 +206,6 @@ exit 7"#,
         assert!(got.chars().all(|c| c == 'a' || c == '\n'));
     }
 
-    #[cfg(unix)]
     #[test]
     fn extracted_text_is_capped_on_char_boundaries() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -236,7 +221,25 @@ exit 7"#,
         );
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn sensitive_environment_is_not_inherited() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tool = script(
+            dir.path(),
+            r#"if [ -n "${KRANTZ_PDF_TEST_SECRET:-}" ]; then
+    echo leaked
+else
+    cat
+fi"#,
+        );
+        // SAFETY: unique variable name, restored right away; no other test in
+        // this binary reads or writes it.
+        unsafe { std::env::set_var("KRANTZ_PDF_TEST_SECRET", "sk-pdf-leak") };
+        let got = retry_busy(|| pdf_text(b"%PDF body", &cfg_for(&tool, 1000)));
+        unsafe { std::env::remove_var("KRANTZ_PDF_TEST_SECRET") };
+        assert_eq!(got.expect("pdf text"), "%PDF body");
+    }
+
     #[test]
     fn invalid_utf8_is_replaced_not_refused() {
         let dir = tempfile::tempdir().expect("temp dir");

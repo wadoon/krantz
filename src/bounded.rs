@@ -1,4 +1,4 @@
-//! Bounded child-process execution for external S/MIME tools.
+//! Bounded child-process execution for external tools (S/MIME and PDF text).
 //!
 //! Runs a caller-supplied [`Command`] without a shell, feeds `stdin`, caps
 //! `stdout`/`stderr`, enforces a timeout, and kills the child's whole process
