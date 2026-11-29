@@ -150,8 +150,9 @@ naming the folder to create, followed by a confirmation before continuing.
 **Secrets.** For each secret the wizard offers `secret-tool` (GNOME keyring),
 `pass`, or your own command. Only the resulting `password_cmd` / `api_key_cmd`
 argv is written to the config, and the secret value never appears in the file.
-`secret-tool` stores the secret by prompting on the terminal; the live
-connection test then resolves it, so a broken lookup fails that test (the
+`secret-tool` stores the secret by prompting on the terminal; the wizard then
+resolves the lookup before the live connection test, offering Retry or a
+different backend, so a broken lookup fails that test only if you abort (the
 S/MIME key check can only report it as not verified). The final `krantz check`
 may resolve the same command again. `pass` and your own command are run once
 to verify they return a non-empty value. A `pass` entry must already exist:
@@ -167,10 +168,13 @@ the new one. `--force` skips the question, not the backup.
 
 **What it writes.** The config is mode `0600` and always written with
 `dry_run = true`; keep it for the first day while you inspect `krantz status`,
-`krantz review`, and the audit log. `categories.md` is written only when it
-does not already exist, so an existing category file is never overwritten. If
-you asked for a first journal project, only its `PROJECT.md` is created; no
-`SUMMARY.md`, index, or thread pages.
+`krantz review`, and the audit log. Before the final confirmation the wizard
+writes no config or journal file: the only journal-side write is a transient
+`.check-*` probe file (created and removed immediately) in an existing journal
+root or project directory, plus the keyring/pass entry for a secret.
+`categories.md` is written only when it does not already exist, so an existing
+category file is never overwritten. If you asked for a first journal project,
+only its `PROJECT.md` is created; no `SUMMARY.md`, index, or thread pages.
 
 **After writing.** The wizard runs the full `krantz check` against the new
 config. A failure is printed as a warning and the config stays in place;

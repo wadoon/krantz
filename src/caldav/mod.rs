@@ -73,12 +73,17 @@ impl CalDavClient {
     /// request asked for) and never turns 4xx/5xx into transport errors,
     /// so the status line and body are always inspectable.
     pub fn new(cfg: &CalendarConfig, password: &str) -> Result<Self> {
-        let base = Url::parse(&cfg.url)
-            .with_context(|| format!("calendar url {:?} is not a valid URL", cfg.url))?;
+        let base = Url::parse(&cfg.url).with_context(|| "calendar url is not a valid URL")?;
+        if !base.username().is_empty() || base.password().is_some() {
+            bail!(
+                "calendar url must not contain a username or password: {}",
+                redacted_url(&base)
+            );
+        }
         if !base.path().ends_with('/') {
             bail!(
-                "calendar url must end with a trailing slash, got {:?}",
-                cfg.url
+                "calendar url must end with a trailing slash: {}",
+                redacted_url(&base)
             );
         }
         let credentials = format!("{}:{}", cfg.username, password);
@@ -101,6 +106,16 @@ impl CalDavClient {
     }
 }
 
+/// `scheme://host[:port]/path`, without userinfo, query, or fragment.
+fn redacted_url(url: &Url) -> String {
+    let host = url.host_str().unwrap_or("<host>");
+    let port = url
+        .port()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    format!("{}://{host}{port}{}", url.scheme(), url.path())
+}
+
 impl CalendarStore for CalDavClient {
     fn search(&mut self, start: DateTime<Utc>, end: DateTime<Utc>) -> Result<Vec<ExistingEvent>> {
         let body = calendar_query(&start, &end);
@@ -115,12 +130,12 @@ impl CalendarStore for CalDavClient {
         let mut response = self
             .agent
             .run(request)
-            .with_context(|| format!("CalDAV REPORT {}", self.base))?;
+            .with_context(|| format!("CalDAV REPORT {}", redacted_url(&self.base)))?;
         if response.status() != StatusCode::MULTI_STATUS {
             let detail = truncate_body(&read_body(&mut response));
             bail!(
                 "CalDAV REPORT {} returned {} (expected 207): {detail}",
-                self.base,
+                redacted_url(&self.base),
                 response.status()
             );
         }
@@ -147,14 +162,21 @@ impl CalendarStore for CalDavClient {
         let mut response = self
             .agent
             .run(request)
-            .with_context(|| format!("CalDAV PUT {url}"))?;
+            .with_context(|| format!("CalDAV PUT {}", redacted_url(&url)))?;
         if response.status() == StatusCode::PRECONDITION_FAILED {
             let _ = read_body(&mut response);
-            bail!("event already exists: {url} (412 Precondition Failed); treated as duplicate");
+            bail!(
+                "event already exists: {} (412 Precondition Failed); treated as duplicate",
+                redacted_url(&url)
+            );
         }
         if !response.status().is_success() {
             let detail = truncate_body(&read_body(&mut response));
-            bail!("CalDAV PUT {url} returned {}: {detail}", response.status());
+            bail!(
+                "CalDAV PUT {} returned {}: {detail}",
+                redacted_url(&url),
+                response.status()
+            );
         }
         Ok(())
     }
@@ -230,6 +252,26 @@ mod tests {
         let err = CalDavClient::new(&cal_cfg("https://cloud.example.org/dav/personal"), "pw")
             .unwrap_err();
         assert!(err.to_string().contains("slash"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn new_rejects_userinfo_without_echoing_the_credentials() {
+        let err = CalDavClient::new(
+            &cal_cfg("https://user:hunter2@cloud.example.org/dav/personal/"),
+            "pw",
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("username or password"), "{message}");
+        assert!(
+            !message.contains("hunter2"),
+            "leaked the password: {message}"
+        );
+        assert!(!message.contains("user:"), "leaked the userinfo: {message}");
+        assert!(
+            message.contains("https://cloud.example.org/dav/personal/"),
+            "the redacted URL should still be actionable: {message}"
+        );
     }
 
     #[test]

@@ -375,10 +375,57 @@ pub struct Config {
 /// Reject a non-empty command vector whose first element cannot name a
 /// program; a later argument may legitimately be empty.
 fn validate_command(label: &str, cmd: &[String]) -> Result<()> {
-    if cmd.first().is_some_and(|program| program.trim().is_empty()) {
-        bail!("{label}: the command must not start with an empty program");
+    if let Some(program) = cmd.first() {
+        if program.trim().is_empty() {
+            bail!("{label}: the command must not start with an empty program");
+        }
+        if program.trim() != program {
+            bail!("{label}: the command program must not have leading or trailing whitespace");
+        }
     }
     Ok(())
+}
+
+/// `scheme://host[:port]/path`, without any userinfo, query, or fragment.
+fn redacted_url(parsed: &url::Url) -> String {
+    let host = parsed.host_str().unwrap_or("<host>");
+    let port = parsed
+        .port()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    format!("{}://{host}{port}{}", parsed.scheme(), parsed.path())
+}
+
+/// Parse an `http`/`https` URL and reject embedded credentials, a query, or a
+/// fragment. Error messages name `label` and echo only a redacted URL.
+fn validate_http_url(label: &str, raw: &str) -> Result<url::Url> {
+    let parsed =
+        url::Url::parse(raw).map_err(|_| anyhow::anyhow!("{label} must be a valid URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!(
+            "{label} must use http:// or https://, got {}",
+            redacted_url(&parsed)
+        );
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!(
+            "{label} must not contain a username or password: {}",
+            redacted_url(&parsed)
+        );
+    }
+    if parsed.query().is_some() {
+        bail!(
+            "{label} must not have a query string: {}",
+            redacted_url(&parsed)
+        );
+    }
+    if parsed.fragment().is_some() {
+        bail!(
+            "{label} must not have a fragment: {}",
+            redacted_url(&parsed)
+        );
+    }
+    Ok(parsed)
 }
 
 impl Config {
@@ -415,13 +462,7 @@ impl Config {
         for (name, calendar) in &self.calendars {
             self.validate_calendar(name, calendar)?;
         }
-        if !(self.llm.base_url.starts_with("http://") || self.llm.base_url.starts_with("https://"))
-        {
-            bail!(
-                "llm.base_url must start with http:// or https://, got {:?}",
-                self.llm.base_url
-            );
-        }
+        validate_http_url("llm.base_url", &self.llm.base_url)?;
         validate_command("llm.api_key_cmd", &self.llm.api_key_cmd)?;
         if self.llm.api_key_env.is_some() && !self.llm.api_key_cmd.is_empty() {
             bail!(
@@ -538,13 +579,13 @@ impl Config {
     /// Whether `nss_db` exists and holds a matching identity is checked at
     /// startup by the NSS bridge, never from config validation.
     fn validate_smime(&self, name: &str, smime: &SmimeConfig) -> Result<()> {
+        if !smime.enabled {
+            return Ok(());
+        }
         validate_command(
             &format!("account {name}: smime.password_cmd"),
             &smime.password_cmd,
         )?;
-        if !smime.enabled {
-            return Ok(());
-        }
         for (field, value) in [
             ("identity", &smime.identity),
             ("nss_db", &smime.nss_db),
@@ -574,16 +615,18 @@ impl Config {
             &format!("calendar {name}: password_cmd"),
             &calendar.password_cmd,
         )?;
-        if !calendar.url.ends_with('/') {
+        let label = format!("calendar {name}: url");
+        let parsed = validate_http_url(&label, &calendar.url)?;
+        if !parsed.path().ends_with('/') {
             bail!(
-                "calendar {name}: url must end with a trailing slash, got {:?}",
-                calendar.url
+                "calendar {name}: url must end with a trailing slash: {}",
+                redacted_url(&parsed)
             );
         }
-        if !calendar.url.starts_with("https://") && !self.general.allow_insecure {
+        if parsed.scheme() != "https" && !self.general.allow_insecure {
             bail!(
-                "calendar {name}: url must be https:// unless general.allow_insecure = true, got {:?}",
-                calendar.url
+                "calendar {name}: url must use https:// unless general.allow_insecure = true: {}",
+                redacted_url(&parsed)
             );
         }
         if calendar.password.is_some() {
@@ -810,6 +853,27 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_command_program_with_surrounding_whitespace() {
+        for cmd in [
+            vec![" secret-tool".into(), "lookup".into()],
+            vec!["secret-tool ".into(), "lookup".into()],
+        ] {
+            let mut c = Config::parse(full_toml()).unwrap();
+            c.llm.api_key_cmd = cmd;
+            let err = format!("{:#}", c.validate().unwrap_err());
+            assert!(err.contains("whitespace"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn a_disabled_smime_section_does_not_validate_its_command() {
+        let toml = with_smime(
+            "[account.work.smime]\nenabled = false\npassword_cmd = [\" \", \"lookup\"]\n",
+        );
+        Config::parse(&toml).expect("a disabled S/MIME section must not be rejected");
+    }
+
+    #[test]
     fn env_only_api_key_config_still_parses() {
         let c = Config::parse(full_toml()).unwrap();
         assert_eq!(c.llm.api_key_env.as_deref(), Some("KRANTZ_API_KEY"));
@@ -838,6 +902,68 @@ mod tests {
         c.calendars.get_mut("personal").unwrap().url.pop(); // drop the trailing '/'
         let err = format!("{:#}", c.validate().unwrap_err());
         assert!(err.contains("trailing slash"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_llm_base_url_with_credentials_query_or_fragment_without_echoing_them() {
+        for (url, expected) in [
+            (
+                "https://user:hunter2@api.example.org/v1",
+                "username or password",
+            ),
+            ("https://api.example.org/v1?api_key=hunter2", "query string"),
+            ("https://api.example.org/v1#hunter2", "fragment"),
+        ] {
+            let mut c = Config::parse(full_toml()).unwrap();
+            c.llm.base_url = url.into();
+            let err = format!("{:#}", c.validate().unwrap_err());
+            assert!(err.contains("llm.base_url"), "unexpected error: {err}");
+            assert!(err.contains(expected), "unexpected error: {err}");
+            assert!(
+                !err.contains("hunter2"),
+                "the error leaked the URL credential: {err}"
+            );
+            assert!(
+                err.contains("https://api.example.org/"),
+                "the redacted URL should stay actionable: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_calendar_url_with_credentials_query_or_fragment_without_echoing_them() {
+        for (url, expected) in [
+            (
+                "https://user:hunter2@cloud.example.org/dav/?x=1",
+                "username or password",
+            ),
+            (
+                "https://cloud.example.org/dav/?api_key=hunter2",
+                "query string",
+            ),
+            ("https://cloud.example.org/dav/#hunter2", "fragment"),
+        ] {
+            let mut c = Config::parse(full_toml()).unwrap();
+            c.calendars.get_mut("personal").unwrap().url = url.into();
+            let err = format!("{:#}", c.validate().unwrap_err());
+            assert!(err.contains("calendar personal"), "unexpected error: {err}");
+            assert!(err.contains(expected), "unexpected error: {err}");
+            assert!(
+                !err.contains("hunter2"),
+                "the error leaked the URL credential: {err}"
+            );
+            assert!(
+                err.contains("https://cloud.example.org/"),
+                "the redacted URL should stay actionable: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_an_uppercase_http_scheme_in_a_base_url() {
+        let mut c = Config::parse(full_toml()).unwrap();
+        c.llm.base_url = "HTTPS://API.EXAMPLE.ORG/v1".into();
+        c.validate().unwrap();
     }
 
     #[test]

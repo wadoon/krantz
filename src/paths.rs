@@ -259,6 +259,47 @@ pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<()> {
     Ok(())
 }
 
+/// Write a new file without replacing anything: mode `0600`, `create_new`,
+/// fsync, no rename. An existing path fails with `AlreadyExists` and is left
+/// untouched; a failure after creation removes the partial file.
+pub(crate) fn write_new(path: &Path, contents: &str) -> Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = file
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("setting 0600 on {}", path.display()))
+        {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(err);
+        }
+    }
+    if let Err(err) = file
+        .write_all(contents.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))
+        .and_then(|()| {
+            file.sync_all()
+                .with_context(|| format!("fsyncing {}", path.display()))
+        })
+    {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,6 +459,28 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "temp files left behind: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn write_new_creates_0600_and_refuses_to_replace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("new.txt");
+        write_new(&target, "first").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "first");
+        assert_mode(&target, 0o600);
+
+        let err = write_new(&target, "second").unwrap_err();
+        assert!(
+            err.root_cause()
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|err| err.kind() == std::io::ErrorKind::AlreadyExists),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "first",
+            "write_new must never overwrite a concurrent creator's file"
         );
     }
 

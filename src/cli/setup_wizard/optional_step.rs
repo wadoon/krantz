@@ -4,7 +4,8 @@
 //! `krantz check` runs. Neither writes config or journal files: the wizard
 //! flow calls [`install`] and then [`write_journal_project`] after the final
 //! confirmation. The S/MIME step does store a keyring/pass entry for the NSS
-//! password.
+//! password, and an existing journal root or project directory is probed with
+//! a transient `.check-*` file that is created and removed immediately.
 //!
 //! [`install`]: super::draft::install
 
@@ -15,7 +16,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
 use crate::config::SmimeConfig;
-use crate::paths::{Paths, create_dir_all_0700_follow, write_atomic};
+use crate::paths::{Paths, create_dir_all_0700_follow, write_new};
 
 use super::draft::Draft;
 use super::{FailureChoice, Prompter, WizardProbes, ask_secret, failure_choice};
@@ -59,7 +60,7 @@ pub fn smime(p: &mut dyn Prompter, probes: &mut dyn WizardProbes, draft: &mut Dr
     // keyring/pass entry is created.
     cfg.identity = ask_identity(p, probes, &mut cfg)?;
 
-    let choice = ask_secret(p, "nss", &account_name)?;
+    let (choice, _secret) = ask_secret(p, "nss", &account_name)?;
     cfg.password_cmd = choice.password_cmd;
 
     // Probe a clone of the account; the draft is assigned only after success.
@@ -325,7 +326,7 @@ pub fn write_journal_project(paths: &Paths, draft: &Draft) -> Result<Option<Path
     if path.exists() {
         bail!("refusing to overwrite existing {}", path.display());
     }
-    write_atomic(&path, &text).with_context(|| format!("writing {}", path.display()))?;
+    write_new(&path, &text).with_context(|| format!("writing {}", path.display()))?;
     Ok(Some(path))
 }
 

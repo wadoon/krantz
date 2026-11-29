@@ -12,16 +12,22 @@ use crate::categories::CategorySet;
 use crate::config::{AccountConfig, TlsMode};
 use crate::folders;
 
-use super::draft::{Draft, starter_categories};
-use super::{FailureChoice, Prompter, WizardProbes, ask_secret, failure_choice, resolve_choice};
+use super::draft::Draft;
+use super::{FailureChoice, Prompter, WizardProbes, ask_secret, failure_choice};
 
 /// The default size limit written for a wizard-created account.
 const MAX_MESSAGE_BYTES: usize = 1_048_576;
 
-/// Ask for one or more IMAP accounts and add them to the draft.
-pub fn run(p: &mut dyn Prompter, probes: &mut dyn WizardProbes, draft: &mut Draft) -> Result<()> {
+/// Ask for one or more IMAP accounts and add them to the draft. `cats` is the
+/// category set `install` will preserve, used for the destination check.
+pub fn run(
+    p: &mut dyn Prompter,
+    probes: &mut dyn WizardProbes,
+    draft: &mut Draft,
+    cats: &CategorySet,
+) -> Result<()> {
     loop {
-        add_account(p, probes, draft)?;
+        add_account(p, probes, draft, cats)?;
         if !p.confirm("Add another account?", false)? {
             return Ok(());
         }
@@ -33,6 +39,7 @@ fn add_account(
     p: &mut dyn Prompter,
     probes: &mut dyn WizardProbes,
     draft: &mut Draft,
+    cats: &CategorySet,
 ) -> Result<()> {
     let name = ask_name(p, draft)?;
     let host = p.ask("IMAP host", None)?;
@@ -40,9 +47,7 @@ fn add_account(
     let tls = ask_tls(p)?;
     let username = p.ask("IMAP username", None)?;
 
-    let choice = ask_secret(p, "account", &name)?;
-    let password = resolve_choice(&choice)
-        .with_context(|| format!("resolving the secret for account {name:?}"))?;
+    let (choice, password) = ask_secret(p, "account", &name)?;
 
     let mut acct = AccountConfig {
         host,
@@ -71,7 +76,7 @@ fn add_account(
     acct.trash_folder = ask_trash(p, &folders)?;
 
     draft.accounts.insert(name.clone(), acct);
-    if let Err(err) = warn_missing_destinations(p, draft, &name, &folders) {
+    if let Err(err) = warn_missing_destinations(p, draft, &name, &folders, cats) {
         // A declined confirmation aborts the account; do not leave a partial
         // entry behind for a later step or a final write.
         draft.accounts.remove(&name);
@@ -246,12 +251,11 @@ fn warn_missing_destinations(
     draft: &Draft,
     name: &str,
     folders: &[String],
+    cats: &CategorySet,
 ) -> Result<()> {
-    let cats = CategorySet::parse(starter_categories())
-        .context("parsing the starter categories for the destination check")?;
     let cfg = draft.build()?;
     let trash = draft.accounts[name].trash_folder.as_str();
-    let missing: Vec<String> = folders::required_folders(&cfg, &cats, name)
+    let missing: Vec<String> = folders::required_folders(&cfg, cats, name)
         .into_iter()
         .filter(|(folder, watched)| {
             !*watched
@@ -314,6 +318,10 @@ mod tests {
     use crate::paths::Paths;
 
     use crate::cli::setup_wizard::prompt::{Answer, ScriptedPrompter};
+
+    fn categories() -> CategorySet {
+        CategorySet::parse(crate::cli::setup::starter_categories()).unwrap()
+    }
 
     /// A probe set that records the IMAP calls and can fail the first one.
     #[derive(Default)]
@@ -445,7 +453,7 @@ mod tests {
         let mut probes = fake_with_folders(happy_folders());
         let mut draft = Draft::new();
 
-        run(&mut p, &mut probes, &mut draft).unwrap();
+        run(&mut p, &mut probes, &mut draft, &categories()).unwrap();
 
         assert_eq!(draft.accounts.len(), 1);
         let account = &draft.accounts["work"];
@@ -484,7 +492,7 @@ mod tests {
         };
         let mut draft = Draft::new();
 
-        run(&mut p, &mut probes, &mut draft).unwrap();
+        run(&mut p, &mut probes, &mut draft, &categories()).unwrap();
 
         assert_eq!(probes.imap_calls, 2, "the first failure must be retried");
         assert_eq!(probes.imap_passwords, ["s3cret", "s3cret"]);
@@ -513,7 +521,7 @@ mod tests {
         };
         let mut draft = Draft::new();
 
-        run(&mut p, &mut probes, &mut draft).unwrap();
+        run(&mut p, &mut probes, &mut draft, &categories()).unwrap();
 
         assert_eq!(probes.imap_calls, 2);
         assert_eq!(probes.imap_accounts[0].host, "imap.example.org");
@@ -545,7 +553,7 @@ mod tests {
         };
         let mut draft = Draft::new();
 
-        let err = run(&mut p, &mut probes, &mut draft).unwrap_err();
+        let err = run(&mut p, &mut probes, &mut draft, &categories()).unwrap_err();
 
         let message = format!("{err:#}");
         assert!(message.contains("simulated LOGIN failure"), "{message}");
@@ -567,7 +575,7 @@ mod tests {
         };
         let mut draft = Draft::new();
 
-        run(&mut p, &mut probes, &mut draft).unwrap();
+        run(&mut p, &mut probes, &mut draft, &categories()).unwrap();
 
         assert_eq!(probes.folder_calls, 2, "the LIST failure must be retried");
         assert_eq!(probes.folder_passwords, ["s3cret", "s3cret"]);
@@ -587,7 +595,7 @@ mod tests {
         };
         let mut draft = Draft::new();
 
-        let err = run(&mut p, &mut probes, &mut draft).unwrap_err();
+        let err = run(&mut p, &mut probes, &mut draft, &categories()).unwrap_err();
 
         let message = format!("{err:#}");
         assert!(message.contains("simulated LIST failure"), "{message}");
@@ -613,7 +621,7 @@ mod tests {
         ]);
         let mut draft = Draft::new();
 
-        run(&mut p, &mut probes, &mut draft).unwrap();
+        run(&mut p, &mut probes, &mut draft, &categories()).unwrap();
 
         assert_eq!(draft.accounts["work"].watch, ["INBOX", "Projects"]);
         assert_eq!(
@@ -633,7 +641,7 @@ mod tests {
         let mut probes = fake_with_folders(vec!["INBOX".into(), "Trash".into(), "Receipts".into()]);
         let mut draft = Draft::new();
 
-        run(&mut p, &mut probes, &mut draft).unwrap();
+        run(&mut p, &mut probes, &mut draft, &categories()).unwrap();
 
         assert_eq!(
             draft.accounts["work"].watch,
@@ -659,7 +667,7 @@ mod tests {
         ]);
         let mut draft = Draft::new();
 
-        run(&mut p, &mut probes, &mut draft).unwrap();
+        run(&mut p, &mut probes, &mut draft, &categories()).unwrap();
 
         assert_eq!(draft.accounts["work"].watch, ["INBOX", "Projects"]);
     }
@@ -680,7 +688,7 @@ mod tests {
         ]);
         let mut draft = Draft::new();
 
-        run(&mut p, &mut probes, &mut draft).unwrap();
+        run(&mut p, &mut probes, &mut draft, &categories()).unwrap();
 
         assert_eq!(draft.accounts["work"].watch, ["INBOX", "Projects"]);
     }
@@ -710,7 +718,7 @@ mod tests {
         let mut probes = fake_with_folders(happy_folders());
         let mut draft = Draft::new();
 
-        run(&mut p, &mut probes, &mut draft).unwrap();
+        run(&mut p, &mut probes, &mut draft, &categories()).unwrap();
 
         assert_eq!(draft.accounts.len(), 1);
         assert_eq!(draft.accounts["work"].host, "imap.example.org");
@@ -741,7 +749,7 @@ mod tests {
             .accounts
             .insert("work".into(), existing_account("imap.example.org"));
 
-        run(&mut p, &mut probes, &mut draft).unwrap();
+        run(&mut p, &mut probes, &mut draft, &categories()).unwrap();
 
         assert_eq!(draft.accounts.len(), 2);
         assert_eq!(draft.accounts["work"].host, "imap.example.org");
@@ -759,7 +767,7 @@ mod tests {
         let mut probes = fake_with_folders(vec!["INBOX".into(), "Receipts".into()]);
         let mut draft = Draft::new();
 
-        run(&mut p, &mut probes, &mut draft).unwrap();
+        run(&mut p, &mut probes, &mut draft, &categories()).unwrap();
 
         assert_eq!(draft.accounts["work"].trash_folder, "Trash");
     }
@@ -777,7 +785,7 @@ mod tests {
             fake_with_folders(vec!["INBOX".into(), "Archive".into(), "Receipts".into()]);
         let mut draft = Draft::new();
 
-        run(&mut p, &mut probes, &mut draft).unwrap();
+        run(&mut p, &mut probes, &mut draft, &categories()).unwrap();
 
         assert_eq!(draft.accounts["work"].trash_folder, "Archive");
     }
@@ -793,7 +801,7 @@ mod tests {
         let mut probes = fake_with_folders(vec!["INBOX".into(), "Trash".into()]);
         let mut draft = Draft::new();
 
-        run(&mut p, &mut probes, &mut draft).unwrap();
+        run(&mut p, &mut probes, &mut draft, &categories()).unwrap();
 
         assert!(draft.accounts.contains_key("work"));
     }
@@ -808,7 +816,7 @@ mod tests {
         let mut probes = fake_with_folders(vec!["INBOX".into(), "Trash".into()]);
         let mut draft = Draft::new();
 
-        let err = run(&mut p, &mut probes, &mut draft).unwrap_err();
+        let err = run(&mut p, &mut probes, &mut draft, &categories()).unwrap_err();
 
         let message = format!("{err:#}");
         assert!(message.contains("Receipts"), "{message}");
@@ -831,7 +839,7 @@ mod tests {
         let mut probes = fake_with_folders(happy_folders());
         let mut draft = Draft::new();
 
-        run(&mut p, &mut probes, &mut draft).unwrap();
+        run(&mut p, &mut probes, &mut draft, &categories()).unwrap();
 
         assert_eq!(draft.accounts.len(), 2);
         assert_eq!(draft.accounts["work"].host, "imap.example.org");
@@ -851,7 +859,7 @@ mod tests {
         let mut probes = fake_with_folders(happy_folders());
         let mut draft = Draft::new();
 
-        run(&mut p, &mut probes, &mut draft).unwrap();
+        run(&mut p, &mut probes, &mut draft, &categories()).unwrap();
 
         assert!(draft.accounts.contains_key("work"));
         assert!(!paths.config_file.exists());

@@ -4,13 +4,13 @@
 //! `krantz check` runs, and stores only a secret command in the draft. The
 //! steps never write files: the wizard flow owns the final install.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use crate::categories::CategorySet;
 use crate::config::{CalendarConfig, NotifyBackend};
 
-use super::draft::{Draft, starter_categories};
-use super::{FailureChoice, Prompter, WizardProbes, ask_secret, failure_choice, resolve_choice};
+use super::draft::Draft;
+use super::{FailureChoice, Prompter, WizardProbes, ask_secret, failure_choice};
 
 /// Ask for zero or more CalDAV calendars and add them to the draft.
 pub fn calendar(
@@ -40,9 +40,7 @@ fn add_calendar(
     let username = p.ask("CalDAV username", None)?;
     let display_name = p.ask("Display name", Some(&name))?;
 
-    let choice = ask_secret(p, "calendar", &name)?;
-    let password = resolve_choice(&choice)
-        .with_context(|| format!("resolving the secret for calendar {name:?}"))?;
+    let (choice, password) = ask_secret(p, "calendar", &name)?;
 
     let mut cal = CalendarConfig {
         url,
@@ -198,15 +196,22 @@ fn connect_calendar(
     }
 }
 
-/// Ask for the OpenAI-compatible endpoint and prove one classification.
-pub fn llm(p: &mut dyn Prompter, probes: &mut dyn WizardProbes, draft: &mut Draft) -> Result<()> {
+/// Ask for the OpenAI-compatible endpoint and prove one classification. `cats`
+/// is the category set `install` will preserve, so the probe matches the
+/// config the wizard is about to write.
+pub fn llm(
+    p: &mut dyn Prompter,
+    probes: &mut dyn WizardProbes,
+    draft: &mut Draft,
+    cats: &CategorySet,
+) -> Result<()> {
     let default = draft.llm.base_url.clone();
     draft.llm.base_url = ask_base_url(p, &default)?;
     let default = draft.llm.model.clone();
     draft.llm.model = p.ask("LLM model", Some(&default))?;
 
     if p.confirm("Does the LLM endpoint need an API key?", false)? {
-        let choice = ask_secret(p, "llm", "api")?;
+        let (choice, _secret) = ask_secret(p, "llm", "api")?;
         draft.llm.api_key_cmd = choice.password_cmd;
         // Mutual exclusion: `Config::validate` rejects both being set.
         draft.llm.api_key_env = None;
@@ -219,10 +224,8 @@ pub fn llm(p: &mut dyn Prompter, probes: &mut dyn WizardProbes, draft: &mut Draf
 
     // The journal step runs later, so the probe has no project summaries yet;
     // Task 8 runs the full `krantz check` against the written config.
-    let cats = CategorySet::parse(starter_categories())
-        .context("parsing the starter categories for the LLM probe")?;
     loop {
-        match probes.probe_llm(&draft.llm, &cats, &[]) {
+        match probes.probe_llm(&draft.llm, cats, &[]) {
             Ok(detail) => {
                 println!("ok: LLM: {detail}");
                 return Ok(());
@@ -241,8 +244,10 @@ pub fn llm(p: &mut dyn Prompter, probes: &mut dyn WizardProbes, draft: &mut Draf
     }
 }
 
-/// An `http`/`https` base URL without embedded credentials. Rejections echo
-/// only a redacted `scheme://host/path`.
+/// An `http`/`https` base URL without embedded credentials, a query, or a
+/// fragment. The accepted value is the normalized URL (`Url::to_string`), so
+/// an uppercase scheme becomes lowercase. Rejections echo only a redacted
+/// `scheme://host/path`.
 fn ask_base_url(p: &mut dyn Prompter, default: &str) -> Result<String> {
     loop {
         let raw = p.ask("LLM base URL", Some(default))?;
@@ -268,7 +273,21 @@ fn ask_base_url(p: &mut dyn Prompter, default: &str) -> Result<String> {
             );
             continue;
         }
-        return Ok(raw);
+        if parsed.query().is_some() {
+            println!(
+                "The LLM base URL must not have a query string: {}",
+                redacted_url(&parsed)
+            );
+            continue;
+        }
+        if parsed.fragment().is_some() {
+            println!(
+                "The LLM base URL must not have a fragment: {}",
+                redacted_url(&parsed)
+            );
+            continue;
+        }
+        return Ok(parsed.to_string());
     }
 }
 
@@ -323,6 +342,7 @@ mod tests {
     use anyhow::bail;
 
     use super::*;
+    use crate::cli::setup_wizard::draft::starter_categories;
     use crate::cli::setup_wizard::prompt::{Answer, ScriptedPrompter};
     use crate::cli::setup_wizard::review;
     use crate::config::{AccountConfig, JournalConfig, LlmConfig, NotifyConfig, SmimeConfig};
@@ -883,7 +903,7 @@ mod tests {
         let mut probes = FakeProbes::default();
         let mut draft = Draft::new();
 
-        llm(&mut p, &mut probes, &mut draft).unwrap();
+        llm(&mut p, &mut probes, &mut draft, &expected_categories()).unwrap();
 
         assert_eq!(draft.llm.base_url, "http://127.0.0.1:11434/v1");
         assert_eq!(draft.llm.model, "qwen2.5:7b-instruct");
@@ -917,7 +937,7 @@ mod tests {
         draft.llm.api_key_cmd = vec!["pass".into(), "show".into(), "api".into()];
         draft.llm.api_key_env = Some("STALE_KEY".into());
 
-        llm(&mut p, &mut probes, &mut draft).unwrap();
+        llm(&mut p, &mut probes, &mut draft, &expected_categories()).unwrap();
 
         assert!(
             draft.llm.api_key_cmd.is_empty(),
@@ -939,7 +959,7 @@ mod tests {
         let mut probes = FakeProbes::default();
         let mut draft = Draft::new();
 
-        llm(&mut p, &mut probes, &mut draft).unwrap();
+        llm(&mut p, &mut probes, &mut draft, &expected_categories()).unwrap();
 
         assert_eq!(draft.llm.base_url, "http://127.0.0.1:11434/v1");
         assert_eq!(probes.llm_calls, 1);
@@ -960,7 +980,7 @@ mod tests {
         let mut probes = FakeProbes::default();
         let mut draft = Draft::new();
 
-        llm(&mut p, &mut probes, &mut draft).unwrap();
+        llm(&mut p, &mut probes, &mut draft, &expected_categories()).unwrap();
 
         assert_eq!(draft.llm.base_url, "https://api.example.org/v1");
         assert_eq!(probes.llm_configs[0].base_url, "https://api.example.org/v1");
@@ -973,6 +993,47 @@ mod tests {
             !child_stdout.contains("user:pass"),
             "the wizard printed the URL credentials:\n{child_stdout}"
         );
+    }
+
+    #[test]
+    fn the_llm_base_url_normalizes_an_uppercase_scheme_and_host() {
+        let mut p = ScriptedPrompter::new([Answer::Text("HTTPS://API.EXAMPLE.ORG/v1".into())]);
+
+        let url = ask_base_url(&mut p, "http://127.0.0.1:11434/v1").unwrap();
+
+        assert_eq!(url, "https://api.example.org/v1");
+    }
+
+    #[test]
+    fn a_base_url_query_or_fragment_never_reaches_the_draft_summary_or_stdout() {
+        let child_stdout = child_test_stdout(
+            "KRANTZ_LLM_URL_QUERY_CHILD",
+            "cli::setup_wizard::services_step::tests::a_base_url_query_or_fragment_never_reaches_the_draft_summary_or_stdout",
+        );
+        let mut p = ScriptedPrompter::new([
+            Answer::Text("https://api.example.org/v1?api_key=QUERY-CREDENTIAL".into()),
+            Answer::Text("https://api.example.org/v1#FRAGMENT-CREDENTIAL".into()),
+            Answer::Text("https://api.example.org/v1".into()),
+            Answer::Text("gpt-4o-mini".into()),
+            Answer::Text("n".into()),
+        ]);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        llm(&mut p, &mut probes, &mut draft, &expected_categories()).unwrap();
+
+        assert_eq!(draft.llm.base_url, "https://api.example.org/v1");
+        let summary = review::summary(&draft);
+        for credential in ["QUERY-CREDENTIAL", "FRAGMENT-CREDENTIAL"] {
+            assert!(
+                !summary.contains(credential),
+                "the review leaked {credential}"
+            );
+            assert!(
+                !child_stdout.contains(credential),
+                "the wizard printed {credential}:\n{child_stdout}"
+            );
+        }
     }
 
     #[test]
@@ -991,7 +1052,7 @@ mod tests {
         let mut draft = Draft::new();
         draft.llm.api_key_env = Some("OLD_KEY".into());
 
-        llm(&mut p, &mut probes, &mut draft).unwrap();
+        llm(&mut p, &mut probes, &mut draft, &expected_categories()).unwrap();
 
         assert_eq!(draft.llm.api_key_cmd, [program]);
         assert_eq!(
@@ -1019,7 +1080,7 @@ mod tests {
         };
         let mut draft = Draft::new();
 
-        llm(&mut p, &mut probes, &mut draft).unwrap();
+        llm(&mut p, &mut probes, &mut draft, &expected_categories()).unwrap();
 
         assert_eq!(probes.llm_calls, 2);
         assert_eq!(probes.llm_configs[0], probes.llm_configs[1]);
@@ -1047,7 +1108,7 @@ mod tests {
         };
         let mut draft = Draft::new();
 
-        llm(&mut p, &mut probes, &mut draft).unwrap();
+        llm(&mut p, &mut probes, &mut draft, &expected_categories()).unwrap();
 
         assert_eq!(probes.llm_calls, 2);
         assert_eq!(probes.llm_configs[0].base_url, "https://old.example.org/v1");
@@ -1075,7 +1136,7 @@ mod tests {
         };
         let mut draft = Draft::new();
 
-        let err = llm(&mut p, &mut probes, &mut draft).unwrap_err();
+        let err = llm(&mut p, &mut probes, &mut draft, &expected_categories()).unwrap_err();
 
         let message = format!("{err:#}");
         assert!(message.contains("simulated LLM failure"), "{message}");
@@ -1213,7 +1274,7 @@ mod tests {
             Answer::Text(String::new()),
             Answer::Text("n".into()),
         ]);
-        llm(&mut p, &mut probes, &mut draft).unwrap();
+        llm(&mut p, &mut probes, &mut draft, &expected_categories()).unwrap();
 
         let mut p = ScriptedPrompter::new([Answer::Index(2)]);
         notifications(&mut p, &mut probes, &mut draft).unwrap();

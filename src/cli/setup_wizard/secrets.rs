@@ -375,14 +375,18 @@ printf '%s\n' "$stdin" "$stdout" "$stderr" > "${0%/*}/fds.txt"
     fn a_failing_secret_tool_store_names_the_backend_and_no_secret() {
         let _lock = lock_fake_tools();
         let dir = tempfile::tempdir().unwrap();
-        let fake = script(dir.path(), "secret-tool", "printf 'hunter2\\n' >&2\nexit 7");
+        let fake = script(
+            dir.path(),
+            "secret-tool",
+            "printf 'STOREOUTPUT\\n' >&2\nexit 7",
+        );
 
         let err = secret_tool_choice(&fake, "account", "work").unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("secret-tool"), "{message}");
         assert!(message.contains("store"), "{message}");
         assert!(
-            !message.contains("hunter2"),
+            !message.contains("STOREOUTPUT"),
             "the error leaked the store output: {message}"
         );
     }

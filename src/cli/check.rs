@@ -407,15 +407,15 @@ pub(crate) fn probe_smime(acct: &AccountConfig) -> Result<String> {
     ))
 }
 
-/// Prove that a journal root accepts a new file. The probe is a unique `0600`
-/// file that is always removed; a failure names the root and says it is not
-/// writable.
-fn probe_journal_root_writable(root: &Path) -> Result<()> {
+/// Prove that a journal directory accepts a new file. The probe is a unique
+/// `0600` file that is always removed; a failure names the directory and says
+/// it is not writable.
+fn probe_journal_directory_writable(dir: &Path) -> Result<()> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let probe = root.join(format!(".check-{}-{nanos}", std::process::id()));
+    let probe = dir.join(format!(".check-{}-{nanos}", std::process::id()));
 
     let attempt = (|| -> Result<()> {
         let mut options = OpenOptions::new();
@@ -427,7 +427,7 @@ fn probe_journal_root_writable(root: &Path) -> Result<()> {
         }
         let mut file = options
             .open(&probe)
-            .with_context(|| format!("creating a probe file in {}", root.display()))?;
+            .with_context(|| format!("creating a probe file in {}", dir.display()))?;
         file.write_all(b"krantz check\n")
             .with_context(|| format!("writing the probe file {}", probe.display()))?;
         file.sync_all()
@@ -444,8 +444,8 @@ fn probe_journal_root_writable(root: &Path) -> Result<()> {
         Err(err) => {
             let _ = std::fs::remove_file(&probe);
             Err(err.context(format!(
-                "the journal root {} is not writable",
-                root.display()
+                "the journal directory {} is not writable",
+                dir.display()
             )))
         }
     }
@@ -453,20 +453,24 @@ fn probe_journal_root_writable(root: &Path) -> Result<()> {
 
 /// Discover every journal project and validate each thread file. A disabled
 /// journal is an empty, filesystem-free success; when it is enabled a
-/// discovery or thread failure names the offending path. Nothing is written.
+/// discovery, writability, or thread failure names the offending path. The
+/// only write is the transient `.check-*` probe file, created and removed
+/// immediately in the root and in every discovered project directory.
 pub(crate) fn probe_journal(cfg: &JournalConfig, paths: &Paths) -> Result<String> {
     if !cfg.enabled {
         return Ok(String::new());
     }
     let root = paths.journal_root(cfg).context("resolving journal.root")?;
     if root.exists() {
-        probe_journal_root_writable(&root)?;
+        probe_journal_directory_writable(&root)?;
     }
     let registry = JournalRegistry::discover(&root)
         .with_context(|| format!("discovering journal projects under {}", root.display()))?;
     let store = JournalStore::new(root);
     let mut threads = 0;
     for project in registry.projects.values() {
+        probe_journal_directory_writable(&project.dir)
+            .with_context(|| format!("probing journal project {:?}", project.slug))?;
         threads += store
             .validate_threads(&project.slug)
             .with_context(|| format!("validating journal project {:?}", project.slug))?;
@@ -940,6 +944,11 @@ enabled = true
     #[cfg(unix)]
     #[test]
     fn journal_probe_rejects_a_read_only_root_without_leaving_a_file() {
+        // SAFETY: `geteuid` takes no arguments and reads process credentials.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root ignores mode bits, so the read-only premise does not hold.
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -966,6 +975,44 @@ enabled = true
 
         // Restore write permission so the tempdir can be removed.
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_probe_rejects_a_read_only_project_directory() {
+        // SAFETY: `geteuid` takes no arguments and reads process credentials.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let root = journal_root(&paths);
+        let project = journal_project(&root, "krantz", JOURNAL_PROJECT);
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut cfg = Config::parse(JOURNAL_ENABLED).unwrap();
+        cfg.journal.root = root.to_string_lossy().into_owned();
+        let before = tree(&project);
+
+        let err = probe_journal(&cfg.journal, &paths).unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(&project.display().to_string()),
+            "the error must name the project directory: {message}"
+        );
+        assert!(
+            message.contains("not writable"),
+            "the error must say the directory is not writable: {message}"
+        );
+        assert_eq!(
+            tree(&project),
+            before,
+            "the failed probe must leave no file"
+        );
+
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]

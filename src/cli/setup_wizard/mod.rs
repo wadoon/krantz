@@ -15,7 +15,7 @@ use secrets::{SecretChoice, ask_backend, store_with_terminal};
 
 use std::io::IsTerminal;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::categories::CategorySet;
 use crate::config::{
@@ -124,20 +124,28 @@ pub(super) fn failure_choice(
     })
 }
 
-/// Ask for a secret through the chosen backend, retrying a failed acquisition
-/// with the shared retry/edit/abort menu.
+/// Ask for a secret through the chosen backend and resolve it, retrying either
+/// a failed acquisition or a failed resolution with the shared
+/// retry/edit/abort menu.
 ///
-/// Retry runs the same backend again; Edit re-asks which backend to use;
-/// Abort returns the original error. Errors name the backend and the
-/// non-secret label, never the secret value. The returned choice has already
-/// been verified to resolve to a non-empty secret; the live connection probe
-/// and the final check resolve it again when they need the value.
-pub(super) fn ask_secret(p: &mut dyn Prompter, kind: &str, name: &str) -> Result<SecretChoice> {
+/// Retry runs the same backend and its lookup again; Edit re-asks which
+/// backend to use; Abort returns the original error. Errors name the backend
+/// and the non-secret label, never the secret value. The returned choice has
+/// already been verified to resolve to a non-empty secret, and the resolved
+/// value is returned alongside it for the caller's first live probe; the
+/// final check resolves it again when it needs the value.
+pub(super) fn ask_secret(
+    p: &mut dyn Prompter,
+    kind: &str,
+    name: &str,
+) -> Result<(SecretChoice, String)> {
     loop {
         let backend = ask_backend(p)?;
         loop {
-            match store_with_terminal(backend, kind, name, p) {
-                Ok(choice) => return Ok(choice),
+            let resolved = store_with_terminal(backend, kind, name, p)
+                .and_then(|choice| resolve_choice(&choice).map(|secret| (choice, secret)));
+            match resolved {
+                Ok(resolved) => return Ok(resolved),
                 Err(err) => match failure_choice(p, "secret", &err)? {
                     FailureChoice::Retry => continue,
                     FailureChoice::Edit => break,
@@ -170,8 +178,10 @@ pub fn setup(paths: &Paths, force: bool) -> Result<()> {
 /// check injected so a test can run the whole conversation offline.
 ///
 /// No config, backup, categories, or journal file is written before the final
-/// confirmation; the one exception is a keyring/pass entry created while
-/// collecting a secret. After the confirmation, `install` owns the atomic
+/// confirmation; the exceptions are a keyring/pass entry created while
+/// collecting a secret and the transient `.check-*` file that an existing
+/// journal root or project directory is probed with (created and removed
+/// immediately). After the confirmation, `install` owns the atomic
 /// config/backup/categories write, and the final check runs against the
 /// written config, just like `krantz check`.
 fn setup_with(
@@ -208,9 +218,21 @@ fn setup_with(
     }
 
     let mut draft = draft::Draft::new();
-    imap_step::run(p, probes, &mut draft)?;
+    // Probe with the categories `install` will preserve: an existing file is
+    // already the user's truth, and only a missing one becomes the starter
+    // text.
+    let categories_text = if paths.categories_file.exists() {
+        std::fs::read_to_string(&paths.categories_file)
+            .with_context(|| format!("reading {}", paths.categories_file.display()))?
+    } else {
+        draft::starter_categories().to_string()
+    };
+    let categories = CategorySet::parse(&categories_text)
+        .context("parsing the categories for the wizard probes")?;
+
+    imap_step::run(p, probes, &mut draft, &categories)?;
     services_step::calendar(p, probes, &mut draft)?;
-    services_step::llm(p, probes, &mut draft)?;
+    services_step::llm(p, probes, &mut draft, &categories)?;
     services_step::notifications(p, probes, &mut draft)?;
     optional_step::smime(p, probes, &mut draft)?;
     optional_step::journal(p, probes, &mut draft, paths)?;
@@ -411,6 +433,7 @@ mod tests {
         folder_calls: usize,
         llm_calls: usize,
         llm_failures: usize,
+        llm_prompt_versions: Vec<String>,
         journal_calls: usize,
     }
 
@@ -434,10 +457,11 @@ mod tests {
         fn probe_llm(
             &mut self,
             _cfg: &LlmConfig,
-            _cats: &CategorySet,
+            cats: &CategorySet,
             _projects: &[ProjectSummary],
         ) -> Result<String> {
             self.llm_calls += 1;
+            self.llm_prompt_versions.push(cats.prompt_version.clone());
             if self.llm_calls <= self.llm_failures {
                 anyhow::bail!("simulated LLM probe failure");
             }
@@ -576,6 +600,36 @@ mod tests {
                 "missing systemd command {command:?}"
             );
         }
+    }
+
+    #[test]
+    fn setup_probes_the_existing_categories_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        paths.ensure().unwrap();
+        let text = super::draft::starter_categories().replace(
+            "A bill, receipt, payment request, or tax document from a vendor.",
+            "A vendor bill or receipt.",
+        );
+        std::fs::write(&paths.categories_file, &text).unwrap();
+        let expected = CategorySet::parse(&text).unwrap();
+        let secret = secret_script(tmp.path());
+        let mut p = ScriptedPrompter::new(happy_answers(&secret));
+        let mut probes = FakeProbes::default();
+        let mut final_check = |_: &Paths| -> Result<()> { Ok(()) };
+
+        setup_with(&paths, false, &mut p, &mut probes, &mut final_check).unwrap();
+
+        assert_eq!(
+            probes.llm_prompt_versions,
+            [expected.prompt_version],
+            "the LLM probe must use the categories `install` preserves"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&paths.categories_file).unwrap(),
+            text,
+            "an existing categories file must never be rewritten"
+        );
     }
 
     #[test]
@@ -795,14 +849,68 @@ mod tests {
             Answer::Text(String::new()), // no arguments
         ]);
 
-        let choice = ask_secret(&mut p, "account", "work").unwrap();
+        let (choice, secret) = ask_secret(&mut p, "account", "work").unwrap();
 
         assert_eq!(choice.password_cmd, [program]);
+        assert_eq!(secret, "hunter2");
+    }
+
+    #[test]
+    fn a_failed_secret_lookup_can_be_retried_after_a_successful_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let program = tmp.path().join("flaky-secret");
+        let runs = tmp.path().join("runs.txt");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\n\
+                 count='{}'\n\
+                 n=0\n\
+                 [ -f \"$count\" ] && n=$(cat \"$count\")\n\
+                 n=$((n + 1))\n\
+                 printf '%s\\n' \"$n\" > \"$count\"\n\
+                 [ \"$n\" -eq 2 ] && exit 1\n\
+                 printf '%s\\n' 'hunter2'\n",
+                runs.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&program).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&program, perms).unwrap();
+        }
+        let program = program.to_string_lossy().into_owned();
+        let mut p = ScriptedPrompter::new([
+            Answer::Index(2), // secret backend: command
+            Answer::Text(program.clone()),
+            Answer::Text(String::new()), // no arguments
+            Answer::Index(0),            // the second run failed; Retry
+            Answer::Text(program.clone()),
+            Answer::Text(String::new()), // no arguments
+        ]);
+
+        let (choice, secret) = ask_secret(&mut p, "account", "work").unwrap();
+
+        assert_eq!(choice.password_cmd, [program]);
+        assert_eq!(secret, "hunter2");
+        assert_eq!(
+            std::fs::read_to_string(&runs).unwrap().trim(),
+            "4",
+            "the first run stored, the second failed, and Retry ran both again"
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn a_failed_journal_project_write_warns_and_still_runs_the_final_check() {
+        // SAFETY: `geteuid` takes no arguments and reads process credentials.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root ignores mode bits, so the read-only premise does not hold.
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::tempdir().unwrap();

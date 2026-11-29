@@ -10,7 +10,7 @@ use crate::config::{
     AccountConfig, ActionsConfig, CalendarConfig, Config, General, JournalConfig, LimitsConfig,
     LlmConfig, NotifyConfig,
 };
-use crate::paths::{Paths, write_atomic};
+use crate::paths::{Paths, write_atomic, write_new};
 
 use super::optional_step::JournalProject;
 
@@ -33,7 +33,7 @@ impl Draft {
     pub fn new() -> Self {
         Draft {
             general: General {
-                timezone: "UTC".into(),
+                timezone: detect_timezone(),
                 dry_run: true,
                 log_level: "info".into(),
                 log_message_bodies: false,
@@ -102,6 +102,25 @@ impl Default for Draft {
     }
 }
 
+/// Detect the local IANA timezone: `TZ`, then `/etc/timezone`, then `UTC`.
+fn detect_timezone() -> String {
+    let tz = std::env::var("TZ").ok();
+    let etc = std::fs::read_to_string("/etc/timezone").ok();
+    timezone_from(tz.as_deref(), etc.as_deref())
+}
+
+/// The pure timezone choice behind [`detect_timezone`]: the first trimmed,
+/// non-empty candidate wins, and `UTC` is the fallback.
+fn timezone_from(tz_env: Option<&str>, etc_timezone: Option<&str>) -> String {
+    for candidate in [tz_env, etc_timezone].into_iter().flatten() {
+        let candidate = candidate.trim();
+        if !candidate.is_empty() {
+            return candidate.to_string();
+        }
+    }
+    "UTC".into()
+}
+
 /// What `install` wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallReport {
@@ -149,7 +168,8 @@ pub fn install(paths: &Paths, draft: &Draft, force: bool) -> Result<InstallRepor
 
     let categories = paths.categories_file.clone();
     if !categories.exists() {
-        write_atomic(&categories, starter_categories())
+        // `write_new` never replaces a file a concurrent creator made.
+        write_new(&categories, starter_categories())
             .with_context(|| format!("writing {}", categories.display()))?;
     }
 
@@ -276,6 +296,20 @@ mod tests {
     }
 
     #[test]
+    fn timezone_detection_prefers_tz_then_etc_then_utc() {
+        assert_eq!(
+            timezone_from(Some(" Europe/Berlin "), Some("America/New_York\n")),
+            "Europe/Berlin"
+        );
+        assert_eq!(
+            timezone_from(Some("   "), Some("America/New_York\n")),
+            "America/New_York"
+        );
+        assert_eq!(timezone_from(None, Some("  \n")), "UTC");
+        assert_eq!(timezone_from(None, None), "UTC");
+    }
+
+    #[test]
     fn literal_passwords_are_never_serialized() {
         let draft = draft_with_password(Some("hunter2"));
         let toml = draft.to_toml().unwrap();
@@ -370,16 +404,23 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_categories_failure_leaves_the_existing_config_untouched() {
+        use std::os::unix::fs::symlink;
+
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::under(tmp.path());
         paths.ensure().unwrap();
         let old = "original = true\n";
         std::fs::write(&paths.config_file, old).unwrap();
-        // The atomic writer's temp name for categories.md is deterministic;
-        // occupying it makes the categories write fail.
-        std::fs::create_dir(paths.config_dir.join(".categories.md.tmp")).unwrap();
+        // `exists()` follows the link, so a dangling target looks missing; the
+        // no-replace create still refuses the symlink and fails the write.
+        symlink(
+            paths.config_dir.join("missing-categories-target"),
+            &paths.categories_file,
+        )
+        .unwrap();
 
         let err = install(&paths, &Draft::new(), true).unwrap_err();
 
