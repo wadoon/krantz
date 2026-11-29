@@ -17,9 +17,10 @@
 //! project directory to audit against.
 
 use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, NaiveDate};
 use sha2::Digest;
 
@@ -28,7 +29,9 @@ use crate::config::JournalConfig;
 use crate::journal::audit::{DecisionSource, JournalAudit, JournalDetail, JournalEvent};
 use crate::journal::guard::{GuardFailure, GuardLimits, check_summary, check_thread};
 use crate::journal::model::{JOURNAL_PROMPT_VERSION, JournalModel, JournalRequest, MailDigest};
-use crate::journal::pending::{PendingJournal, write_pending};
+use crate::journal::pending::{
+    PendingJournal, pending_thread_id, read_pending, remove_pending, write_pending,
+};
 use crate::journal::registry::{JournalRegistry, Project};
 use crate::journal::store::{JournalStore, render_index};
 use crate::journal::types::ThreadMeta;
@@ -56,6 +59,37 @@ pub enum UpdateOutcome {
     Queued { id: String, reason: String },
     /// A model or I/O error stopped the update, or the journal/project is
     /// disabled and the update was refused before any work.
+    Failed,
+}
+
+/// One proposal after target resolution, ready for the shared
+/// validate-snapshot-write transaction.
+struct Proposal<'a> {
+    /// Thread file the proposal targets.
+    thread_id: &'a str,
+    /// Complete proposed thread Markdown.
+    thread_markdown: &'a str,
+    /// Complete proposed `SUMMARY.md`.
+    summary_markdown: &'a str,
+    /// The summary currently on disk (empty when the file is missing).
+    current_summary: &'a str,
+    /// The model's audit note, when it supplied one.
+    note: Option<&'a str>,
+    /// Who decided the update.
+    source: DecisionSource,
+    /// Privacy-preserving mail id, when the update came from mail.
+    mail_id_hash: Option<&'a str>,
+    /// Pending proposal resolved by this update, when it came from review.
+    pending_id: Option<&'a str>,
+}
+
+/// Result of the shared validate-snapshot-write transaction.
+enum ApplyOutcome {
+    /// The proposal was written, indexed, and audited.
+    Applied { new_thread: bool },
+    /// A guard refused the proposal; nothing was written.
+    Refused { failure: GuardFailure },
+    /// An I/O failure occurred; it was audited and nothing is published.
     Failed,
 }
 
@@ -206,48 +240,234 @@ impl JournalService {
             (id, proposal.thread_markdown.clone())
         };
 
+        match self.apply_proposal(
+            &project,
+            now,
+            &threads,
+            Proposal {
+                thread_id: &thread_id,
+                thread_markdown: &thread_markdown,
+                summary_markdown: &proposal.summary_markdown,
+                current_summary: &summary,
+                note: proposal.note.as_deref(),
+                source: DecisionSource::Auto,
+                mail_id_hash: Some(&mail_id_hash),
+                pending_id: None,
+            },
+        ) {
+            ApplyOutcome::Applied { new_thread } => Ok(UpdateOutcome::Applied {
+                thread: thread_id,
+                new_thread,
+            }),
+            ApplyOutcome::Refused { failure } => self.queue(
+                &project,
+                now,
+                &mail_id_hash,
+                &threads,
+                &thread_id,
+                &thread_markdown,
+                &proposal.summary_markdown,
+                failure,
+                proposal.note.as_deref(),
+            ),
+            ApplyOutcome::Failed => Ok(UpdateOutcome::Failed),
+        }
+    }
+
+    /// Accept a queued proposal: re-validate it against the current journal,
+    /// apply it through the same transaction as [`update`](Self::update),
+    /// audit the review, and delete the pending JSON and diff.
+    ///
+    /// A proposal that no longer validates leaves the pending files intact
+    /// and is reported as an error; it is never forced. An I/O failure during
+    /// the shared transaction is audited and returned as
+    /// [`UpdateOutcome::Failed`], again leaving the pending files in place.
+    pub fn accept_pending(
+        &mut self,
+        project_dir: &Path,
+        id: &str,
+        now: &str,
+    ) -> Result<UpdateOutcome> {
+        let pending = read_pending(project_dir, id)?;
+        let project = self.project_for_pending_dir(&pending.project, project_dir)?;
+        let thread_id = pending_thread_id(&pending)?;
+        journal_date(now)?;
+
+        let summary = match self.store.read_summary(&project.slug) {
+            Ok(summary) => summary,
+            Err(err) => {
+                let _ = self.fail_source(
+                    DecisionSource::Cli,
+                    &project,
+                    now,
+                    None,
+                    &format!("reading SUMMARY.md: {err:#}"),
+                );
+                return Ok(UpdateOutcome::Failed);
+            }
+        };
+        let threads = match self.store.threads(&project.slug) {
+            Ok(threads) => threads,
+            Err(err) => {
+                let _ = self.fail_source(
+                    DecisionSource::Cli,
+                    &project,
+                    now,
+                    None,
+                    &format!("reading journal threads: {err:#}"),
+                );
+                return Ok(UpdateOutcome::Failed);
+            }
+        };
+
+        // Never replace a thread file the store could not parse: it is absent
+        // from `threads`, so the shared transaction would not snapshot it.
+        let thread_rel = PathBuf::from(THREADS_DIR).join(format!("{thread_id}.md"));
+        if project.dir.join(&thread_rel).exists()
+            && !threads.iter().any(|thread| thread.id == thread_id)
+        {
+            bail!(
+                "pending proposal {id:?} targets a thread that cannot be read; refusing to overwrite it"
+            );
+        }
+
+        match self.apply_proposal(
+            &project,
+            now,
+            &threads,
+            Proposal {
+                thread_id: &thread_id,
+                thread_markdown: &pending.thread_markdown,
+                summary_markdown: &pending.summary_markdown,
+                current_summary: &summary,
+                note: pending.note.as_deref(),
+                source: DecisionSource::Cli,
+                mail_id_hash: None,
+                pending_id: Some(&pending.id),
+            },
+        ) {
+            ApplyOutcome::Applied { new_thread } => {
+                remove_pending(project_dir, &pending.id)?;
+                let detail = JournalDetail {
+                    decision_source: Some(DecisionSource::Cli),
+                    pending_id: Some(pending.id.clone()),
+                    path: Some(pending.thread_path.clone()),
+                    ..JournalDetail::default()
+                };
+                if let Err(err) = self.log(
+                    &project,
+                    now,
+                    JournalEvent::ReviewAccepted,
+                    Some(&thread_id),
+                    pending.note.as_deref().unwrap_or_default(),
+                    &detail,
+                ) {
+                    log::warn!("journal review audit failed after accepting: {err:#}");
+                }
+                Ok(UpdateOutcome::Applied {
+                    thread: thread_id,
+                    new_thread,
+                })
+            }
+            ApplyOutcome::Refused { failure } => Err(anyhow!(
+                "pending proposal {id:?} no longer validates: {failure}; it was left in place"
+            )),
+            ApplyOutcome::Failed => Ok(UpdateOutcome::Failed),
+        }
+    }
+
+    /// Reject a queued proposal: delete the pending JSON and diff, audit the
+    /// review, and touch no journal file.
+    pub fn reject_pending(&mut self, project_dir: &Path, id: &str, now: &str) -> Result<()> {
+        let pending = read_pending(project_dir, id)?;
+        let project = self.project_for_pending_dir(&pending.project, project_dir)?;
+        let thread_id = pending_thread_id(&pending)?;
+        journal_date(now)?;
+
+        remove_pending(project_dir, &pending.id)?;
+
+        let detail = JournalDetail {
+            decision_source: Some(DecisionSource::Cli),
+            pending_id: Some(pending.id.clone()),
+            path: Some(pending.thread_path.clone()),
+            ..JournalDetail::default()
+        };
+        if let Err(err) = self.log(
+            &project,
+            now,
+            JournalEvent::ReviewRejected,
+            Some(&thread_id),
+            pending.note.as_deref().unwrap_or_default(),
+            &detail,
+        ) {
+            log::warn!("journal review audit failed after rejecting: {err:#}");
+        }
+        Ok(())
+    }
+
+    /// Resolve the project a pending proposal names and require it to be the
+    /// directory the pending file was read from.
+    fn project_for_pending_dir(&self, slug: &str, project_dir: &Path) -> Result<Project> {
+        let Some(project) = self.registry.get(slug).cloned() else {
+            bail!("unknown journal project {slug:?}");
+        };
+        let expected = fs::canonicalize(&project.dir).with_context(|| {
+            format!(
+                "resolving journal project directory {}",
+                project.dir.display()
+            )
+        })?;
+        let actual = fs::canonicalize(project_dir)
+            .with_context(|| format!("resolving journal directory {}", project_dir.display()))?;
+        if expected != actual {
+            bail!(
+                "pending proposal belongs to project {slug:?} at {}, not {}",
+                project.dir.display(),
+                project_dir.display()
+            );
+        }
+        Ok(project)
+    }
+
+    /// Validate, snapshot, write, index, and audit one resolved proposal.
+    ///
+    /// This is the single transaction shared by the automatic path and the
+    /// accepted-review path. A guard failure returns [`ApplyOutcome::Refused`]
+    /// before anything is written; an I/O failure is rolled back, audited as
+    /// `journal.error`, and returned as [`ApplyOutcome::Failed`].
+    fn apply_proposal(
+        &mut self,
+        project: &Project,
+        now: &str,
+        threads: &[ThreadMeta],
+        proposal: Proposal<'_>,
+    ) -> ApplyOutcome {
         let previous_thread = threads
             .iter()
-            .find(|thread| thread.id == thread_id)
+            .find(|thread| thread.id == proposal.thread_id)
             .map(|thread| thread.markdown.as_str());
+        let new_thread = previous_thread.is_none();
         let had_summary = project.dir.join(SUMMARY).exists();
-        let previous_summary = had_summary.then_some(summary.as_str());
+        let previous_summary = had_summary.then_some(proposal.current_summary);
 
-        if let Err(failure) =
-            check_thread(&thread_markdown, previous_thread, &thread_id, &self.limits)
-        {
-            return self.queue(
-                &project,
-                now,
-                &mail_id_hash,
-                &threads,
-                &thread_id,
-                &thread_markdown,
-                &proposal.summary_markdown,
-                failure,
-                proposal.note.as_deref(),
-            );
-        }
-        if let Err(failure) = check_summary(
-            &proposal.summary_markdown,
-            previous_summary,
-            &project,
+        if let Err(failure) = check_thread(
+            proposal.thread_markdown,
+            previous_thread,
+            proposal.thread_id,
             &self.limits,
         ) {
-            return self.queue(
-                &project,
-                now,
-                &mail_id_hash,
-                &threads,
-                &thread_id,
-                &thread_markdown,
-                &proposal.summary_markdown,
-                failure,
-                proposal.note.as_deref(),
-            );
+            return ApplyOutcome::Refused { failure };
+        }
+        if let Err(failure) = check_summary(
+            proposal.summary_markdown,
+            previous_summary,
+            project,
+            &self.limits,
+        ) {
+            return ApplyOutcome::Refused { failure };
         }
 
-        let thread_rel = PathBuf::from(THREADS_DIR).join(format!("{thread_id}.md"));
+        let thread_rel = PathBuf::from(THREADS_DIR).join(format!("{}.md", proposal.thread_id));
         let summary_rel = Path::new(SUMMARY);
 
         // Snapshot every file that is replaced; a new thread has no previous
@@ -255,44 +475,51 @@ impl JournalService {
         if previous_thread.is_some()
             && let Err(err) = self.store.snapshot(&project.slug, &thread_rel)
         {
-            return self.fail(
-                &project,
+            let _ = self.fail_source(
+                proposal.source,
+                project,
                 now,
-                Some(&mail_id_hash),
+                proposal.mail_id_hash,
                 &format!("snapshotting the thread: {err:#}"),
             );
+            return ApplyOutcome::Failed;
         }
         if had_summary && let Err(err) = self.store.snapshot(&project.slug, summary_rel) {
-            return self.fail(
-                &project,
+            let _ = self.fail_source(
+                proposal.source,
+                project,
                 now,
-                Some(&mail_id_hash),
+                proposal.mail_id_hash,
                 &format!("snapshotting SUMMARY.md: {err:#}"),
             );
+            return ApplyOutcome::Failed;
         }
 
-        if let Err(err) =
-            self.store
-                .write_atomic(&project.slug, &thread_rel, thread_markdown.as_bytes())
-        {
+        if let Err(err) = self.store.write_atomic(
+            &project.slug,
+            &thread_rel,
+            proposal.thread_markdown.as_bytes(),
+        ) {
             // The atomic rename may have published despite the error; restore
             // and rebuild the index so the visible state is consistent.
             self.rollback(
-                &project,
+                project,
                 now,
                 &thread_rel,
                 summary_rel,
                 previous_thread,
                 had_summary,
-                &summary,
+                proposal.current_summary,
                 false,
             );
-            return self.fail(
-                &project,
+            let _ = self.fail_source(
+                proposal.source,
+                project,
                 now,
-                Some(&mail_id_hash),
+                proposal.mail_id_hash,
                 &format!("writing the thread: {err:#}"),
             );
+            return ApplyOutcome::Failed;
         }
         if let Err(err) = self.store.write_atomic(
             &project.slug,
@@ -300,69 +527,71 @@ impl JournalService {
             proposal.summary_markdown.as_bytes(),
         ) {
             self.rollback(
-                &project,
+                project,
                 now,
                 &thread_rel,
                 summary_rel,
                 previous_thread,
                 had_summary,
-                &summary,
+                proposal.current_summary,
                 true,
             );
-            return self.fail(
-                &project,
+            let _ = self.fail_source(
+                proposal.source,
+                project,
                 now,
-                Some(&mail_id_hash),
+                proposal.mail_id_hash,
                 &format!("writing SUMMARY.md: {err:#}"),
             );
+            return ApplyOutcome::Failed;
         }
-        if let Err(err) = self.store.rebuild_index(&project, now) {
+        if let Err(err) = self.store.rebuild_index(project, now) {
             self.rollback(
-                &project,
+                project,
                 now,
                 &thread_rel,
                 summary_rel,
                 previous_thread,
                 had_summary,
-                &summary,
+                proposal.current_summary,
                 true,
             );
-            return self.fail(
-                &project,
+            let _ = self.fail_source(
+                proposal.source,
+                project,
                 now,
-                Some(&mail_id_hash),
+                proposal.mail_id_hash,
                 &format!("rebuilding INDEX.md: {err:#}"),
             );
+            return ApplyOutcome::Failed;
         }
 
-        let (added, removed) = line_changes(previous_thread, &thread_markdown);
+        let (added, removed) = line_changes(previous_thread, proposal.thread_markdown);
         let detail = JournalDetail {
             added,
             removed,
             model: Some(self.model.model_name().to_owned()),
             prompt_version: Some(JOURNAL_PROMPT_VERSION.to_owned()),
-            mail_id_hash: Some(mail_id_hash.clone()),
+            mail_id_hash: proposal.mail_id_hash.map(str::to_owned),
             content_hash_before: previous_thread.map(content_hash),
-            content_hash_after: Some(content_hash(&thread_markdown)),
+            content_hash_after: Some(content_hash(proposal.thread_markdown)),
             guard: Some(GUARD_PASSED.to_owned()),
-            decision_source: Some(DecisionSource::Auto),
+            decision_source: Some(proposal.source),
+            pending_id: proposal.pending_id.map(str::to_owned),
             ..JournalDetail::default()
         };
         if let Err(err) = self.log(
-            &project,
+            project,
             now,
             JournalEvent::UpdateAccepted,
-            Some(&thread_id),
-            proposal.note.as_deref().unwrap_or_default(),
+            Some(proposal.thread_id),
+            proposal.note.unwrap_or_default(),
             &detail,
         ) {
             log::warn!("journal update audit failed after applying: {err:#}");
         }
 
-        Ok(UpdateOutcome::Applied {
-            thread: thread_id,
-            new_thread,
-        })
+        ApplyOutcome::Applied { new_thread }
     }
 
     /// Restore the thread and summary after a failed apply and rebuild the
@@ -493,12 +722,24 @@ impl JournalService {
         mail_id_hash: Option<&str>,
         message: &str,
     ) -> Result<UpdateOutcome> {
+        self.fail_source(DecisionSource::Auto, project, now, mail_id_hash, message)
+    }
+
+    /// Audit a failure attributed to `source` and turn it into `Failed`.
+    fn fail_source(
+        &mut self,
+        source: DecisionSource,
+        project: &Project,
+        now: &str,
+        mail_id_hash: Option<&str>,
+        message: &str,
+    ) -> Result<UpdateOutcome> {
         let detail = JournalDetail {
             model: Some(self.model.model_name().to_owned()),
             prompt_version: Some(JOURNAL_PROMPT_VERSION.to_owned()),
             mail_id_hash: mail_id_hash.map(str::to_owned),
             guard: Some("error".to_owned()),
-            decision_source: Some(DecisionSource::Auto),
+            decision_source: Some(source),
             ..JournalDetail::default()
         };
         if let Err(err) = self.log(project, now, JournalEvent::Error, None, message, &detail) {
@@ -768,7 +1009,7 @@ mod tests {
     use super::*;
     use crate::audit::message_id_hash;
     use crate::journal::{
-        JournalModel, JournalProposal, JournalRequest, MailDigest, PendingJournal,
+        JournalModel, JournalProposal, JournalRequest, MailDigest, PendingJournal, write_pending,
     };
     use crate::model::{Facts, SmimeFacts};
 
@@ -983,6 +1224,25 @@ mod tests {
         fx.records().pop().expect("an audit record")
     }
 
+    fn pending_proposal(
+        id: &str,
+        thread_path: &str,
+        thread_markdown: String,
+        summary_markdown: String,
+    ) -> PendingJournal {
+        PendingJournal {
+            id: id.into(),
+            project: "krantz".into(),
+            created_at: "2026-11-29T10:00:00Z".into(),
+            thread_path: thread_path.into(),
+            summary_path: "SUMMARY.md".into(),
+            thread_markdown,
+            summary_markdown,
+            reason: "missing required heading `## Log`".into(),
+            note: Some("fixture note".into()),
+        }
+    }
+
     #[test]
     fn a_new_thread_is_written_with_the_generated_id_and_audited() {
         let fx = Fixture::new();
@@ -1130,6 +1390,13 @@ mod tests {
         assert_eq!(pending.summary_markdown, summary_markdown("After."));
         assert!(pending.reason.contains("## Log"));
         assert_eq!(pending.note.as_deref(), Some("fixture"));
+
+        let diff_path = format!("pending/{id}.diff");
+        assert!(fx.exists(&diff_path), "missing {diff_path}");
+        let diff = fx.read(&diff_path);
+        assert!(diff.contains("--- a/threads/"), "{diff}");
+        assert!(diff.contains("+++ b/threads/"), "{diff}");
+        assert!(diff.contains("@@ "), "{diff}");
 
         #[cfg(unix)]
         {
@@ -1513,6 +1780,199 @@ mod tests {
             record["note"].as_str().unwrap().contains("INDEX.md"),
             "{record}"
         );
+    }
+
+    #[test]
+    fn accepting_a_pending_proposal_applies_it_and_audits_the_review() {
+        let fx = Fixture::new();
+        let old_thread = thread_markdown(EXISTING, "CalDAV sync", "Old text.");
+        let old_summary = summary_markdown("Before.");
+        fx.put(&format!("threads/{EXISTING}.md"), &old_thread);
+        fx.put("SUMMARY.md", &old_summary);
+        let new_thread = thread_markdown(EXISTING, "CalDAV sync", "Old text.\n\nNew detail.");
+        let pending = pending_proposal(
+            "review-1",
+            &format!("threads/{EXISTING}.md"),
+            new_thread.clone(),
+            summary_markdown("After."),
+        );
+        write_pending(&fx.dir, &pending).unwrap();
+        let mut service = fx.service(Box::new(FakeModel::err("must not be called")));
+
+        let outcome =
+            crate::journal::pending::accept_pending(&mut service, &fx.dir, "review-1", NOW)
+                .unwrap();
+
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Applied {
+                thread: EXISTING.into(),
+                new_thread: false,
+            }
+        );
+        assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), new_thread);
+        assert_eq!(fx.read("SUMMARY.md"), summary_markdown("After."));
+        assert!(fx.exists("INDEX.md"));
+        assert_eq!(fx.snapshots(&format!("threads/{EXISTING}.md")).len(), 1);
+        assert_eq!(fx.snapshots("SUMMARY.md").len(), 1);
+        assert!(!fx.exists("pending/review-1.json"));
+        assert!(!fx.exists("pending/review-1.diff"));
+
+        let records = fx.records();
+        let update = records
+            .iter()
+            .find(|record| record["kind"] == "journal.update")
+            .expect("the applied update is audited");
+        assert_eq!(update["event"], "accepted");
+        assert_eq!(update["decision_source"], "cli");
+        assert_eq!(update["pending_id"], "review-1");
+        assert_eq!(update["thread"], EXISTING);
+
+        let review = last_record(&fx);
+        assert_eq!(review["kind"], "journal.review");
+        assert_eq!(review["event"], "accept");
+        assert_eq!(review["project"], "krantz");
+        assert_eq!(review["thread"], EXISTING);
+        assert_eq!(review["pending_id"], "review-1");
+        assert_eq!(review["decision_source"], "cli");
+        assert!(fx.read("AUDIT.md").contains("review accepted"));
+    }
+
+    #[test]
+    fn accepting_an_invalid_pending_proposal_leaves_it_untouched() {
+        let fx = Fixture::new();
+        let old_thread = thread_markdown(EXISTING, "CalDAV sync", "Old text.");
+        let old_summary = summary_markdown("Before.");
+        fx.put(&format!("threads/{EXISTING}.md"), &old_thread);
+        fx.put("SUMMARY.md", &old_summary);
+        let broken =
+            thread_markdown(EXISTING, "CalDAV sync", "New text.").replace("## Log", "## Diary");
+        let pending = pending_proposal(
+            "review-1",
+            &format!("threads/{EXISTING}.md"),
+            broken,
+            summary_markdown("After."),
+        );
+        write_pending(&fx.dir, &pending).unwrap();
+        let mut service = fx.service(Box::new(FakeModel::err("must not be called")));
+
+        let error = crate::journal::pending::accept_pending(&mut service, &fx.dir, "review-1", NOW)
+            .expect_err("an invalid proposal must not be forced");
+
+        assert!(error.to_string().contains("## Log"), "{error}");
+        assert!(fx.exists("pending/review-1.json"));
+        assert!(fx.exists("pending/review-1.diff"));
+        assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), old_thread);
+        assert_eq!(fx.read("SUMMARY.md"), old_summary);
+        assert!(!fx.exists("INDEX.md"));
+        assert!(!fx.exists("history"));
+        assert!(
+            fx.records().is_empty(),
+            "a refused accept is not an applied update"
+        );
+    }
+
+    #[test]
+    fn accepting_a_pending_new_thread_creates_it() {
+        let fx = Fixture::new();
+        let pending = pending_proposal(
+            "review-1",
+            &format!("threads/{NEW_ID}.md"),
+            thread_markdown(NEW_ID, "IMAP timeouts", "The client stalls."),
+            summary_markdown("After."),
+        );
+        write_pending(&fx.dir, &pending).unwrap();
+        let mut service = fx.service(Box::new(FakeModel::err("must not be called")));
+
+        let outcome =
+            crate::journal::pending::accept_pending(&mut service, &fx.dir, "review-1", NOW)
+                .unwrap();
+
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Applied {
+                thread: NEW_ID.into(),
+                new_thread: true,
+            }
+        );
+        assert!(fx.exists(&format!("threads/{NEW_ID}.md")));
+        assert_eq!(fx.read("SUMMARY.md"), summary_markdown("After."));
+        assert!(fx.exists("INDEX.md"));
+        assert!(
+            fx.snapshots(&format!("threads/{NEW_ID}.md")).is_empty(),
+            "a new thread has no previous version to snapshot"
+        );
+        assert!(!fx.exists("pending/review-1.json"));
+    }
+
+    #[test]
+    fn rejecting_a_pending_proposal_deletes_it_and_audits_without_writing() {
+        let fx = Fixture::new();
+        let old_thread = thread_markdown(EXISTING, "CalDAV sync", "Old text.");
+        let old_summary = summary_markdown("Before.");
+        fx.put(&format!("threads/{EXISTING}.md"), &old_thread);
+        fx.put("SUMMARY.md", &old_summary);
+        let pending = pending_proposal(
+            "review-1",
+            &format!("threads/{EXISTING}.md"),
+            thread_markdown(EXISTING, "CalDAV sync", "New text."),
+            summary_markdown("After."),
+        );
+        write_pending(&fx.dir, &pending).unwrap();
+        let mut service = fx.service(Box::new(FakeModel::err("must not be called")));
+
+        service.reject_pending(&fx.dir, "review-1", NOW).unwrap();
+
+        assert!(!fx.exists("pending/review-1.json"));
+        assert!(!fx.exists("pending/review-1.diff"));
+        assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), old_thread);
+        assert_eq!(fx.read("SUMMARY.md"), old_summary);
+        assert!(!fx.exists("INDEX.md"));
+        assert!(!fx.exists("history"));
+
+        let review = last_record(&fx);
+        assert_eq!(review["kind"], "journal.review");
+        assert_eq!(review["event"], "reject");
+        assert_eq!(review["thread"], EXISTING);
+        assert_eq!(review["pending_id"], "review-1");
+        assert_eq!(review["decision_source"], "cli");
+        assert!(fx.read("AUDIT.md").contains("review rejected"));
+    }
+
+    #[test]
+    fn accepting_a_pending_that_names_another_project_is_refused() {
+        let fx = Fixture::new();
+        let other = fx.root.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(
+            other.join("PROJECT.md"),
+            "+++\nslug = \"other\"\nname = \"Other\"\n\
+             description = \"Another project.\"\n+++\n\nNotes.\n",
+        )
+        .unwrap();
+        let mut pending = pending_proposal(
+            "review-1",
+            &format!("threads/{NEW_ID}.md"),
+            thread_markdown(NEW_ID, "IMAP timeouts", "The client stalls."),
+            summary_markdown("After."),
+        );
+        pending.project = "other".into();
+        write_pending(&fx.dir, &pending).unwrap();
+        let mut service = fx.service(Box::new(FakeModel::err("must not be called")));
+
+        assert!(
+            service.accept_pending(&fx.dir, "review-1", NOW).is_err(),
+            "a pending proposal must not apply to a different project directory"
+        );
+        assert!(
+            service.reject_pending(&fx.dir, "review-1", NOW).is_err(),
+            "reject must also refuse a mismatched project"
+        );
+        assert!(fx.exists("pending/review-1.json"));
+        assert!(!fx.exists(&format!("threads/{NEW_ID}.md")));
+        assert!(!fx.exists("SUMMARY.md"));
+        assert!(!fx.exists("INDEX.md"));
+        assert!(fx.records().is_empty());
     }
 
     #[test]

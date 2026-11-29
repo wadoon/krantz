@@ -6,16 +6,20 @@
 //! directory is `0700` and symlinks are refused, exactly like the journal
 //! store.
 //!
-//! Task 9 only writes pending proposals. Diff generation and the
-//! list/accept/reject verbs are added by the review task.
+//! A proposal is stored together with `pending/<id>.diff`, a human-readable
+//! unified diff against the files that existed when it was queued. The diff
+//! is only for review: accepting re-validates the stored Markdown and applies
+//! it through the service's normal transaction, never by patching.
 
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+use super::diff::{DEFAULT_CONTEXT, unified_diff_named};
+use super::service::{JournalService, UpdateOutcome};
 use crate::store::atomic;
 
 /// Proposals waiting for a human decision.
@@ -49,15 +53,219 @@ pub struct PendingJournal {
     pub note: Option<String>,
 }
 
-/// Write `p` to `<project_dir>/pending/<id>.json` atomically, `0600`.
+/// Write `p` to `<project_dir>/pending/<id>.json` and its unified diff to
+/// `<id>.diff`, both atomically as `0600`.
 ///
-/// The target must not be a symlink and the pending directory chain must be
-/// real directories; a failure leaves no partially written JSON behind.
+/// The diff compares the proposed Markdown with the files that exist now; a
+/// missing target (a new thread or a first summary) reads as empty. The
+/// targets must not be symlinks and the pending directory chain must be real
+/// directories; a failure leaves no partially written file behind.
 pub fn write_pending(project_dir: &Path, p: &PendingJournal) -> Result<()> {
     if !super::guard::is_safe_thread_id(&p.id) {
         bail!("pending id {:?} is not a safe path component", p.id);
     }
+    pending_thread_id(p)?;
 
+    let dir = ensure_pending_dir(project_dir)?;
+    let json_path = dir.join(format!("{}.json", p.id));
+    let diff_path = dir.join(format!("{}.diff", p.id));
+    check_file_target(&json_path)?;
+    check_file_target(&diff_path)?;
+
+    let old_thread = read_existing(project_dir, &p.thread_path)?;
+    let old_summary = read_existing(project_dir, &p.summary_path)?;
+    let mut diff = unified_diff_named(
+        &old_thread,
+        &p.thread_markdown,
+        DEFAULT_CONTEXT,
+        &format!("a/{}", p.thread_path),
+        &format!("b/{}", p.thread_path),
+    );
+    diff.push_str(&unified_diff_named(
+        &old_summary,
+        &p.summary_markdown,
+        DEFAULT_CONTEXT,
+        &format!("a/{}", p.summary_path),
+        &format!("b/{}", p.summary_path),
+    ));
+
+    atomic::write_atomic(&diff_path, diff.as_bytes())?;
+
+    let mut bytes = serde_json::to_vec_pretty(p)
+        .with_context(|| format!("serializing pending proposal {}", p.id))?;
+    bytes.push(b'\n');
+    atomic::write_atomic(&json_path, &bytes)
+}
+
+/// Every pending proposal in `project_dir`, oldest `created_at` first.
+///
+/// A missing `pending/` directory means "nothing waiting"; any other read or
+/// parse failure is returned so a corrupt proposal is never silently hidden
+/// from the reviewer. Only `*.json` entries are proposals; temp and diff
+/// files are skipped.
+pub fn list_pending(project_dir: &Path) -> Result<Vec<PendingJournal>> {
+    let Some(dir) = existing_pending_dir(project_dir)? else {
+        return Ok(Vec::new());
+    };
+    let mut listed = Vec::new();
+    for entry in fs::read_dir(&dir)
+        .with_context(|| format!("reading pending directory {}", dir.display()))?
+    {
+        let entry =
+            entry.with_context(|| format!("reading pending directory {}", dir.display()))?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("reading metadata of {}", path.display()))?;
+        if file_type.is_symlink() {
+            if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+                bail!("refusing symlinked pending proposal {}", path.display());
+            }
+            continue;
+        }
+        if !file_type.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("reading pending proposal {}", path.display()))?;
+        let pending: PendingJournal = serde_json::from_str(&text)
+            .with_context(|| format!("parsing pending proposal {}", path.display()))?;
+        let stem = path.file_stem().and_then(|stem| stem.to_str());
+        if stem != Some(pending.id.as_str()) {
+            bail!(
+                "pending file {} contains id {:?}",
+                path.display(),
+                pending.id
+            );
+        }
+        if !super::guard::is_safe_thread_id(&pending.id) {
+            bail!("pending id {:?} is not a safe path component", pending.id);
+        }
+        pending_thread_id(&pending)?;
+        listed.push(pending);
+    }
+    listed.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(listed)
+}
+
+/// Read one pending proposal by review id.
+///
+/// The id must be a safe path component and must match the `id` stored inside
+/// the JSON, so a renamed or tampered file is refused.
+pub fn read_pending(project_dir: &Path, id: &str) -> Result<PendingJournal> {
+    if !super::guard::is_safe_thread_id(id) {
+        bail!("pending id {id:?} is not a safe path component");
+    }
+    let Some(dir) = existing_pending_dir(project_dir)? else {
+        bail!("no pending proposal {id:?}");
+    };
+    let path = dir.join(format!("{id}.json"));
+    check_file_target(&path)?;
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            bail!("no pending proposal {id:?}")
+        }
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("reading pending proposal {}", path.display()));
+        }
+    };
+    let pending: PendingJournal = serde_json::from_str(&text)
+        .with_context(|| format!("parsing pending proposal {}", path.display()))?;
+    if pending.id != id {
+        bail!(
+            "pending file {} contains id {:?}, not {id:?}",
+            path.display(),
+            pending.id
+        );
+    }
+    pending_thread_id(&pending)?;
+    Ok(pending)
+}
+
+/// Delete `pending/<id>.json` and `pending/<id>.diff`.
+///
+/// A missing file is not an error: a crashed writer may have left only one of
+/// the pair.
+pub(crate) fn remove_pending(project_dir: &Path, id: &str) -> Result<()> {
+    if !super::guard::is_safe_thread_id(id) {
+        bail!("pending id {id:?} is not a safe path component");
+    }
+    let Some(dir) = existing_pending_dir(project_dir)? else {
+        return Ok(());
+    };
+    for extension in ["json", "diff"] {
+        let path = dir.join(format!("{id}.{extension}"));
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("removing pending file {}", path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The `threads/<id>.md` id a proposal targets.
+///
+/// Both stored paths are validated before any read or write so a tampered
+/// proposal cannot point outside the project or at a non-summary file.
+pub(crate) fn pending_thread_id(p: &PendingJournal) -> Result<String> {
+    if p.summary_path != "SUMMARY.md" {
+        bail!(
+            "pending summary path {:?} is not exactly `SUMMARY.md`",
+            p.summary_path
+        );
+    }
+    let rest = p.thread_path.strip_prefix("threads/").ok_or_else(|| {
+        anyhow!(
+            "pending thread path {:?} is not under `threads/`",
+            p.thread_path
+        )
+    })?;
+    let id = rest.strip_suffix(".md").ok_or_else(|| {
+        anyhow!(
+            "pending thread path {:?} does not end in `.md`",
+            p.thread_path
+        )
+    })?;
+    if !super::guard::is_safe_thread_id(id) {
+        bail!("pending thread id {id:?} is not a safe path component");
+    }
+    Ok(id.to_owned())
+}
+
+/// Accept the pending proposal `id`: re-validate it, apply it through the
+/// service transaction, audit the review, and remove the pending files.
+pub fn accept_pending(
+    service: &mut JournalService,
+    project_dir: &Path,
+    id: &str,
+    now: &str,
+) -> Result<UpdateOutcome> {
+    service.accept_pending(project_dir, id, now)
+}
+
+/// Reject the pending proposal `id`: delete the JSON and diff and touch no
+/// journal file.
+///
+/// This file-level helper cannot reach the daemon's audit log; callers that
+/// have a [`JournalService`] use `JournalService::reject_pending` so the
+/// `journal.review` event is recorded as well.
+pub fn reject_pending(project_dir: &Path, id: &str) -> Result<()> {
+    read_pending(project_dir, id)?;
+    remove_pending(project_dir, id)
+}
+
+/// The project directory must be a real directory, never a symlink.
+fn check_project_dir(project_dir: &Path) -> Result<()> {
     let project = fs::symlink_metadata(project_dir)
         .with_context(|| format!("reading metadata of {}", project_dir.display()))?;
     if project.file_type().is_symlink() {
@@ -72,46 +280,46 @@ pub fn write_pending(project_dir: &Path, p: &PendingJournal) -> Result<()> {
             project_dir.display()
         );
     }
+    Ok(())
+}
 
+/// `<project_dir>/pending`, creating it `0700` when missing.
+fn ensure_pending_dir(project_dir: &Path) -> Result<PathBuf> {
+    check_project_dir(project_dir)?;
     let dir = project_dir.join(PENDING_DIR);
     match fs::symlink_metadata(&dir) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                bail!("refusing symlinked pending directory {}", dir.display());
-            }
-            if !metadata.is_dir() {
-                bail!("pending path {} is not a directory", dir.display());
-            }
-        }
+        Ok(metadata) => check_pending_dir_metadata(&dir, &metadata)?,
         Err(err) if err.kind() == ErrorKind::NotFound => create_dir_0700(&dir)?,
         Err(err) => {
             return Err(err).with_context(|| format!("reading metadata of {}", dir.display()));
         }
     }
+    Ok(dir)
+}
 
-    let path = dir.join(format!("{}.json", p.id));
-    match fs::symlink_metadata(&path) {
+/// `<project_dir>/pending` when it exists, or `None` when nothing is queued.
+fn existing_pending_dir(project_dir: &Path) -> Result<Option<PathBuf>> {
+    check_project_dir(project_dir)?;
+    let dir = project_dir.join(PENDING_DIR);
+    match fs::symlink_metadata(&dir) {
         Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                bail!(
-                    "refusing to replace symlinked pending file {}",
-                    path.display()
-                );
-            }
-            if metadata.is_dir() {
-                bail!("pending path {} is a directory", path.display());
-            }
+            check_pending_dir_metadata(&dir, &metadata)?;
+            Ok(Some(dir))
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(err).with_context(|| format!("reading metadata of {}", path.display()));
-        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("reading metadata of {}", dir.display())),
     }
+}
 
-    let mut bytes = serde_json::to_vec_pretty(p)
-        .with_context(|| format!("serializing pending proposal {}", p.id))?;
-    bytes.push(b'\n');
-    atomic::write_atomic(&path, &bytes)
+/// The pending path must be a real directory, never a symlink or a file.
+fn check_pending_dir_metadata(dir: &Path, metadata: &fs::Metadata) -> Result<()> {
+    if metadata.file_type().is_symlink() {
+        bail!("refusing symlinked pending directory {}", dir.display());
+    }
+    if !metadata.is_dir() {
+        bail!("pending path {} is not a directory", dir.display());
+    }
+    Ok(())
 }
 
 /// Create one pending directory `0700`; its parent must already exist.
@@ -125,6 +333,43 @@ fn create_dir_0700(path: &Path) -> Result<()> {
     builder
         .create(path)
         .with_context(|| format!("creating pending directory {}", path.display()))
+}
+
+/// A pending file target must not be a symlink or a directory.
+fn check_file_target(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                bail!("refusing symlinked pending file {}", path.display());
+            }
+            if metadata.is_dir() {
+                bail!("pending path {} is a directory", path.display());
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading metadata of {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Read a journal file the proposal is diffed against; missing means empty.
+fn read_existing(project_dir: &Path, rel: &str) -> Result<String> {
+    let path = project_dir.join(rel);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                bail!("refusing symlinked journal file {}", path.display());
+            }
+            if !metadata.is_file() {
+                bail!("journal path {} is not a file", path.display());
+            }
+            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(err).with_context(|| format!("reading metadata of {}", path.display())),
+    }
 }
 
 #[cfg(test)]
@@ -218,5 +463,115 @@ mod tests {
 
         assert!(write_pending(&dir, &pending("x-1")).is_err());
         assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    fn pending_at(id: &str, created_at: &str) -> PendingJournal {
+        let mut p = pending(id);
+        p.created_at = created_at.into();
+        p
+    }
+
+    #[test]
+    fn write_pending_writes_a_diff_next_to_the_json() {
+        let (_tmp, dir) = fixture();
+        write_pending(&dir, &pending("review-1")).unwrap();
+
+        let diff_path = dir.join("pending/review-1.diff");
+        let diff = fs::read_to_string(&diff_path).unwrap();
+        assert!(diff.contains("--- "), "{diff}");
+        assert!(diff.contains("+++ "), "{diff}");
+        assert!(diff.contains("@@ "), "{diff}");
+        assert!(diff.contains("+# X"), "{diff}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&diff_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn list_pending_is_sorted_by_created_at() {
+        let (_tmp, dir) = fixture();
+        write_pending(&dir, &pending_at("later-1", "2026-11-29T12:00:00Z")).unwrap();
+        write_pending(&dir, &pending_at("earlier-1", "2026-11-29T09:00:00Z")).unwrap();
+
+        let listed = list_pending(&dir).unwrap();
+
+        let ids: Vec<&str> = listed.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["earlier-1", "later-1"]);
+    }
+
+    #[test]
+    fn list_pending_is_empty_without_a_pending_directory() {
+        let (_tmp, dir) = fixture();
+        assert!(list_pending(&dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_pending_skips_non_json_entries() {
+        let (_tmp, dir) = fixture();
+        write_pending(&dir, &pending("review-1")).unwrap();
+        fs::write(dir.join("pending/notes.txt"), "not a proposal").unwrap();
+        fs::write(dir.join("pending/.tmp123"), "partial").unwrap();
+
+        let listed = list_pending(&dir).unwrap();
+
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "review-1");
+    }
+
+    #[test]
+    fn list_pending_rejects_malformed_json() {
+        let (_tmp, dir) = fixture();
+        fs::create_dir(dir.join("pending")).unwrap();
+        fs::write(dir.join("pending/broken-1.json"), "{").unwrap();
+
+        assert!(list_pending(&dir).is_err());
+    }
+
+    #[test]
+    fn read_pending_refuses_a_mismatched_id() {
+        let (_tmp, dir) = fixture();
+        write_pending(&dir, &pending("review-1")).unwrap();
+        let file = dir.join("pending/review-1.json");
+        let text = fs::read_to_string(&file)
+            .unwrap()
+            .replace("review-1", "other-1");
+        fs::write(&file, text).unwrap();
+
+        assert!(read_pending(&dir, "review-1").is_err());
+    }
+
+    #[test]
+    fn reject_pending_removes_the_json_and_diff_and_touches_nothing_else() {
+        let (_tmp, dir) = fixture();
+        let thread = "+++\nid = \"x\"\n+++\n# X\n";
+        let summary = "# Krantz\n\n## Status\n\nok\n\n## Focus\n\nx\n";
+        fs::create_dir(dir.join("threads")).unwrap();
+        fs::write(dir.join("threads/2026-11-28-imap-timeouts.md"), thread).unwrap();
+        fs::write(dir.join("SUMMARY.md"), summary).unwrap();
+        write_pending(&dir, &pending("review-1")).unwrap();
+        assert!(dir.join("pending/review-1.json").exists());
+        assert!(dir.join("pending/review-1.diff").exists());
+
+        reject_pending(&dir, "review-1").unwrap();
+
+        assert!(!dir.join("pending/review-1.json").exists());
+        assert!(!dir.join("pending/review-1.diff").exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("threads/2026-11-28-imap-timeouts.md")).unwrap(),
+            thread
+        );
+        assert_eq!(fs::read_to_string(dir.join("SUMMARY.md")).unwrap(), summary);
+        assert!(!dir.join("INDEX.md").exists());
+        assert!(!dir.join("history").exists());
+    }
+
+    #[test]
+    fn reject_pending_fails_for_an_unknown_id() {
+        let (_tmp, dir) = fixture();
+        assert!(reject_pending(&dir, "missing-1").is_err());
     }
 }
