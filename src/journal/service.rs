@@ -33,8 +33,9 @@ use crate::journal::attach::{
 use crate::journal::audit::{DecisionSource, JournalAudit, JournalDetail, JournalEvent};
 use crate::journal::guard::{GuardFailure, GuardLimits, GuardMode, check_summary, check_thread};
 use crate::journal::links::{
-    LinkCandidate, SeenWindow, append_links_jsonl, canonicalize, cap_mail_links, cap_thread_links,
-    extract_links, read_link_seen, render_links_md, selected_links, validate_selected,
+    LinkCandidate, MAX_LINKS_PER_THREAD, SeenWindow, append_links_jsonl, canonicalize,
+    cap_mail_links, extract_links, read_link_seen, render_links_md, selected_links,
+    validate_selected,
 };
 use crate::journal::model::{
     AttachmentInput, JOURNAL_PROMPT_VERSION, JournalModel, JournalProposal, JournalRequest,
@@ -158,6 +159,9 @@ struct Proposal<'a> {
     assigned: &'a [String],
     /// Link candidates extracted from this mail and its attachments.
     links: &'a [LinkCandidate],
+    /// Timestamp recorded as `seen_at` for newly appended link records. For a
+    /// queued proposal this is its original `created_at`, not the accept time.
+    link_seen_at: &'a str,
 }
 
 /// Result of the shared validate-snapshot-write transaction.
@@ -409,6 +413,7 @@ impl JournalService {
                 attachments: &staged,
                 assigned: &assigned,
                 links: &links,
+                link_seen_at: now,
             },
         ) {
             ApplyOutcome::Applied { new_thread } => Ok(UpdateOutcome::Applied {
@@ -564,6 +569,7 @@ impl JournalService {
                 attachments: &staged,
                 assigned: &assigned,
                 links: &pending.links,
+                link_seen_at: &pending.created_at,
             },
         ) {
             ApplyOutcome::Applied { new_thread } => {
@@ -859,6 +865,7 @@ impl JournalService {
         assigned: &[String],
         links: &[LinkCandidate],
         mail_id_hash: Option<&str>,
+        link_seen_at: &str,
     ) {
         for attachment in attachments
             .iter()
@@ -1002,7 +1009,7 @@ impl JournalService {
                 &selected,
                 Some(thread_id),
                 mail_id_hash,
-                now,
+                link_seen_at,
             )
         {
             let detail = JournalDetail {
@@ -1134,13 +1141,22 @@ impl JournalService {
         // actually carried, or a link the thread already selected. The
         // existing page's links are added with a `thread:<id>` source so a
         // model that preserves them is not refused; an invented URL still is.
+        // The union is never truncated: dropping a candidate here would make
+        // a legitimate 500-link page fail when it rotates one link.
         let mut candidates = proposal.links.to_vec();
         if let Some(existing) = previous_thread {
             candidates.extend(thread_link_candidates(existing, proposal.thread_id));
         }
-        let candidates = cap_thread_links(candidates);
-        if let Err(failure) = validate_selected(proposal.thread_markdown, &candidates) {
-            return ApplyOutcome::Refused { failure };
+        let selected = match validate_selected(proposal.thread_markdown, &candidates) {
+            Ok(selected) => selected,
+            Err(failure) => return ApplyOutcome::Refused { failure },
+        };
+        // The cap applies to the number of distinct links the page keeps,
+        // not to the candidate set used to validate it.
+        if selected > MAX_LINKS_PER_THREAD {
+            return ApplyOutcome::Refused {
+                failure: GuardFailure::TooManyLinks,
+            };
         }
 
         let thread_rel = PathBuf::from(THREADS_DIR).join(format!("{}.md", proposal.thread_id));
@@ -1254,6 +1270,7 @@ impl JournalService {
             proposal.assigned,
             proposal.links,
             proposal.mail_id_hash,
+            proposal.link_seen_at,
         );
 
         let (added, removed) = line_changes(previous_thread, proposal.thread_markdown);
@@ -3679,6 +3696,17 @@ mod tests {
         let staged = format!(".unfiled/{mail_hash}/notes.txt");
         assert!(fx.exists(&staged));
 
+        // Accept must stamp the link with the queued proposal's time, not the
+        // later human review time.
+        let pending_path = format!("pending/{id}.json");
+        let mut pending: PendingJournal = serde_json::from_str(&fx.read(&pending_path)).unwrap();
+        pending.created_at = "2026-11-28T10:00:00Z".into();
+        fs::write(
+            fx.dir.join(&pending_path),
+            serde_json::to_vec_pretty(&pending).unwrap(),
+        )
+        .unwrap();
+
         // The shrink heuristic is the only objection accept still has; the
         // explicit human override applies it and files the queued bytes.
         let mut review = fx.service(Box::new(FakeModel::err("must not be called")));
@@ -3705,6 +3733,10 @@ mod tests {
             .expect("the selected link is recorded on accept");
         assert_eq!(selected["selected"], true);
         assert_eq!(selected["thread"], EXISTING);
+        assert_eq!(
+            selected["seen_at"], "2026-11-28T10:00:00Z",
+            "accept uses the pending proposal's created_at"
+        );
         assert!(!fx.exists(&staged), "filed bytes are no longer staged");
         assert!(!fx.exists(&format!("pending/{id}.json")));
         assert!(
@@ -4125,6 +4157,54 @@ mod tests {
         );
         assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), old_thread);
         assert!(fx.exists(&format!("pending/{id}.json")));
+    }
+
+    #[test]
+    fn a_full_thread_can_rotate_one_link_and_stay_within_the_cap() {
+        let fx = Fixture::new();
+        let old_urls: Vec<String> = (0..crate::journal::MAX_LINKS_PER_THREAD)
+            .map(|index| format!("https://example.org/link-{index}"))
+            .collect();
+        let old_refs: Vec<&str> = old_urls.iter().map(String::as_str).collect();
+        let old_thread =
+            thread_markdown_with_links(EXISTING, "CalDAV sync", "Old text.", &old_refs);
+        let old_summary = summary_markdown("Before.");
+        fx.put(&format!("threads/{EXISTING}.md"), &old_thread);
+        fx.put("SUMMARY.md", &old_summary);
+
+        let body = "The replacement is https://example.org/new-link.";
+        let mut new_refs: Vec<&str> = old_urls.iter().skip(1).map(String::as_str).collect();
+        new_refs.push("https://example.org/new-link");
+        let model = FakeModel::ok(proposal(
+            EXISTING,
+            None,
+            thread_markdown_with_links(EXISTING, "CalDAV sync", "Old text.", &new_refs),
+            old_summary.clone(),
+        ));
+        let mut service = fx.service(Box::new(model));
+
+        let outcome = service
+            .update(
+                "krantz",
+                &mail_with("<imap-timeouts@example.org>", body),
+                &raw_mail(body, &[]),
+                NOW,
+            )
+            .unwrap();
+
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Applied {
+                thread: EXISTING.into(),
+                new_thread: false,
+            },
+            "dropping one old link and adding one new link stays at the cap"
+        );
+        let page = fx.read(&format!("threads/{EXISTING}.md"));
+        assert!(!page.contains("https://example.org/link-0>"), "{page}");
+        assert!(page.contains("https://example.org/link-1>"), "{page}");
+        assert!(page.contains("https://example.org/link-499>"), "{page}");
+        assert!(page.contains("https://example.org/new-link"), "{page}");
     }
 
     #[test]

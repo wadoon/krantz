@@ -7,12 +7,14 @@
 //! selects links by writing them into `## Links`; [`validate_selected`]
 //! refuses any URL that was not extracted. Krantz never fetches a URL.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, FixedOffset, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use super::guard::GuardFailure;
@@ -329,38 +331,71 @@ pub fn read_link_seen(project_dir: &Path) -> Result<BTreeMap<String, SeenWindow>
     }
     let text = fs::read_to_string(&path)
         .with_context(|| format!("reading link record {}", path.display()))?;
-    let mut seen: BTreeMap<String, SeenWindow> = BTreeMap::new();
+    // `(first instant, first text, last instant, last text)` per canonical URL.
+    let mut seen: BTreeMap<String, (DateTime<FixedOffset>, String, DateTime<FixedOffset>, String)> =
+        BTreeMap::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        let value: serde_json::Value = serde_json::from_str(line)
-            .with_context(|| format!("parsing link record {}", path.display()))?;
+        // One corrupt line must not hide every valid first/last seen window.
+        let value: serde_json::Value = match serde_json::from_str(line) {
+            Ok(value) => value,
+            Err(err) => {
+                log::warn!(
+                    "skipping malformed link record in {}: {err}",
+                    path.display()
+                );
+                continue;
+            }
+        };
         let Some(canonical) = value.get("canonical").and_then(|value| value.as_str()) else {
             continue;
         };
         let Some(at) = value.get("seen_at").and_then(|value| value.as_str()) else {
             continue;
         };
-        if at.is_empty() {
+        let Some(instant) = parse_seen_at(at) else {
+            log::warn!(
+                "skipping link record with invalid seen_at {at:?} in {}",
+                path.display()
+            );
             continue;
+        };
+        match seen.entry(canonical.to_owned()) {
+            Entry::Occupied(mut entry) => {
+                let window = entry.get_mut();
+                if instant < window.0 {
+                    window.0 = instant;
+                    window.1 = at.to_owned();
+                }
+                if instant > window.2 {
+                    window.2 = instant;
+                    window.3 = at.to_owned();
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert((instant, at.to_owned(), instant, at.to_owned()));
+            }
         }
-        seen.entry(canonical.to_owned())
-            .and_modify(|window| {
-                if at < window.first.as_str() {
-                    window.first = at.to_owned();
-                }
-                if at > window.last.as_str() {
-                    window.last = at.to_owned();
-                }
-            })
-            .or_insert_with(|| SeenWindow {
-                first: at.to_owned(),
-                last: at.to_owned(),
-            });
     }
-    Ok(seen)
+    Ok(seen
+        .into_iter()
+        .map(|(canonical, (_, first, _, last))| (canonical, SeenWindow { first, last }))
+        .collect())
+}
+
+/// Parse a recorded `seen_at` as an instant.
+///
+/// The service writes RFC 3339; a bare `YYYY-MM-DD` (a synthetic test or a
+/// future `journal add`) sorts as midnight UTC, matching pending timestamps.
+fn parse_seen_at(value: &str) -> Option<DateTime<FixedOffset>> {
+    if let Ok(timestamp) = DateTime::parse_from_rfc3339(value) {
+        return Some(timestamp);
+    }
+    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
+    Some(date.and_hms_opt(0, 0, 0)?.and_utc().fixed_offset())
 }
 
 /// Render the project-wide `LINKS.md` from every thread's selected links
@@ -1523,6 +1558,45 @@ mod tests {
             text.contains("— first seen 2026-11-28T09:00:00Z, last seen 2026-11-29T12:00:00Z"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn seen_windows_compare_instants_and_skip_bad_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        fs::create_dir_all(&project).unwrap();
+        let candidates = vec![candidate("https://example.org/design")];
+        append_links_jsonl(
+            &project,
+            &candidates,
+            &[],
+            None,
+            None,
+            "2026-11-29T12:00:00+02:00",
+        )
+        .unwrap();
+        append_links_jsonl(
+            &project,
+            &candidates,
+            &[],
+            None,
+            None,
+            "2026-11-29T09:00:00Z",
+        )
+        .unwrap();
+        let mut text = fs::read_to_string(project.join("links.jsonl")).unwrap();
+        text.push_str("{not valid json\n");
+        text.push_str(
+            "{\"canonical\":\"https://example.org/design\",\"seen_at\":\"not a time\"}\n",
+        );
+        fs::write(project.join("links.jsonl"), text).unwrap();
+
+        let seen = read_link_seen(&project).unwrap();
+        let window = seen
+            .get("https://example.org/design")
+            .expect("the valid records still contribute");
+        assert_eq!(window.first, "2026-11-29T09:00:00Z");
+        assert_eq!(window.last, "2026-11-29T12:00:00+02:00");
     }
 
     #[test]

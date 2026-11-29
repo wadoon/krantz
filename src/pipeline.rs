@@ -190,8 +190,10 @@ pub fn prepare_and_extract(
 ///
 /// The runtime implements it with the journal service; tests use a fake. A
 /// failure is logged by the pipeline and never aborts the mail plan (design
-/// §12). `raw` is the fetched message, available for later journal work
-/// (attachment bytes) without another fetch.
+/// §12). The bytes passed to [`update`](JournalSink::update) are the prepared
+/// MIME the extractor saw: decrypted/verified S/MIME content when available,
+/// otherwise the fetched message. Journal attachments therefore come from the
+/// same plaintext as the body, without another fetch.
 pub trait JournalSink {
     fn update(&mut self, project: &str, mail: &MailDigest, raw: &[u8]) -> Result<()>;
 }

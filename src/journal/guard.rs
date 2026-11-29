@@ -62,6 +62,8 @@ pub enum GuardFailure {
     InvalidPath,
     /// A link in `## Links` was not extracted from the mail or attachments.
     UnknownLink,
+    /// The page selects more links than one thread may keep.
+    TooManyLinks,
 }
 
 impl fmt::Display for GuardFailure {
@@ -79,6 +81,7 @@ impl fmt::Display for GuardFailure {
             Self::UnknownThread => f.write_str("unknown thread id"),
             Self::InvalidPath => f.write_str("thread id is not a safe path component"),
             Self::UnknownLink => f.write_str("selected link was not extracted from the mail"),
+            Self::TooManyLinks => f.write_str("selected links exceed the per-thread link limit"),
         }
     }
 }
