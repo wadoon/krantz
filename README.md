@@ -150,11 +150,12 @@ naming the folder to create, followed by a confirmation before continuing.
 **Secrets.** For each secret the wizard offers `secret-tool` (GNOME keyring),
 `pass`, or your own command. Only the resulting `password_cmd` / `api_key_cmd`
 argv is written to the config, and the secret value never appears in the file.
-`secret-tool` stores the secret by prompting on the terminal and does not run a
-separate lookup to verify it; `pass` and your own command are run to verify
-they return a non-empty value. For your own command, arguments are split on
-whitespace with no shell quoting, so an argument containing spaces cannot be
-expressed.
+`secret-tool` stores the secret by prompting on the terminal; the live
+connection test then resolves it, so a broken lookup fails that test (the
+S/MIME key check can only report it as not verified). `pass` and your own
+command are run once to verify they return a non-empty value. For your own
+command, arguments are split on whitespace with no shell quoting, so an
+argument containing spaces cannot be expressed.
 
 **Existing configuration is never silently replaced.** If a config already
 exists, the wizard asks before going further (unless `--force`), and in every
