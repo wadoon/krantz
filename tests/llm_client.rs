@@ -667,12 +667,47 @@ async fn complete_json_steps_the_format_down() {
 
     let mut client = LlmClient::new(cfg(&server.uri()), cats(), vec![]).unwrap();
     client.complete_json("s", "u", 1024).unwrap();
-    assert_eq!(client.response_format(), ResponseFormat::JsonObject);
+    // The generic ladder is json_object -> plain; it never re-sends the same
+    // json_object request after a rejection.
+    assert_eq!(client.response_format(), ResponseFormat::Plain);
 
     let reqs = received(&server).await;
     assert_eq!(reqs.len(), 2);
+    let b0 = reqs[0].body_json::<serde_json::Value>().unwrap();
+    assert_eq!(b0["response_format"]["type"], "json_object");
     let b1 = reqs[1].body_json::<serde_json::Value>().unwrap();
-    assert_eq!(b1["response_format"]["type"], "json_object");
+    assert!(
+        b1.get("response_format").is_none(),
+        "the retry must be prompt-only: {b1}"
+    );
+}
+
+#[tokio::test]
+async fn complete_json_opens_the_shared_circuit_breaker() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+            "error": { "message": "boom" }
+        })))
+        .mount(&server)
+        .await;
+
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), vec![]).unwrap();
+    let err = client.complete_json("s", "u", 1024).unwrap_err();
+    assert!(err.to_string().contains("after 2 retries"), "{err}");
+    assert_eq!(received(&server).await.len(), 3);
+
+    // The same circuit breaker state machine: three failures left it below
+    // the threshold, but the next call opens it mid-retry.
+    let err = client.complete_json("s", "u", 1024).unwrap_err();
+    assert!(err.to_string().contains("circuit open"), "{err}");
+    assert_eq!(received(&server).await.len(), 5, "one initial + one retry");
+
+    // An open circuit rejects without another HTTP call.
+    let err = client.complete_json("s", "u", 1024).unwrap_err();
+    assert!(err.to_string().contains("circuit open"), "{err}");
+    assert_eq!(received(&server).await.len(), 5);
 }
 
 #[tokio::test]

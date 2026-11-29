@@ -408,7 +408,7 @@ impl LlmClient {
                 }
                 RoundTrip::FormatRejected => {
                     self.circuit.record_success();
-                    let lower = match step_down(&self.format) {
+                    let lower = match step_down_for(kind, &self.format) {
                         Some(lower) => lower,
                         None => {
                             return Err(RequestError::Fatal(format!(
@@ -650,7 +650,8 @@ impl Classifier for LlmClient {
     }
 }
 
-/// Step the caps down one level; `None` at the prompt-only floor.
+/// Step the classification caps down one level; `None` at the prompt-only
+/// floor.
 fn step_down(f: &ResponseFormat) -> Option<ResponseFormat> {
     match f {
         ResponseFormat::JsonSchema => Some(ResponseFormat::JsonObject),
@@ -659,11 +660,26 @@ fn step_down(f: &ResponseFormat) -> Option<ResponseFormat> {
     }
 }
 
+/// Step a logical call's caps down one level; `None` at the prompt-only floor.
+///
+/// The generic contract is `json_object -> plain`: it already asks for
+/// `json_object` at the top cap, so a rejection must not re-send the identical
+/// request. Classification keeps its three-step ladder.
+fn step_down_for(kind: PromptKind, format: &ResponseFormat) -> Option<ResponseFormat> {
+    match kind {
+        PromptKind::Classification => step_down(format),
+        PromptKind::Generic => match format {
+            ResponseFormat::JsonSchema | ResponseFormat::JsonObject => Some(ResponseFormat::Plain),
+            ResponseFormat::Plain => None,
+        },
+    }
+}
+
 /// The `response_format` object for a logical call at the current cap.
 ///
 /// The journal editor has no fixed schema, so its generic contract asks for a
 /// JSON object at both structured levels and nothing at the prompt-only floor.
-/// Negotiation still steps down through [`step_down`].
+/// Negotiation is `json_object -> plain` (see [`step_down_for`]).
 fn response_format_for(
     kind: PromptKind,
     format: &ResponseFormat,
