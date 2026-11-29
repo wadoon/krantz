@@ -60,6 +60,8 @@ pub enum GuardFailure {
     UnknownThread,
     /// The id is not a safe single path component.
     InvalidPath,
+    /// A link in `## Links` was not extracted from the mail or attachments.
+    UnknownLink,
 }
 
 impl fmt::Display for GuardFailure {
@@ -76,6 +78,7 @@ impl fmt::Display for GuardFailure {
             }
             Self::UnknownThread => f.write_str("unknown thread id"),
             Self::InvalidPath => f.write_str("thread id is not a safe path component"),
+            Self::UnknownLink => f.write_str("selected link was not extracted from the mail"),
         }
     }
 }
