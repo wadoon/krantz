@@ -100,6 +100,7 @@ install -m0755 target/release/krantz ~/.local/bin/krantz
 krantz setup     # interactive first-run: collects, tests, writes dry_run = true
 # or, non-interactive:
 krantz init [--journal]                   # starter config and categories
+
 $EDITOR ~/.config/krantz/config.toml      # accounts, calendar, LLM endpoint
 $EDITOR ~/.config/krantz/categories.md    # categories and actions
 
@@ -128,15 +129,19 @@ missing.
 and stdout); without one it refuses and points at `krantz init`, which remains
 the non-interactive path for writing starter files.
 
-The wizard collects, and live-tests before accepting, each of:
+The wizard collects, live-testing what it can before accepting, each of:
 
 - one or more IMAP accounts: host, port, TLS mode, username, the folder list,
   watched folders, and the trash folder;
 - optionally a CalDAV calendar;
 - the OpenAI-compatible LLM endpoint and a live classification;
 - notifications (desktop, a command, or disabled);
-- optionally S/MIME per account: tools, NSS database, and identity;
-- optionally the journal root and a first project.
+- optionally S/MIME for one account per run: it first checks the default
+  `certutil`, `pk12util`, and `openssl` tools, then collects the NSS database
+  path and certificate identity;
+- optionally journals: an existing root is probed, while a missing root is not
+  probed but created at the final confirmation and validated by the final
+  `krantz check`, along with an optional first project.
 
 It cannot create IMAP folders. A watched folder that is absent from `LIST` is
 re-asked, and a missing trash folder or action destination produces a warning
@@ -144,31 +149,40 @@ naming the folder to create, followed by a confirmation before continuing.
 
 **Secrets.** For each secret the wizard offers `secret-tool` (GNOME keyring),
 `pass`, or your own command. Only the resulting `password_cmd` / `api_key_cmd`
-argv is written to the config, and the secret value never appears in the file:
-the wizard runs the lookup to prove it works. For your own command,
-arguments are split on whitespace with no shell quoting, so an argument
-containing spaces cannot be expressed.
+argv is written to the config, and the secret value never appears in the file.
+`secret-tool` stores the secret by prompting on the terminal and does not run a
+separate lookup to verify it; `pass` and your own command are run to verify
+they return a non-empty value. For your own command, arguments are split on
+whitespace with no shell quoting, so an argument containing spaces cannot be
+expressed.
 
 **Existing configuration is never silently replaced.** If a config already
 exists, the wizard asks before going further (unless `--force`), and in every
 case copies the old file to `config.toml.bak.<UTC timestamp>` before writing
 the new one. `--force` skips the question, not the backup.
 
-**What it writes.** The config is mode `0600` with `dry_run = true` forced for
-the first day. `categories.md` is written only when it does not already exist,
-so an existing category file is never overwritten. If you asked for a first
-journal project, only its `PROJECT.md` is created; no `SUMMARY.md`, index, or
-thread pages.
+**What it writes.** The config is mode `0600` and always written with
+`dry_run = true`; keep it for the first day while you inspect `krantz status`,
+`krantz review`, and the audit log. `categories.md` is written only when it
+does not already exist, so an existing category file is never overwritten. If
+you asked for a first journal project, only its `PROJECT.md` is created; no
+`SUMMARY.md`, index, or thread pages.
 
 **After writing.** The wizard runs the full `krantz check` against the new
 config. A failure is printed as a warning and the config stays in place: fix
-the reported problem and re-run `krantz check`. The wizard then prints the
-systemd user-unit commands, but never installs or starts the unit itself.
+the reported problem and re-run `krantz check`. The written config and
+categories are ordinary files you can edit later; re-run `krantz check` after
+any change. The wizard then prints the systemd user-unit commands, but never
+installs or starts the unit itself.
 
 **Defaults and aborting.** Prompts with a default show it; an empty line takes
-it. Nothing is written — no config, backup, categories, or journal project —
-until the final `Write this configuration?` confirmation. Answering no at any
-point leaves existing files untouched (and says so).
+it. Until the final `Write this configuration?` confirmation, no config,
+backup, categories, or journal files are written. A `secret-tool` entry stored
+during the step remains, as does any `pass` entry you created; those live
+outside the config write. Declining the final confirmation (or an initial
+prompt that offers to stop) leaves existing files untouched and prints
+`Nothing written`. Aborting a failed probe or declining a missing-destination
+confirmation returns an error instead; the files are still unchanged.
 
 ## Configuration
 

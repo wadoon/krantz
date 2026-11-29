@@ -16,8 +16,8 @@ poll_interval_seconds = 60
 base_url = "http://127.0.0.1:11434/v1"
 model = "qwen2.5:7b-instruct"
 api_key_env = "KRANTZ_API_KEY"     # empty allowed for local endpoints
+# alternative to api_key_env (never both):
 # api_key_cmd = ["secret-tool", "lookup", "service", "krantz", "llm", "api"]
-#                                  # alternative to api_key_env; never both
 timeout_seconds = 60
 max_input_chars = 6000
 max_response_bytes = 65536
