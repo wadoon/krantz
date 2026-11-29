@@ -457,21 +457,23 @@ fn thread_link(thread: &ThreadMeta) -> String {
     )
 }
 
-/// Percent-encode the characters that would break a Markdown link
-/// destination; engine-generated ids never need this, but a hand-placed file
-/// must not corrupt the generated index.
+/// Percent-encode every byte outside the URL-unreserved set.
+///
+/// Engine-generated ids never need this, but a hand-placed file or a mail
+/// attachment name may contain `#`, `?`, `%`, brackets, spaces or non-ASCII
+/// bytes; leaving them raw makes the Markdown link point somewhere else (or
+/// nowhere). Unreserved bytes stay literal, every other UTF-8 byte becomes
+/// `%XX`, so the destination resolves back to the real file.
 pub(crate) fn link_destination(id: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut escaped = String::with_capacity(id.len());
-    for ch in id.chars() {
-        match ch {
-            '(' => escaped.push_str("%28"),
-            ')' => escaped.push_str("%29"),
-            ' ' => escaped.push_str("%20"),
-            '<' => escaped.push_str("%3C"),
-            '>' => escaped.push_str("%3E"),
-            '|' => escaped.push_str("%7C"),
-            '\\' => escaped.push_str("%5C"),
-            _ => escaped.push(ch),
+    for byte in id.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            escaped.push(byte as char);
+        } else {
+            escaped.push('%');
+            escaped.push(HEX[(byte >> 4) as usize] as char);
+            escaped.push(HEX[(byte & 0x0f) as usize] as char);
         }
     }
     escaped

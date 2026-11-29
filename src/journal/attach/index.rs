@@ -432,6 +432,39 @@ mod tests {
         cells
     }
 
+    /// Every Markdown link destination in `markdown`, in order.
+    fn destinations(markdown: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = markdown;
+        while let Some(start) = rest.find("](") {
+            let after = &rest[start + 2..];
+            let Some(end) = after.find(')') else {
+                break;
+            };
+            out.push(after[..end].to_owned());
+            rest = &after[end + 1..];
+        }
+        out
+    }
+
+    /// Decode the `%XX` escapes `link_destination` produced.
+    fn percent_decode(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' && index + 2 < bytes.len() {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap();
+                out.push(u8::from_str_radix(hex, 16).unwrap());
+                index += 3;
+            } else {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+        String::from_utf8(out).unwrap()
+    }
+
     #[test]
     fn thread_index_lists_documents_latest_version_counts_size_date_and_mails() {
         let docs = vec![
@@ -526,6 +559,80 @@ mod tests {
             text.contains("| [a b](a%20b/v1-a%20b%281%29.pdf) | v1 |"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn generated_links_resolve_for_names_with_reserved_characters() {
+        let fx = fixture();
+        let names = [
+            "Invoice #42.pdf",
+            "what?.pdf",
+            "report%20final.pdf",
+            "notes [1].pdf",
+            "a]b[.pdf",
+        ];
+        for (index, name) in names.iter().enumerate() {
+            file(
+                &fx,
+                "2026-12-01-report",
+                name,
+                format!("body-{index}").as_bytes(),
+                &(index + 1).to_string(),
+                None,
+            );
+        }
+        put(
+            &fx.project.dir,
+            "threads/2026-12-01-report.md",
+            &thread_markdown("2026-12-01-report", "Report"),
+        );
+        write_attachment_indexes(&fx.store, &fx.project).unwrap();
+
+        let project = fs::read_to_string(fx.project.dir.join(PROJECT_INDEX)).unwrap();
+        let mut decoded = Vec::new();
+        for destination in destinations(&project) {
+            let path = percent_decode(&destination);
+            assert!(
+                fx.project.dir.join(&path).is_file(),
+                "link {destination} decodes to missing {path}"
+            );
+            decoded.push(path);
+        }
+        for name in names {
+            let wanted = format!("v1-{name}");
+            assert!(
+                decoded.iter().any(|path| Path::new(path)
+                    .file_name()
+                    .and_then(|file| file.to_str())
+                    == Some(wanted.as_str())),
+                "no generated link resolves to {wanted}: {decoded:?}"
+            );
+            assert!(
+                project.contains(&wanted),
+                "latest file {wanted} is not displayed: {project}"
+            );
+        }
+
+        let thread = fs::read_to_string(
+            fx.project
+                .dir
+                .join(ATTACHMENTS_DIR)
+                .join("2026-12-01-report")
+                .join(THREAD_INDEX),
+        )
+        .unwrap();
+        let thread_base = fx
+            .project
+            .dir
+            .join(ATTACHMENTS_DIR)
+            .join("2026-12-01-report");
+        for destination in destinations(&thread) {
+            let path = percent_decode(&destination);
+            assert!(
+                thread_base.join(&path).is_file(),
+                "thread link {destination} decodes to missing {path}"
+            );
+        }
     }
 
     #[test]
