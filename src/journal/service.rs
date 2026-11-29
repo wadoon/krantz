@@ -16,7 +16,7 @@
 //! mistake (an unknown project or an unusable timestamp), because there is no
 //! project directory to audit against.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -33,8 +33,8 @@ use crate::journal::attach::{
 use crate::journal::audit::{DecisionSource, JournalAudit, JournalDetail, JournalEvent};
 use crate::journal::guard::{GuardFailure, GuardLimits, GuardMode, check_summary, check_thread};
 use crate::journal::links::{
-    LinkCandidate, append_links_jsonl, cap_mail_links, extract_links, render_links_md,
-    selected_links, validate_selected,
+    LinkCandidate, SeenWindow, append_links_jsonl, canonicalize, cap_mail_links, cap_thread_links,
+    extract_links, read_link_seen, render_links_md, selected_links, validate_selected,
 };
 use crate::journal::model::{
     AttachmentInput, JOURNAL_PROMPT_VERSION, JournalModel, JournalProposal, JournalRequest,
@@ -296,7 +296,7 @@ impl JournalService {
                 );
             }
         };
-        let links = collect_link_candidates(mail, &staged, &mail_id_hash);
+        let links = collect_link_candidates(mail, &staged, &mail_id_hash, &self.cfg);
 
         let index = render_index(&project, &threads, now);
         let request = JournalRequest {
@@ -918,9 +918,17 @@ impl JournalService {
                     // staged copy safe to remove.
                     let staged_path = project.dir.join(&attachment.staged);
                     if let Err(err) = remove_if_exists(&staged_path) {
-                        log::warn!(
-                            "removing staged attachment {} failed: {err:#}",
+                        let note = format!(
+                            "removing staged attachment {} failed",
                             staged_path.display()
+                        );
+                        self.log_publish_error(
+                            project,
+                            now,
+                            Some(thread_id),
+                            mail_id_hash,
+                            &note,
+                            &format!("{err:#}"),
                         );
                     }
                 }
@@ -988,7 +996,14 @@ impl JournalService {
 
         let selected = selected_links(thread_markdown);
         if !links.is_empty()
-            && let Err(err) = append_links_jsonl(&project.dir, links, &selected, Some(thread_id))
+            && let Err(err) = append_links_jsonl(
+                &project.dir,
+                links,
+                &selected,
+                Some(thread_id),
+                mail_id_hash,
+                now,
+            )
         {
             let detail = JournalDetail {
                 error: Some(format!("{err:#}")),
@@ -1010,17 +1025,45 @@ impl JournalService {
 
         // LINKS.md is generated from the pages themselves, so a record
         // failure above cannot make the index claim a different selection.
+        let seen = match read_link_seen(&project.dir) {
+            Ok(seen) => seen,
+            Err(err) => {
+                self.log_publish_error(
+                    project,
+                    now,
+                    Some(thread_id),
+                    mail_id_hash,
+                    "reading links.jsonl for LINKS.md failed",
+                    &format!("{err:#}"),
+                );
+                BTreeMap::<String, SeenWindow>::new()
+            }
+        };
         match self.store.threads(&project.slug) {
             Ok(threads) => {
-                let text = render_links_md(project, &threads);
+                let text = render_links_md(project, &threads, &seen);
                 if let Err(err) =
                     self.store
                         .write_atomic(&project.slug, Path::new("LINKS.md"), text.as_bytes())
                 {
-                    log::warn!("writing LINKS.md failed: {err:#}");
+                    self.log_publish_error(
+                        project,
+                        now,
+                        Some(thread_id),
+                        mail_id_hash,
+                        "writing LINKS.md failed",
+                        &format!("{err:#}"),
+                    );
                 }
             }
-            Err(err) => log::warn!("reading threads for LINKS.md failed: {err:#}"),
+            Err(err) => self.log_publish_error(
+                project,
+                now,
+                Some(thread_id),
+                mail_id_hash,
+                "reading threads for LINKS.md failed",
+                &format!("{err:#}"),
+            ),
         }
 
         if !links.is_empty() || !selected.is_empty() {
@@ -1088,8 +1131,15 @@ impl JournalService {
             return ApplyOutcome::Refused { failure };
         }
         // Every URL in `## Links` must be one this mail or its attachments
-        // actually carried. An invented URL is a guard trip, never a write.
-        if let Err(failure) = validate_selected(proposal.thread_markdown, proposal.links) {
+        // actually carried, or a link the thread already selected. The
+        // existing page's links are added with a `thread:<id>` source so a
+        // model that preserves them is not refused; an invented URL still is.
+        let mut candidates = proposal.links.to_vec();
+        if let Some(existing) = previous_thread {
+            candidates.extend(thread_link_candidates(existing, proposal.thread_id));
+        }
+        let candidates = cap_thread_links(candidates);
+        if let Err(failure) = validate_selected(proposal.thread_markdown, &candidates) {
             return ApplyOutcome::Refused { failure };
         }
 
@@ -1415,6 +1465,31 @@ impl JournalService {
         Ok(UpdateOutcome::Failed)
     }
 
+    /// Audit a post-publish asset failure and log it.
+    ///
+    /// The page is already durable, so these failures are never rolled back;
+    /// they must still leave a `journal.error` record instead of a bare log
+    /// line.
+    fn log_publish_error(
+        &mut self,
+        project: &Project,
+        now: &str,
+        thread: Option<&str>,
+        mail_id_hash: Option<&str>,
+        note: &str,
+        error: &str,
+    ) {
+        let detail = JournalDetail {
+            error: Some(error.to_owned()),
+            mail_id_hash: mail_id_hash.map(str::to_owned),
+            ..JournalDetail::default()
+        };
+        if let Err(audit_err) = self.log(project, now, JournalEvent::Error, thread, note, &detail) {
+            log::warn!("journal error audit failed: {audit_err:#}");
+        }
+        log::warn!("{note}: {error}");
+    }
+
     /// Append one event to the JSONL log and the project's `AUDIT.md`.
     fn log(
         &mut self,
@@ -1493,6 +1568,27 @@ fn project_relative(project: &Project, path: &Path) -> Result<String> {
         .ok_or_else(|| anyhow!("generated path {} is not UTF-8", path.display()))
 }
 
+/// The URLs a thread's page already selects, as validation candidates.
+///
+/// A later update may legitimately keep an older link that this mail did not
+/// repeat. Its source is marked `thread:<id>` so audits and `links.jsonl`
+/// distinguish it from a link extracted from the current mail.
+fn thread_link_candidates(markdown: &str, thread_id: &str) -> Vec<LinkCandidate> {
+    selected_links(markdown)
+        .into_iter()
+        .filter_map(|raw| {
+            let canonical = canonicalize(&raw)?;
+            Some(LinkCandidate {
+                url: raw,
+                canonical,
+                label: None,
+                source: format!("thread:{thread_id}"),
+                context: String::new(),
+            })
+        })
+        .collect()
+}
+
 /// Extract links from the mail body and every attachment's text.
 ///
 /// Body text is the digest the model sees, so `send_body = false` (empty
@@ -1503,16 +1599,21 @@ fn collect_link_candidates(
     mail: &MailDigest,
     staged: &[StagedAttachment],
     mail_id_hash: &str,
+    cfg: &JournalConfig,
 ) -> Vec<LinkCandidate> {
     let source = format!("mail:{mail_id_hash}");
     let mut candidates = extract_links(&mail.body, None, &source);
-    for attachment in staged {
-        if let Some(text) = &attachment.text {
-            candidates.extend(extract_links(
-                text,
-                None,
-                &format!("attachment:{}", attachment.data.name),
-            ));
+    // `send_attachment_text = false` means no attachment-derived text reaches
+    // the endpoint, including the context snippets carried with links.
+    if cfg.send_attachment_text {
+        for attachment in staged {
+            if let Some(text) = &attachment.text {
+                candidates.extend(extract_links(
+                    text,
+                    None,
+                    &format!("attachment:{}", attachment.data.name),
+                ));
+            }
         }
     }
     cap_mail_links(candidates)
@@ -3189,7 +3290,12 @@ mod tests {
             "{links_md}"
         );
         assert!(links_md.contains(NEW_ID), "{links_md}");
+        assert!(
+            links_md.contains("first seen") && links_md.contains("last seen"),
+            "{links_md}"
+        );
 
+        let mail_hash = message_id_hash("work", "<imap-timeouts@example.org>");
         let links = fx.links();
         assert_eq!(links.len(), 2, "{links:?}");
         let design = links
@@ -3203,8 +3309,14 @@ mod tests {
             .find(|link| link["canonical"] == "https://example.org/notes")
             .expect("the attachment link was recorded");
         assert_eq!(notes["selected"], false);
+        assert_eq!(notes["source"], "attachment:notes.txt");
+        assert_eq!(
+            notes["mail_id_hash"], mail_hash,
+            "attachment-sourced links carry the mail hash too"
+        );
+        assert_eq!(design["mail_id_hash"], mail_hash);
+        assert_eq!(design["seen_at"], NOW);
 
-        let mail_hash = message_id_hash("work", "<imap-timeouts@example.org>");
         assert!(
             !fx.exists(&format!(".unfiled/{mail_hash}/notes.txt")),
             "staged bytes are removed only after a successful filing"
@@ -3324,6 +3436,68 @@ mod tests {
     }
 
     #[test]
+    fn an_existing_selected_link_survives_a_later_update() {
+        let fx = Fixture::new();
+        let old_thread = thread_markdown_with_links(
+            EXISTING,
+            "CalDAV sync",
+            "Old text.",
+            &["https://example.org/old"],
+        );
+        let old_summary = summary_markdown("Before.");
+        fx.put(&format!("threads/{EXISTING}.md"), &old_thread);
+        fx.put("SUMMARY.md", &old_summary);
+        let body = "The new design is at https://example.org/new.";
+        let raw = raw_mail(body, &[]);
+        let model = FakeModel::ok(proposal(
+            EXISTING,
+            None,
+            thread_markdown_with_links(
+                EXISTING,
+                "CalDAV sync",
+                "Old text.\n\nNew detail.",
+                &["https://example.org/old", "https://example.org/new"],
+            ),
+            summary_markdown("After."),
+        ));
+        let mut service = fx.service(Box::new(model));
+
+        let outcome = service
+            .update(
+                "krantz",
+                &mail_with("<imap-timeouts@example.org>", body),
+                &raw,
+                NOW,
+            )
+            .unwrap();
+
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Applied {
+                thread: EXISTING.into(),
+                new_thread: false,
+            },
+            "a preserved link from the same thread must validate"
+        );
+        let page = fx.read(&format!("threads/{EXISTING}.md"));
+        assert!(page.contains("https://example.org/old"), "{page}");
+        assert!(page.contains("https://example.org/new"), "{page}");
+        let links = fx.links();
+        assert!(
+            links
+                .iter()
+                .any(|link| link["canonical"] == "https://example.org/new"),
+            "{links:?}"
+        );
+        assert!(
+            !links
+                .iter()
+                .any(|link| link["canonical"] == "https://example.org/old"),
+            "the old link is not re-extracted from this mail: {links:?}"
+        );
+    }
+
+    #[test]
     fn an_invented_link_queues_and_accept_refuses_it() {
         let fx = Fixture::new();
         let old_thread = thread_markdown(EXISTING, "CalDAV sync", "Old text.");
@@ -3389,6 +3563,82 @@ mod tests {
         assert_eq!(fx.read("SUMMARY.md"), old_summary);
         assert!(fx.exists(&format!("pending/{id}.json")));
         assert!(fx.exists(&staged));
+    }
+
+    #[test]
+    fn a_preserved_thread_link_survives_a_later_update() {
+        let fx = Fixture::new();
+        fx.put(
+            &format!("threads/{EXISTING}.md"),
+            &thread_markdown_with_links(
+                EXISTING,
+                "CalDAV sync",
+                "Old text.",
+                &["https://example.org/old"],
+            ),
+        );
+        fx.put("SUMMARY.md", &summary_markdown("Before."));
+        let body = "The new design is at https://example.org/new.";
+        let p = proposal(
+            EXISTING,
+            None,
+            thread_markdown_with_links(
+                EXISTING,
+                "CalDAV sync",
+                "New text.",
+                &["https://example.org/old", "https://example.org/new"],
+            ),
+            summary_markdown("After."),
+        );
+        let mut service = fx.service(Box::new(FakeModel::ok(p)));
+
+        let outcome = service
+            .update("krantz", &mail_with("<later@example.org>", body), b"", NOW)
+            .unwrap();
+
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Applied {
+                thread: EXISTING.into(),
+                new_thread: false,
+            }
+        );
+        let page = fx.read(&format!("threads/{EXISTING}.md"));
+        assert!(page.contains("https://example.org/old"), "{page}");
+        assert!(page.contains("https://example.org/new"), "{page}");
+
+        // A URL in neither the mail nor the page is still invented.
+        let p = proposal(
+            EXISTING,
+            None,
+            thread_markdown_with_links(
+                EXISTING,
+                "CalDAV sync",
+                "Newer text.",
+                &[
+                    "https://example.org/old",
+                    "https://example.org/new",
+                    "https://evil.example/x",
+                ],
+            ),
+            summary_markdown("After."),
+        );
+        let mut service = fx.service(Box::new(FakeModel::ok(p)));
+
+        let outcome = service
+            .update(
+                "krantz",
+                &mail_with("<invented@example.org>", body),
+                b"",
+                NOW,
+            )
+            .unwrap();
+
+        let UpdateOutcome::Queued { reason, .. } = outcome else {
+            panic!("an invented link must still queue, got {outcome:?}");
+        };
+        assert!(reason.to_lowercase().contains("link"), "{reason}");
+        assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), page);
     }
 
     #[test]
@@ -3531,7 +3781,11 @@ mod tests {
         fx.put("SUMMARY.md", &summary_markdown("Before."));
         let raw = raw_mail(
             "no links",
-            &[("files.html", "text/html", "<p>secret body</p>")],
+            &[(
+                "files.html",
+                "text/html",
+                "<p>secret body https://example.org/attachment</p>",
+            )],
         );
         let mut p = proposal(
             "new",
@@ -3562,9 +3816,14 @@ mod tests {
             requests[0].attachments[0].text_excerpt.is_none(),
             "excerpts are disabled"
         );
+        assert!(
+            requests[0].links.is_empty(),
+            "attachment-derived links and contexts are disabled too: {:?}",
+            requests[0].links
+        );
         assert_eq!(
             fx.read(&format!("attachments/{NEW_ID}/files/v1-files.html")),
-            "<p>secret body</p>"
+            "<p>secret body https://example.org/attachment</p>"
         );
         assert!(
             fx.exists(&format!("attachments/{NEW_ID}/files/v1-files.html.txt")),
@@ -3718,6 +3977,184 @@ mod tests {
             }),
             "{records:?}"
         );
+    }
+
+    #[test]
+    fn a_links_index_failure_is_audited_without_rolling_back_the_page() {
+        let fx = Fixture::new();
+        fx.put("SUMMARY.md", &summary_markdown("Before."));
+        // A directory where LINKS.md belongs makes the generated-index write
+        // fail after the page is already published.
+        fs::create_dir(fx.dir.join("LINKS.md")).unwrap();
+        let mut service = fx.service(Box::new(FakeModel::ok(proposal(
+            "new",
+            Some("IMAP timeouts"),
+            thread_markdown("new", "IMAP timeouts", "The client stalls."),
+            summary_markdown("After."),
+        ))));
+
+        let outcome = service
+            .update(
+                "krantz",
+                &mail_with("<imap-timeouts@example.org>", "no links"),
+                &raw_mail("no links", &[]),
+                NOW,
+            )
+            .unwrap();
+
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Applied {
+                thread: NEW_ID.into(),
+                new_thread: true,
+            }
+        );
+        assert!(fx.exists(&format!("threads/{NEW_ID}.md")));
+        assert!(fx.records().iter().any(|record| {
+            record["kind"] == "journal.error"
+                && record["note"]
+                    .as_str()
+                    .is_some_and(|note| note.contains("LINKS.md"))
+        }));
+    }
+
+    #[test]
+    fn a_changed_staged_attachment_blocks_accept_before_any_write() {
+        let fx = Fixture::new();
+        let old_thread = thread_markdown(
+            EXISTING,
+            "CalDAV sync",
+            &format!("Old text. {}", "x".repeat(8_000)),
+        );
+        let old_summary = summary_markdown("Before.");
+        fx.put(&format!("threads/{EXISTING}.md"), &old_thread);
+        fx.put("SUMMARY.md", &old_summary);
+        let raw = raw_mail(
+            "no links",
+            &[("notes.txt", "text/plain", "attachment notes")],
+        );
+        let mut p = proposal(
+            EXISTING,
+            None,
+            thread_markdown(EXISTING, "CalDAV sync", "Short."),
+            summary_markdown("After."),
+        );
+        p.attachments = vec!["notes.txt".into()];
+        let mut service = fx.service(Box::new(FakeModel::ok(p)));
+        let outcome = service
+            .update(
+                "krantz",
+                &mail_with("<imap-timeouts@example.org>", "no links"),
+                &raw,
+                NOW,
+            )
+            .unwrap();
+        let UpdateOutcome::Queued { id, .. } = outcome else {
+            panic!("expected a shrink queue, got {outcome:?}");
+        };
+        let mail_hash = message_id_hash("work", "<imap-timeouts@example.org>");
+        let staged = fx.dir.join(format!(".unfiled/{mail_hash}/notes.txt"));
+        // Same length, different bytes: the size check cannot catch it.
+        fs::write(&staged, "attachment NOTEE").unwrap();
+
+        let mut review = fx.service(Box::new(FakeModel::err("must not be called")));
+        let error = review
+            .accept_pending(&fx.dir, &id, NOW, true)
+            .expect_err("changed staged bytes must refuse accept");
+
+        assert!(error.to_string().contains("SHA-256"), "{error}");
+        assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), old_thread);
+        assert_eq!(fx.read("SUMMARY.md"), old_summary);
+        assert!(fx.exists(&format!("pending/{id}.json")));
+        assert_eq!(fs::read_to_string(&staged).unwrap(), "attachment NOTEE");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_staged_parent_blocks_accept() {
+        use std::os::unix::fs::symlink;
+
+        let fx = Fixture::new();
+        let old_thread = thread_markdown(
+            EXISTING,
+            "CalDAV sync",
+            &format!("Old text. {}", "x".repeat(8_000)),
+        );
+        let old_summary = summary_markdown("Before.");
+        fx.put(&format!("threads/{EXISTING}.md"), &old_thread);
+        fx.put("SUMMARY.md", &old_summary);
+        let raw = raw_mail(
+            "no links",
+            &[("notes.txt", "text/plain", "attachment notes")],
+        );
+        let mut p = proposal(
+            EXISTING,
+            None,
+            thread_markdown(EXISTING, "CalDAV sync", "Short."),
+            summary_markdown("After."),
+        );
+        p.attachments = vec!["notes.txt".into()];
+        let mut service = fx.service(Box::new(FakeModel::ok(p)));
+        let outcome = service
+            .update(
+                "krantz",
+                &mail_with("<imap-timeouts@example.org>", "no links"),
+                &raw,
+                NOW,
+            )
+            .unwrap();
+        let UpdateOutcome::Queued { id, .. } = outcome else {
+            panic!("expected a shrink queue, got {outcome:?}");
+        };
+
+        let mail_hash = message_id_hash("work", "<imap-timeouts@example.org>");
+        let outside = fx.root.join("outside-unfiled");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("notes.txt"), "attachment notes").unwrap();
+        let mail_dir = fx.dir.join(format!(".unfiled/{mail_hash}"));
+        fs::remove_dir_all(&mail_dir).unwrap();
+        symlink(&outside, &mail_dir).unwrap();
+
+        let mut review = fx.service(Box::new(FakeModel::err("must not be called")));
+        let error = review
+            .accept_pending(&fx.dir, &id, NOW, true)
+            .expect_err("a symlinked staged parent must refuse accept");
+        assert!(
+            error.to_string().contains("symlinked staged directory"),
+            "{error}"
+        );
+        assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), old_thread);
+        assert!(fx.exists(&format!("pending/{id}.json")));
+    }
+
+    #[test]
+    fn a_thread_link_beyond_the_cap_is_not_silently_accepted() {
+        let fx = Fixture::new();
+        let urls: Vec<String> = (0..=crate::journal::MAX_LINKS_PER_THREAD)
+            .map(|index| format!("https://example.org/link-{index}"))
+            .collect();
+        let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let old_thread = thread_markdown_with_links(EXISTING, "CalDAV sync", "Old text.", &refs);
+        let old_summary = summary_markdown("Before.");
+        fx.put(&format!("threads/{EXISTING}.md"), &old_thread);
+        fx.put("SUMMARY.md", &old_summary);
+        let model = FakeModel::ok(proposal(
+            EXISTING,
+            None,
+            thread_markdown_with_links(EXISTING, "CalDAV sync", "Old text.", &refs),
+            summary_markdown("Before."),
+        ));
+        let mut service = fx.service(Box::new(model));
+
+        let outcome = service.update("krantz", &mail(), b"", NOW).unwrap();
+
+        match outcome {
+            UpdateOutcome::Queued { reason, .. } => {
+                assert!(reason.to_lowercase().contains("link"), "{reason}")
+            }
+            other => panic!("a page beyond the thread link cap must queue, got {other:?}"),
+        }
+        assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), old_thread);
     }
 
     #[test]

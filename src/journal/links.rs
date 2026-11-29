@@ -7,7 +7,7 @@
 //! selects links by writing them into `## Links`; [`validate_selected`]
 //! refuses any URL that was not extracted. Krantz never fetches a URL.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -219,8 +219,10 @@ fn cap_links(candidates: Vec<LinkCandidate>, limit: usize) -> Vec<LinkCandidate>
 /// Append one JSON object per candidate to `<project>/links.jsonl`.
 ///
 /// The file is append-only and created `0600` (no create-then-chmod window); a
-/// symlinked or directory `links.jsonl` is refused. A `source` of the form
-/// `mail:<hash>` also records `mail_id_hash`. `thread` is recorded only for
+/// symlinked or directory `links.jsonl` is refused. `mail_id_hash` is recorded
+/// for every candidate, including attachment-sourced ones; a `source` of the
+/// form `mail:<hash>` is only a fallback. `seen_at` is the update timestamp
+/// [`render_links_md`] uses for first/last seen. `thread` is recorded only for
 /// selected links. Only the capped one-line context is written, never a mail
 /// or attachment body.
 pub fn append_links_jsonl(
@@ -228,6 +230,8 @@ pub fn append_links_jsonl(
     candidates: &[LinkCandidate],
     selected: &[String],
     thread: Option<&str>,
+    mail_id_hash: Option<&str>,
+    seen_at: &str,
 ) -> Result<()> {
     if candidates.is_empty() {
         return Ok(());
@@ -269,13 +273,19 @@ pub fn append_links_jsonl(
 
     for candidate in candidates {
         let is_selected = selected.contains(&candidate.canonical);
+        // The service knows the mail hash directly; a `mail:<hash>` source is
+        // only a fallback for callers that did not carry it.
+        let mail_id_hash = mail_id_hash
+            .map(str::to_owned)
+            .or_else(|| mail_hash(&candidate.source).map(str::to_owned));
         let record = serde_json::json!({
             "url": candidate.url,
             "canonical": candidate.canonical,
             "label": candidate.label,
             "source": candidate.source,
             "context": one_line_cap(&candidate.context, MAX_CONTEXT_CHARS),
-            "mail_id_hash": mail_hash(&candidate.source),
+            "mail_id_hash": mail_id_hash,
+            "seen_at": seen_at,
             "selected": is_selected,
             "thread": thread.filter(|_| is_selected),
         });
@@ -284,6 +294,73 @@ pub fn append_links_jsonl(
     }
     file.flush()
         .with_context(|| format!("flushing link record {}", path.display()))
+}
+
+/// The first and last update timestamps at which a canonical URL was seen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeenWindow {
+    /// First recorded update timestamp.
+    pub first: String,
+    /// Last recorded update timestamp.
+    pub last: String,
+}
+
+/// Read the first/last seen window of every canonical URL in `links.jsonl`.
+///
+/// Only records that carry a `seen_at` contribute; files written before that
+/// field existed still parse and simply have no window. The record is
+/// read-only for this index, but a symlinked or non-file record is refused so
+/// `LINKS.md` can never be rendered from outside the project.
+pub fn read_link_seen(project_dir: &Path) -> Result<BTreeMap<String, SeenWindow>> {
+    let path = project_dir.join(LINKS_JSONL);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                bail!("refusing symlinked link record {}", path.display());
+            }
+            if !metadata.is_file() {
+                bail!("link record path {} is not a file", path.display());
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading metadata of {}", path.display()));
+        }
+    }
+    let text = fs::read_to_string(&path)
+        .with_context(|| format!("reading link record {}", path.display()))?;
+    let mut seen: BTreeMap<String, SeenWindow> = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(line)
+            .with_context(|| format!("parsing link record {}", path.display()))?;
+        let Some(canonical) = value.get("canonical").and_then(|value| value.as_str()) else {
+            continue;
+        };
+        let Some(at) = value.get("seen_at").and_then(|value| value.as_str()) else {
+            continue;
+        };
+        if at.is_empty() {
+            continue;
+        }
+        seen.entry(canonical.to_owned())
+            .and_modify(|window| {
+                if at < window.first.as_str() {
+                    window.first = at.to_owned();
+                }
+                if at > window.last.as_str() {
+                    window.last = at.to_owned();
+                }
+            })
+            .or_insert_with(|| SeenWindow {
+                first: at.to_owned(),
+                last: at.to_owned(),
+            });
+    }
+    Ok(seen)
 }
 
 /// Render the project-wide `LINKS.md` from every thread's selected links
@@ -295,7 +372,11 @@ pub fn append_links_jsonl(
 /// `- none`. URLs are displayed as `<https://…>` autolinks so the destination
 /// is always visible, never hidden behind a label. The rendered text is
 /// deterministic and contains no clock.
-pub fn render_links_md(project: &Project, threads: &[ThreadMeta]) -> String {
+pub fn render_links_md(
+    project: &Project,
+    threads: &[ThreadMeta],
+    seen: &BTreeMap<String, SeenWindow>,
+) -> String {
     let mut threads: Vec<&ThreadMeta> = threads.iter().collect();
     threads.sort_by(|a, b| b.id.cmp(&a.id));
 
@@ -316,7 +397,14 @@ pub fn render_links_md(project: &Project, threads: &[ThreadMeta]) -> String {
             link_destination(&thread.id)
         ));
         for url in links {
-            out.push_str(&format!("- <{url}>\n"));
+            out.push_str(&format!("- <{url}>"));
+            if let Some(window) = canonicalize(&url).and_then(|key| seen.get(&key)) {
+                out.push_str(&format!(
+                    " — first seen {}, last seen {}",
+                    window.first, window.last
+                ));
+            }
+            out.push('\n');
         }
         out.push('\n');
     }
@@ -1194,8 +1282,24 @@ mod tests {
         ];
         let selected = vec!["https://example.org/a".to_string()];
 
-        append_links_jsonl(&project, &candidates, &selected, Some("2026-11-28-links")).unwrap();
-        append_links_jsonl(&project, &candidates, &selected, Some("2026-11-28-links")).unwrap();
+        append_links_jsonl(
+            &project,
+            &candidates,
+            &selected,
+            Some("2026-11-28-links"),
+            None,
+            "2026-11-28T12:00:00Z",
+        )
+        .unwrap();
+        append_links_jsonl(
+            &project,
+            &candidates,
+            &selected,
+            Some("2026-11-28-links"),
+            None,
+            "2026-11-28T12:00:00Z",
+        )
+        .unwrap();
 
         let body = fs::read_to_string(project.join("links.jsonl")).unwrap();
         let lines: Vec<&str> = body.lines().collect();
@@ -1242,7 +1346,15 @@ mod tests {
         let project = dir.path().join("proj");
         fs::create_dir_all(&project).unwrap();
         let candidates = extract_links("https://example.org/a", None, "mail:abc123");
-        append_links_jsonl(&project, &candidates, &[], None).unwrap();
+        append_links_jsonl(
+            &project,
+            &candidates,
+            &[],
+            None,
+            None,
+            "2026-11-28T12:00:00Z",
+        )
+        .unwrap();
         let body = fs::read_to_string(project.join("links.jsonl")).unwrap();
         let line: serde_json::Value = serde_json::from_str(body.lines().next().unwrap()).unwrap();
         assert_eq!(line["mail_id_hash"], "abc123");
@@ -1252,7 +1364,7 @@ mod tests {
     #[test]
     fn writing_no_candidates_creates_no_file() {
         let dir = tempfile::tempdir().unwrap();
-        append_links_jsonl(dir.path(), &[], &[], None).unwrap();
+        append_links_jsonl(dir.path(), &[], &[], None, None, "2026-11-28T12:00:00Z").unwrap();
         assert!(!dir.path().join("links.jsonl").exists());
     }
 
@@ -1269,7 +1381,15 @@ mod tests {
         let outside = dir.path().join("outside.jsonl");
         fs::write(&outside, "outside").unwrap();
         symlink(&outside, project.join("links.jsonl")).unwrap();
-        let err = append_links_jsonl(&project, &candidates, &[], None).unwrap_err();
+        let err = append_links_jsonl(
+            &project,
+            &candidates,
+            &[],
+            None,
+            None,
+            "2026-11-28T12:00:00Z",
+        )
+        .unwrap_err();
         assert!(
             format!("{err:#}").contains("symlinked link record"),
             "{err:#}"
@@ -1277,14 +1397,30 @@ mod tests {
 
         let project = dir.path().join("directory-record");
         fs::create_dir_all(project.join("links.jsonl")).unwrap();
-        let err = append_links_jsonl(&project, &candidates, &[], None).unwrap_err();
+        let err = append_links_jsonl(
+            &project,
+            &candidates,
+            &[],
+            None,
+            None,
+            "2026-11-28T12:00:00Z",
+        )
+        .unwrap_err();
         assert!(format!("{err:#}").contains("is a directory"), "{err:#}");
 
         let real = dir.path().join("real-project");
         fs::create_dir_all(&real).unwrap();
         let linked = dir.path().join("linked-project");
         symlink(&real, &linked).unwrap();
-        let err = append_links_jsonl(&linked, &candidates, &[], None).unwrap_err();
+        let err = append_links_jsonl(
+            &linked,
+            &candidates,
+            &[],
+            None,
+            None,
+            "2026-11-28T12:00:00Z",
+        )
+        .unwrap_err();
         assert!(
             format!("{err:#}").contains("symlinked project directory"),
             "{err:#}"
@@ -1341,7 +1477,7 @@ mod tests {
         );
         let without_link = thread("2026-11-28-idle", "Idle", &[]);
 
-        let text = render_links_md(&project, &[without_link, with_link]);
+        let text = render_links_md(&project, &[without_link, with_link], &BTreeMap::new());
 
         assert!(text.contains("# Krantz — links"), "{text}");
         assert!(
@@ -1359,7 +1495,69 @@ mod tests {
         let text = render_links_md(
             &project("Krantz"),
             &[thread("2026-11-29-imap", "IMAP timeouts", &[])],
+            &BTreeMap::new(),
         );
         assert!(text.ends_with("- none\n"), "{text}");
+    }
+
+    #[test]
+    fn the_link_index_shows_first_and_last_seen() {
+        let project = project("Krantz");
+        let thread = thread(
+            "2026-11-29-imap",
+            "IMAP timeouts",
+            &["https://example.org/design"],
+        );
+        let mut seen = BTreeMap::new();
+        seen.insert(
+            "https://example.org/design".to_owned(),
+            SeenWindow {
+                first: "2026-11-28T09:00:00Z".into(),
+                last: "2026-11-29T12:00:00Z".into(),
+            },
+        );
+
+        let text = render_links_md(&project, &[thread], &seen);
+
+        assert!(
+            text.contains("— first seen 2026-11-28T09:00:00Z, last seen 2026-11-29T12:00:00Z"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_seen_windows_come_from_the_link_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        fs::create_dir_all(&project).unwrap();
+        let candidates = vec![candidate("https://example.org/design")];
+        append_links_jsonl(
+            &project,
+            &candidates,
+            &[],
+            None,
+            Some("hash-one"),
+            "2026-11-28T09:00:00Z",
+        )
+        .unwrap();
+        append_links_jsonl(
+            &project,
+            &candidates,
+            &[],
+            None,
+            Some("hash-two"),
+            "2026-11-29T12:00:00Z",
+        )
+        .unwrap();
+
+        let seen = read_link_seen(&project).unwrap();
+        let window = seen.get("https://example.org/design").expect("a window");
+        assert_eq!(window.first, "2026-11-28T09:00:00Z");
+        assert_eq!(window.last, "2026-11-29T12:00:00Z");
+
+        let body = fs::read_to_string(project.join("links.jsonl")).unwrap();
+        let first: serde_json::Value = serde_json::from_str(body.lines().next().unwrap()).unwrap();
+        assert_eq!(first["seen_at"], "2026-11-28T09:00:00Z");
+        assert_eq!(first["mail_id_hash"], "hash-one");
     }
 }

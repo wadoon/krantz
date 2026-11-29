@@ -146,6 +146,10 @@ pub fn force_nested_smime(classification: &mut Classification, cats: &CategorySe
 /// One message prepared for S/MIME and then extracted (design §5).
 pub struct PreparedExtraction {
     pub extracted: Extracted,
+    /// The MIME the extractor saw: the verified/decrypted content when S/MIME
+    /// succeeded, otherwise the fetched bytes. The journal sink receives this
+    /// so its attachments are visible instead of the envelope's ciphertext.
+    pub content: Vec<u8>,
     /// The S/MIME operations performed while preparing (design §7).
     pub events: Vec<SmimeEvent>,
 }
@@ -177,6 +181,7 @@ pub fn prepare_and_extract(
     extracted.smime = prepared.facts;
     Ok(PreparedExtraction {
         extracted,
+        content: prepared.content,
         events: prepared.events,
     })
 }
@@ -394,6 +399,7 @@ pub fn poll_folder(
         };
         let PreparedExtraction {
             extracted: ex,
+            content: prepared_content,
             events: smime_events,
         } = prepared;
         let skey = seen_key(account, &ex.message_id);
@@ -505,7 +511,7 @@ pub fn poll_folder(
                 facts: cls.facts.clone(),
                 smime: ex.smime.clone(),
             };
-            if let Err(err) = sink.update(project, &digest, &raw) {
+            if let Err(err) = sink.update(project, &digest, &prepared_content) {
                 log::warn!(
                     "{account}/{folder} uid {uid}: journal update for {project:?} failed: {err:#}"
                 );
@@ -911,6 +917,7 @@ mod tests {
     struct FakeSink {
         calls: Vec<(String, MailDigest)>,
         raw_lens: Vec<usize>,
+        raws: Vec<Vec<u8>>,
         fail: bool,
     }
 
@@ -918,6 +925,7 @@ mod tests {
         fn update(&mut self, project: &str, mail: &MailDigest, raw: &[u8]) -> Result<()> {
             self.calls.push((project.to_string(), mail.clone()));
             self.raw_lens.push(raw.len());
+            self.raws.push(raw.to_vec());
             if self.fail {
                 anyhow::bail!("journal store exploded");
             }
@@ -1904,6 +1912,61 @@ exit 2
         assert_eq!(m.smime_events.len(), 1);
         assert_eq!(m.smime_events[0].kind, "decrypt");
         assert_eq!(m.smime_events[0].result, "ok");
+    }
+
+    #[test]
+    fn the_journal_sink_receives_decrypted_content_with_its_attachments() {
+        let _lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let decrypted = dir.path().join("decrypted.eml");
+        std::fs::write(
+            &decrypted,
+            "From: Bob <bob@example.org>\r\nTo: me@example.org\r\n\
+             Subject: Decrypted invoice\r\nMessage-ID: <inner@example.org>\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"inner-boundary\"\r\n\
+             \r\n--inner-boundary\r\n\
+             Content-Type: text/plain; charset=utf-8\r\n\r\ndecrypted body\r\n\
+             --inner-boundary\r\n\
+             Content-Type: text/plain; name=\"notes.txt\"\r\n\
+             Content-Disposition: attachment; filename=\"notes.txt\"\r\n\r\n\
+             inside the envelope\r\n\
+             --inner-boundary--\r\n",
+        )
+        .unwrap();
+        let config = config_with_smime(dir.path(), &decrypted, 0, 1, None);
+        let mut mail = FakeMail::new(1);
+        mail.add_raw(1, SMIME_ENVELOPED);
+        let mut sink = FakeSink::default();
+
+        let (stats, _msgs, _state) = run_poll_journal(
+            mail,
+            FakeClassifier::new("invoice", 0.9).with_project("krantz", 0.9),
+            State::default(),
+            config,
+            &mut sink,
+        );
+
+        assert_eq!(stats.fetched, 1);
+        assert_eq!(sink.raws.len(), 1);
+        let raw = &sink.raws[0];
+        let text = String::from_utf8_lossy(raw);
+        assert!(
+            text.contains("inside the envelope"),
+            "the sink must see the decrypted attachment, got {text:?}"
+        );
+        assert!(
+            !text.contains("dummy enveloped content"),
+            "the envelope must not reach the journal sink"
+        );
+        let caps = crate::journal::attach::AttachmentCaps {
+            max_file: 1_048_576,
+            max_mail: 1_048_576,
+            max_count: 10,
+        };
+        let collected = crate::journal::attach::collect(raw, &caps).unwrap();
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].name, "notes.txt");
     }
 
     #[test]

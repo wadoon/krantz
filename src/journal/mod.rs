@@ -28,9 +28,9 @@ pub use audit::{DecisionSource, JournalAudit, JournalDetail, JournalEvent};
 pub use diff::unified_diff;
 pub use guard::{GuardFailure, GuardLimits, GuardMode, check_summary, check_thread};
 pub use links::{
-    LinkCandidate, MAX_CONTEXT_CHARS, MAX_LINKS_PER_MAIL, MAX_LINKS_PER_THREAD, append_links_jsonl,
-    canonicalize, cap_mail_links, cap_thread_links, extract_links, render_links_md, selected_links,
-    validate_selected,
+    LinkCandidate, MAX_CONTEXT_CHARS, MAX_LINKS_PER_MAIL, MAX_LINKS_PER_THREAD, SeenWindow,
+    append_links_jsonl, canonicalize, cap_mail_links, cap_thread_links, extract_links,
+    read_link_seen, render_links_md, selected_links, validate_selected,
 };
 pub use model::{
     AttachmentInput, JournalModel, JournalProposal, JournalRequest, LlmJournalModel, MailDigest,
