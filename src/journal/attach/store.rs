@@ -19,6 +19,7 @@
 //! its own inode, so deleting, replacing or re-permissioning one version can
 //! never affect another (design §6).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -557,7 +558,7 @@ fn validate_slug(slug: &str) -> Result<()> {
 }
 
 /// Validate a thread id used as one directory component.
-fn validate_thread(thread: &str) -> Result<()> {
+pub(crate) fn validate_thread(thread: &str) -> Result<()> {
     if thread.is_empty()
         || thread.len() > MAX_COMPONENT_BYTES
         || thread.starts_with('-')
@@ -667,6 +668,72 @@ fn read_manifest(base: &Path, thread: &str, document: &str) -> Result<Option<Man
         validate_manifest_filename(&version.file)?;
     }
     Ok(Some(manifest))
+}
+
+/// Read the document summaries of one thread for the generated indexes.
+///
+/// `base` must be the canonical project directory. Documents are sorted by
+/// slug; a thread without an `attachments/<thread>/` directory has none.
+/// Symlinked document directories and files are refused exactly like the
+/// filing paths, so an index can never describe content outside the project.
+pub(crate) fn read_thread_documents(
+    base: &Path,
+    thread: &str,
+) -> Result<Vec<super::index::DocSummary>> {
+    validate_thread(thread)?;
+    let dir_rel = Path::new(ATTACHMENTS_DIR).join(thread);
+    if !real_dir(base, &dir_rel)? {
+        return Ok(Vec::new());
+    }
+    let dir = base.join(&dir_rel);
+    let entries = fs::read_dir(&dir)
+        .with_context(|| format!("listing attachment documents {}", dir.display()))?;
+    let mut documents = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.with_context(|| format!("listing attachment documents {}", dir.display()))?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("reading file type of {}", path.display()))?;
+        if file_type.is_symlink() {
+            bail!("refusing symlinked attachment document {}", path.display());
+        }
+        if !file_type.is_dir() {
+            continue;
+        }
+        let Some(document) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(manifest) = read_manifest(base, thread, &document)? else {
+            continue;
+        };
+        let latest = manifest
+            .versions
+            .iter()
+            .max_by_key(|version| version.version)
+            .ok_or_else(|| {
+                anyhow!("attachment manifest for {thread}/{document} has no versions")
+            })?;
+        let mut mails = BTreeSet::new();
+        for version in &manifest.versions {
+            mails.insert(version.mail_id_hash.clone());
+        }
+        for reference in &manifest.references {
+            mails.insert(reference.mail_id_hash.clone());
+        }
+        documents.push(super::index::DocSummary {
+            document: manifest.document.clone(),
+            latest_version: latest.version,
+            version_count: manifest.versions.len() as u32,
+            latest_size: latest.size,
+            latest_date: latest.received_at.clone(),
+            latest_file: latest.file.clone(),
+            source_mails: mails.into_iter().collect(),
+        });
+    }
+    documents.sort_by(|a, b| a.document.cmp(&b.document));
+    Ok(documents)
 }
 
 /// Atomically rewrite the document manifest.

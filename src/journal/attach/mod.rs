@@ -6,12 +6,16 @@
 //! with stdin/stdout only, no shell and no temp path.
 
 pub mod collect;
+pub mod index;
 pub mod pdf;
 pub mod store;
 pub mod text;
 
 pub use collect::{
     AttachmentCaps, AttachmentData, MAX_NAME_CHARS, collect, is_storable, safe_name,
+};
+pub use index::{
+    DocSummary, render_attachments_md, render_thread_attachments, write_attachment_indexes,
 };
 pub use pdf::pdf_text;
 pub use store::{
