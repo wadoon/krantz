@@ -181,13 +181,28 @@ pub fn validate_selected(
     Ok(seen.len())
 }
 
+/// Keep at most [`MAX_LINKS_PER_MAIL`] distinct candidates.
+///
+/// Call this once per mail with the candidates from the body and every
+/// attachment: `extract_links` caps each call, but the combined set can
+/// exceed the per-mail cap. Deduplication is by canonical URL and keeps the
+/// first occurrence.
+pub fn cap_mail_links(candidates: Vec<LinkCandidate>) -> Vec<LinkCandidate> {
+    cap_links(candidates, MAX_LINKS_PER_MAIL)
+}
+
 /// Keep at most [`MAX_LINKS_PER_THREAD`] distinct candidates.
 ///
 /// Deduplication is by canonical URL and keeps the first occurrence.
 pub fn cap_thread_links(candidates: Vec<LinkCandidate>) -> Vec<LinkCandidate> {
+    cap_links(candidates, MAX_LINKS_PER_THREAD)
+}
+
+/// Deduplicate by canonical URL and truncate to `limit`.
+fn cap_links(candidates: Vec<LinkCandidate>, limit: usize) -> Vec<LinkCandidate> {
     let mut out: Vec<LinkCandidate> = Vec::new();
     for candidate in candidates {
-        if out.len() >= MAX_LINKS_PER_THREAD {
+        if out.len() >= limit {
             break;
         }
         if out.iter().any(|kept| kept.canonical == candidate.canonical) {
@@ -200,14 +215,16 @@ pub fn cap_thread_links(candidates: Vec<LinkCandidate>) -> Vec<LinkCandidate> {
 
 /// Append one JSON object per candidate to `<project>/links.jsonl`.
 ///
-/// The file is append-only and created `0600`; a symlinked or directory
-/// `links.jsonl` is refused. A `source` of the form `mail:<hash>` also
-/// records `mail_id_hash`. Only the capped one-line context is written, never
-/// a mail or attachment body.
+/// The file is append-only and created `0600` (no create-then-chmod window); a
+/// symlinked or directory `links.jsonl` is refused. A `source` of the form
+/// `mail:<hash>` also records `mail_id_hash`. `thread` is recorded only for
+/// selected links. Only the capped one-line context is written, never a mail
+/// or attachment body.
 pub fn append_links_jsonl(
     project_dir: &Path,
     candidates: &[LinkCandidate],
     selected: &[String],
+    thread: Option<&str>,
 ) -> Result<()> {
     if candidates.is_empty() {
         return Ok(());
@@ -235,14 +252,20 @@ pub fn append_links_jsonl(
         }
     }
 
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
         .open(&path)
         .with_context(|| format!("opening link record {}", path.display()))?;
     set_0600(&file, &path)?;
 
     for candidate in candidates {
+        let is_selected = selected.contains(&candidate.canonical);
         let record = serde_json::json!({
             "url": candidate.url,
             "canonical": candidate.canonical,
@@ -250,7 +273,8 @@ pub fn append_links_jsonl(
             "source": candidate.source,
             "context": one_line_cap(&candidate.context, MAX_CONTEXT_CHARS),
             "mail_id_hash": mail_hash(&candidate.source),
-            "selected": selected.contains(&candidate.canonical),
+            "selected": is_selected,
+            "thread": thread.filter(|_| is_selected),
         });
         writeln!(file, "{}", serde_json::to_string(&record)?)
             .with_context(|| format!("appending to link record {}", path.display()))?;
@@ -293,14 +317,15 @@ fn find_plain_urls(text: &str) -> Vec<(usize, usize)> {
             let Some(character) = text[..end].chars().next_back() else {
                 break;
             };
-            if matches!(
-                character,
-                '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}'
-            ) {
-                end -= character.len_utf8();
-            } else {
+            let trim = match character {
+                '.' | ',' | ';' | ':' | '!' | '?' => true,
+                ')' | ']' | '}' => unbalanced_closing(&text[start..end], character),
+                _ => false,
+            };
+            if !trim {
                 break;
             }
+            end -= character.len_utf8();
         }
         if end > start + scheme_len {
             out.push((start, end));
@@ -308,6 +333,22 @@ fn find_plain_urls(text: &str) -> Vec<(usize, usize)> {
         i = end.max(i + scheme_len);
     }
     out
+}
+
+/// Whether `url` has more `close` brackets than their matching opener.
+///
+/// A trailing `)` is sentence punctuation only when it is unbalanced; a URL
+/// such as `…/Foo_(bar)` keeps its balanced closing parenthesis.
+fn unbalanced_closing(url: &str, close: char) -> bool {
+    let open = match close {
+        ')' => '(',
+        ']' => '[',
+        '}' => '{',
+        _ => return false,
+    };
+    let closes = url.chars().filter(|&character| character == close).count();
+    let opens = url.chars().filter(|&character| character == open).count();
+    closes > opens
 }
 
 /// One simple `<a href=…>label</a>` occurrence.
@@ -354,52 +395,70 @@ fn parse_anchors(html: &str) -> Vec<Anchor> {
 }
 
 /// Read the `href` attribute from one anchor tag.
+///
+/// Attributes are tokenized with quote tracking, so a fake `href` inside
+/// another attribute's quoted value (e.g. `title=" href=…"`) is not read.
 fn parse_href(tag: &str) -> Option<String> {
     let bytes = tag.as_bytes();
-    let mut from = 2;
-    while let Some(at) = find_ci(tag, "href", from) {
-        let after = at + 4;
-        if at > 0 && !bytes[at - 1].is_ascii_whitespace() {
-            from = after;
-            continue;
-        }
-        let mut i = after;
+    let mut i = 2; // just after `<a`
+    while i < bytes.len() {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if i >= bytes.len() || bytes[i] != b'=' {
-            from = after;
-            continue;
+        if i >= bytes.len() || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
         }
-        i += 1;
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let name = &tag[name_start..i];
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if i >= bytes.len() {
-            return None;
-        }
-        let value = if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let quote = bytes[i];
-            let start = i + 1;
-            let mut end = start;
-            while end < bytes.len() && bytes[end] != quote {
-                end += 1;
+
+        let mut value = None;
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
             }
-            &tag[start..end]
-        } else {
-            let start = i;
-            let mut end = i;
-            while end < bytes.len() && !bytes[end].is_ascii_whitespace() && bytes[end] != b'>' {
-                end += 1;
+            if i >= bytes.len() {
+                break;
             }
-            &tag[start..end]
-        };
-        let value = decode_entities(value);
-        let value = value.trim();
-        if value.is_empty() {
-            return None;
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let quote = bytes[i];
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != quote {
+                    end += 1;
+                }
+                value = Some(&tag[start..end]);
+                i = (end + 1).min(bytes.len());
+            } else {
+                let start = i;
+                let mut end = i;
+                while end < bytes.len() && !bytes[end].is_ascii_whitespace() && bytes[end] != b'>' {
+                    end += 1;
+                }
+                value = Some(&tag[start..end]);
+                i = end;
+            }
         }
-        return Some(value.to_string());
+
+        if name.eq_ignore_ascii_case("href") {
+            let value = value?;
+            let decoded = decode_entities(value);
+            let value = decoded.trim();
+            if value.is_empty() {
+                return None;
+            }
+            return Some(value.to_string());
+        }
     }
     None
 }
@@ -456,7 +515,7 @@ fn redirect_target(url: &url::Url) -> Option<String> {
         || host.ends_with(".safelinks.protection.outlook.com")
     {
         "url"
-    } else if is_google_host(&host) && path.starts_with("/url") {
+    } else if is_google_host(&host) && matches!(path.as_str(), "/url" | "/url/") {
         "q"
     } else {
         return None;
@@ -467,9 +526,20 @@ fn redirect_target(url: &url::Url) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
-/// Whether `host` is a Google search host (including country domains).
+/// Whether `host` is exactly `google.<tld>` or `www.google.<tld>`.
+///
+/// The `<tld>` is a single alphanumeric/hyphen label, so lookalikes such as
+/// `google.evil.com` and `google.com.evil.com` are not redirectors.
 fn is_google_host(host: &str) -> bool {
-    host == "google.com" || host.ends_with(".google.com") || host.starts_with("www.google.")
+    let rest = host.strip_prefix("www.").unwrap_or(host);
+    let Some(tld) = rest.strip_prefix("google.") else {
+        return false;
+    };
+    !tld.is_empty()
+        && !tld.contains('.')
+        && tld
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-')
 }
 
 /// Remove tracking parameters from `url`'s query.
@@ -723,7 +793,7 @@ fn first_link(rest: &str) -> Option<String> {
     {
         let url = &rest[open + 1..open + 1 + close];
         if is_http(url) {
-            return Some(url.to_string());
+            return Some(decode_entities(url));
         }
     }
     if let Some(open) = rest.find("](") {
@@ -740,7 +810,7 @@ fn first_link(rest: &str) -> Option<String> {
                 .unwrap_or(target)
                 .trim_matches(|character| matches!(character, '"' | '\''));
             if is_http(target) {
-                return Some(target.to_string());
+                return Some(decode_entities(target));
             }
         }
     }
@@ -752,7 +822,7 @@ fn first_link(rest: &str) -> Option<String> {
             )
         });
         if is_http(token) {
-            return Some(token.to_string());
+            return Some(decode_entities(token));
         }
     }
     None
@@ -872,6 +942,34 @@ mod tests {
     }
 
     #[test]
+    fn google_redirector_requires_an_exact_host_and_url_path() {
+        for (raw, host) in [
+            (
+                "https://google.evil.com/url?q=https%3A%2F%2Fexample.org%2Fdoc",
+                "google.evil.com",
+            ),
+            (
+                "https://google.com.evil.com/url?q=https%3A%2F%2Fexample.org%2Fdoc",
+                "google.com.evil.com",
+            ),
+            (
+                "https://www.google.com/urlx?q=https%3A%2F%2Fexample.org%2Fdoc",
+                "www.google.com",
+            ),
+        ] {
+            let canonical = canonicalize(raw).expect("still a valid http URL");
+            assert!(
+                canonical.contains(host),
+                "{raw} was unwrapped to {canonical}"
+            );
+        }
+        assert_eq!(
+            canonicalize("https://www.google.de/url/?q=https%3A%2F%2Fexample.org%2Fdoc").as_deref(),
+            Some("https://example.org/doc")
+        );
+    }
+
+    #[test]
     fn drops_non_http_schemes() {
         for raw in [
             "javascript:alert(1)",
@@ -908,6 +1006,63 @@ mod tests {
     }
 
     #[test]
+    fn keeps_balanced_parentheses_in_plain_text_urls() {
+        let links = extract_links("See https://example.org/Foo_(bar) now.", None, "mail");
+        assert_eq!(links.len(), 1, "{links:#?}");
+        assert_eq!(links[0].url, "https://example.org/Foo_(bar)");
+        assert_eq!(links[0].canonical, "https://example.org/Foo_(bar)");
+
+        let links = extract_links("(see https://example.org/a).", None, "mail");
+        assert_eq!(links.len(), 1, "{links:#?}");
+        assert_eq!(links[0].url, "https://example.org/a");
+    }
+
+    #[test]
+    fn ignores_a_fake_href_inside_another_attribute() {
+        let html = r#"<a title=" href=https://evil/x" href="https://good/y">Good</a>"#;
+        let links = extract_links("", Some(html), "mail");
+        assert_eq!(links.len(), 1, "{links:#?}");
+        assert_eq!(links[0].canonical, "https://good/y");
+        assert_eq!(links[0].label.as_deref(), Some("Good"));
+    }
+
+    #[test]
+    fn drops_a_javascript_anchor() {
+        let links = extract_links(
+            "",
+            Some(r#"<a href="javascript:alert(1)">click</a>"#),
+            "mail",
+        );
+        assert!(links.is_empty(), "{links:#?}");
+    }
+
+    #[test]
+    fn caps_and_dedupes_combined_body_and_attachment_links() {
+        let mut body = String::new();
+        for i in 0..40 {
+            body.push_str(&format!("https://example.org/body/{i} "));
+        }
+        let mut attachment = String::new();
+        for i in 0..40 {
+            attachment.push_str(&format!("https://example.org/attachment/{i} "));
+        }
+        // One canonical URL appears in both sources.
+        body.push_str(" https://example.org/shared?utm_source=body");
+        attachment.push_str(" https://example.org/shared?utm_source=attachment");
+
+        let mut all = extract_links(&body, None, "mail");
+        all.extend(extract_links(&attachment, None, "attachment:doc.txt"));
+        assert_eq!(all.len(), 82, "each source is under its own cap");
+
+        let capped = cap_mail_links(all);
+        assert_eq!(capped.len(), MAX_LINKS_PER_MAIL);
+        let mut canonicals: Vec<&str> = capped.iter().map(|c| c.canonical.as_str()).collect();
+        canonicals.sort_unstable();
+        canonicals.dedup();
+        assert_eq!(canonicals.len(), MAX_LINKS_PER_MAIL, "duplicates survived");
+    }
+
+    #[test]
     fn parses_the_links_section_forms() {
         let markdown = "# Title\n\n## Links\n\n- <https://example.org/a> — A\n- [B](https://example.org/b)\n- https://example.org/c\n\n## Log\n\n- <https://example.org/ignored>\n";
         assert_eq!(
@@ -933,6 +1088,32 @@ mod tests {
             candidate("https://example.org/b"),
         ];
         let markdown = "## Links\n\n- <https://example.org/a?utm_source=x> — A\n";
+        assert_eq!(validate_selected(markdown, &candidates), Ok(1));
+    }
+
+    #[test]
+    fn decodes_entities_in_selected_links() {
+        let candidates = vec![candidate("https://example.org/a?x=1&y=2")];
+        let markdown = "## Links\n\n- <https://example.org/a?x=1&amp;y=2> — A\n";
+        assert_eq!(
+            selected_links(markdown),
+            vec!["https://example.org/a?x=1&y=2"]
+        );
+        assert_eq!(validate_selected(markdown, &candidates), Ok(1));
+    }
+
+    #[test]
+    fn a_duplicate_selected_url_counts_once() {
+        let candidates = vec![candidate("https://example.org/a")];
+        let markdown =
+            "## Links\n\n- <https://example.org/a>\n- <https://example.org/a?utm_source=x>\n";
+        assert_eq!(validate_selected(markdown, &candidates), Ok(1));
+    }
+
+    #[test]
+    fn none_mixed_with_a_real_bullet_selects_the_real_link() {
+        let candidates = vec![candidate("https://example.org/a")];
+        let markdown = "## Links\n\n- none\n- <https://example.org/a> — A\n";
         assert_eq!(validate_selected(markdown, &candidates), Ok(1));
     }
 
@@ -970,8 +1151,8 @@ mod tests {
         ];
         let selected = vec!["https://example.org/a".to_string()];
 
-        append_links_jsonl(&project, &candidates, &selected).unwrap();
-        append_links_jsonl(&project, &candidates, &selected).unwrap();
+        append_links_jsonl(&project, &candidates, &selected, Some("2026-11-28-links")).unwrap();
+        append_links_jsonl(&project, &candidates, &selected, Some("2026-11-28-links")).unwrap();
 
         let body = fs::read_to_string(project.join("links.jsonl")).unwrap();
         let lines: Vec<&str> = body.lines().collect();
@@ -983,10 +1164,12 @@ mod tests {
         assert!(first["label"].is_null());
         assert_eq!(first["source"], "mail");
         assert_eq!(first["selected"], true);
+        assert_eq!(first["thread"], "2026-11-28-links");
         assert!(first.get("body").is_none());
 
         let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(second["selected"], false);
+        assert!(second["thread"].is_null());
 
         let long: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
         let context = long["context"].as_str().unwrap();
@@ -1016,7 +1199,7 @@ mod tests {
         let project = dir.path().join("proj");
         fs::create_dir_all(&project).unwrap();
         let candidates = extract_links("https://example.org/a", None, "mail:abc123");
-        append_links_jsonl(&project, &candidates, &[]).unwrap();
+        append_links_jsonl(&project, &candidates, &[], None).unwrap();
         let body = fs::read_to_string(project.join("links.jsonl")).unwrap();
         let line: serde_json::Value = serde_json::from_str(body.lines().next().unwrap()).unwrap();
         assert_eq!(line["mail_id_hash"], "abc123");
@@ -1026,7 +1209,42 @@ mod tests {
     #[test]
     fn writing_no_candidates_creates_no_file() {
         let dir = tempfile::tempdir().unwrap();
-        append_links_jsonl(dir.path(), &[], &[]).unwrap();
+        append_links_jsonl(dir.path(), &[], &[], None).unwrap();
         assert!(!dir.path().join("links.jsonl").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinked_link_records_and_project_directories() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let candidates = vec![candidate("https://example.org/a")];
+
+        let project = dir.path().join("symlink-file");
+        fs::create_dir_all(&project).unwrap();
+        let outside = dir.path().join("outside.jsonl");
+        fs::write(&outside, "outside").unwrap();
+        symlink(&outside, project.join("links.jsonl")).unwrap();
+        let err = append_links_jsonl(&project, &candidates, &[], None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("symlinked link record"),
+            "{err:#}"
+        );
+
+        let project = dir.path().join("directory-record");
+        fs::create_dir_all(project.join("links.jsonl")).unwrap();
+        let err = append_links_jsonl(&project, &candidates, &[], None).unwrap_err();
+        assert!(format!("{err:#}").contains("is a directory"), "{err:#}");
+
+        let real = dir.path().join("real-project");
+        fs::create_dir_all(&real).unwrap();
+        let linked = dir.path().join("linked-project");
+        symlink(&real, &linked).unwrap();
+        let err = append_links_jsonl(&linked, &candidates, &[], None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("symlinked project directory"),
+            "{err:#}"
+        );
     }
 }

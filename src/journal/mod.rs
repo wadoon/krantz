@@ -29,7 +29,8 @@ pub use diff::unified_diff;
 pub use guard::{GuardFailure, GuardLimits, GuardMode, check_summary, check_thread};
 pub use links::{
     LinkCandidate, MAX_CONTEXT_CHARS, MAX_LINKS_PER_MAIL, MAX_LINKS_PER_THREAD, append_links_jsonl,
-    canonicalize, cap_thread_links, extract_links, selected_links, validate_selected,
+    canonicalize, cap_mail_links, cap_thread_links, extract_links, selected_links,
+    validate_selected,
 };
 pub use model::{JournalModel, JournalProposal, JournalRequest, LlmJournalModel, MailDigest};
 pub use pending::{PendingJournal, accept_pending, list_pending, read_pending, write_pending};
