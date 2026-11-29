@@ -824,6 +824,8 @@ mod tests {
                 confidence: self.confidence,
                 reason: "fake classifier".to_string(),
                 facts: self.facts.clone(),
+                project: None,
+                project_confidence: 0.0,
             })
         }
     }

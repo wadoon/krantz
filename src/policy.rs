@@ -148,6 +148,8 @@ mod tests {
             confidence,
             reason: String::new(),
             facts: Facts::default(),
+            project: None,
+            project_confidence: 0.0,
         }
     }
 

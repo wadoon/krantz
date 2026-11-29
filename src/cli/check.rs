@@ -334,8 +334,8 @@ impl Probes for RealProbes<'_> {
         let model = self.cfg()?.llm.model.clone();
         let cfg = self.cfg()?;
         let cats = self.cats()?;
-        let mut client =
-            LlmClient::new(cfg.llm.clone(), cats.clone()).context("building the LLM client")?;
+        let mut client = LlmClient::new(cfg.llm.clone(), cats.clone(), Vec::new())
+            .context("building the LLM client")?;
         let classification = client
             .classify(&check_message())
             .with_context(|| format!("classifying a check message with model {model:?}"))?;

@@ -22,7 +22,8 @@ use ureq::{Agent, config};
 
 use crate::categories::CategorySet;
 use crate::config::LlmConfig;
-use crate::llm::prompt::{build_prompt, validate};
+use crate::journal::ProjectSummary;
+use crate::llm::prompt::{build_prompt, normalize_project, validate};
 use crate::model::{Classification, Extracted, ResponseFormat};
 use crate::store::cache::Cache;
 
@@ -31,8 +32,8 @@ const CACHE_CAP: usize = 5000;
 
 /// Hard bound on the tokens the model may emit (spec §8: bounded
 /// `max_tokens`). The output contract is a small JSON object — category,
-/// confidence, reason of at most 200 chars, and a few optional facts — so
-/// 512 tokens is a generous ceiling.
+/// confidence, optional project and project confidence, reason of at most 200
+/// chars, and a few optional facts — so 512 tokens is a generous ceiling.
 const MAX_OUTPUT_TOKENS: u32 = 512;
 
 /// Backoff sleeps before the two transport retries (spec §8).
@@ -127,6 +128,9 @@ pub struct LlmClient {
     url: String,
     cfg: LlmConfig,
     cats: CategorySet,
+    /// The enabled projects the model may name (design §3); empty preserves
+    /// the classification-only prompt.
+    projects: Vec<ProjectSummary>,
     cache: Cache,
     /// The richest `response_format` the endpoint accepted so far; a 400
     /// that rejects `response_format` steps this down (sticky).
@@ -197,7 +201,7 @@ impl LlmClient {
     /// The API key is read from `cfg.api_key_env` once, here: an unset or
     /// empty variable means the request goes out without an
     /// `Authorization` header (allowed for local endpoints, spec §6).
-    pub fn new(cfg: LlmConfig, cats: CategorySet) -> Result<Self> {
+    pub fn new(cfg: LlmConfig, cats: CategorySet, projects: Vec<ProjectSummary>) -> Result<Self> {
         let url = format!(
             "{}{}",
             cfg.base_url.trim_end_matches('/'),
@@ -230,6 +234,7 @@ impl LlmClient {
             url,
             cfg,
             cats,
+            projects,
             cache: Cache::new(CACHE_CAP),
             format: ResponseFormat::JsonSchema,
             api_key,
@@ -275,6 +280,34 @@ impl LlmClient {
     /// Whether a classification was cached since the last save.
     pub fn cache_changed(&self) -> bool {
         self.cache_dirty
+    }
+
+    /// The prompt version used in the cache key.
+    ///
+    /// With no projects this is exactly the categories `prompt_version`, so
+    /// pre-journal cache entries keep working. With projects it also
+    /// fingerprints the list: enabling, disabling, or editing a project must
+    /// reclassify rather than serve a project-less (or stale-label) answer.
+    fn cache_prompt_version(&self) -> String {
+        if self.projects.is_empty() {
+            return self.cats.prompt_version.clone();
+        }
+        let mut version = self.cats.prompt_version.clone();
+        for project in &self.projects {
+            for field in [
+                project.slug.as_str(),
+                project.name.as_str(),
+                project.description.as_str(),
+            ] {
+                version.push('\0');
+                version.push_str(field);
+            }
+            for alias in &project.aliases {
+                version.push('\0');
+                version.push_str(alias);
+            }
+        }
+        version
     }
 
     /// One logical call to `model` with the given prompt.
@@ -415,7 +448,7 @@ impl LlmClient {
             "temperature": self.cfg.temperature,
             "max_tokens": MAX_OUTPUT_TOKENS,
         });
-        if let Some(f) = response_format_json(self.format.clone()) {
+        if let Some(f) = response_format_json(self.format.clone(), !self.projects.is_empty()) {
             payload["response_format"] = f;
         }
         payload
@@ -434,25 +467,35 @@ impl LlmClient {
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| "response has no choices[0].message.content string".to_string())?;
         let output = strip_code_fences(content);
-        let cls: Classification = serde_json::from_str(&output)
+        let mut cls: Classification = serde_json::from_str(&output)
             .map_err(|e| format!("model output is not a valid classification JSON: {e}"))?;
         validate(&cls, &self.cats).map_err(|e| format!("model output failed validation: {e}"))?;
+        normalize_project(&mut cls, &self.projects);
         Ok(cls)
     }
 }
 
 impl Classifier for LlmClient {
     fn classify(&mut self, ex: &Extracted) -> Result<Classification> {
-        let (system, user) =
-            build_prompt(&self.cats, ex, self.cfg.send_body, self.cfg.max_input_chars);
+        let (system, user) = build_prompt(
+            &self.cats,
+            &self.projects,
+            ex,
+            self.cfg.send_body,
+            self.cfg.max_input_chars,
+        );
         // Owned copies: `request` mutably borrows the client while the call
         // arguments are in flight.
         let model = self.cfg.model.clone();
-        let prompt_version = self.cats.prompt_version.clone();
+        let prompt_version = self.cache_prompt_version();
         let primary_key = Cache::key(&user, &prompt_version, &model);
         if let Some(cls) = self.cache.get(&primary_key) {
             log::debug!("cache hit for message {}", ex.message_id);
-            return Ok(cls.clone());
+            // Defensive: an entry written by an older client could name a
+            // project that is no longer offered.
+            let mut cls = cls.clone();
+            normalize_project(&mut cls, &self.projects);
+            return Ok(cls);
         }
 
         // Attempt 1: the configured model.
@@ -530,26 +573,39 @@ fn step_down(f: &ResponseFormat) -> Option<ResponseFormat> {
 }
 
 /// The `response_format` object per caps; `None` at the prompt-only level.
-fn response_format_json(f: ResponseFormat) -> Option<serde_json::Value> {
+///
+/// `has_projects` adds the two optional project properties so a strict
+/// `json_schema` endpoint does not force the model to drop the label. With no
+/// projects the schema is exactly the pre-journal one.
+fn response_format_json(f: ResponseFormat, has_projects: bool) -> Option<serde_json::Value> {
     match f {
-        ResponseFormat::JsonSchema => Some(json!({
-            "type": "json_schema",
-            "json_schema": {
-                "name": "classification",
-                "strict": true,
-                "schema": {
-                    "type": "object",
-                    "properties": {
-                        "category": { "type": "string" },
-                        "confidence": { "type": "number" },
-                        "reason": { "type": "string" },
-                        "facts": { "type": "object" }
-                    },
-                    "required": ["category", "confidence", "reason"],
-                    "additionalProperties": false
+        ResponseFormat::JsonSchema => {
+            let mut format = json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "classification",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "category": { "type": "string" },
+                            "confidence": { "type": "number" },
+                            "reason": { "type": "string" },
+                            "facts": { "type": "object" }
+                        },
+                        "required": ["category", "confidence", "reason"],
+                        "additionalProperties": false
+                    }
                 }
+            });
+            if has_projects {
+                format["json_schema"]["schema"]["properties"]["project"] =
+                    json!({ "type": ["string", "null"] });
+                format["json_schema"]["schema"]["properties"]["project_confidence"] =
+                    json!({ "type": "number" });
             }
-        })),
+            Some(format)
+        }
         ResponseFormat::JsonObject => Some(json!({ "type": "json_object" })),
         ResponseFormat::Plain => None,
     }

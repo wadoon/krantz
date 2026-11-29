@@ -404,6 +404,16 @@ pub struct Classification {
     /// Spec §8: `facts` is optional; `{}` and omission both mean "no facts".
     #[serde(default)]
     pub facts: Facts,
+    /// Design §3: the project slug the message belongs to, or `None`.
+    ///
+    /// Optional so a classification produced before the journal feature (and
+    /// every pre-journal cache entry) still parses. The client drops an
+    /// unknown slug back to `None`.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// The model's confidence in its `project` label, in `[0, 1]`.
+    #[serde(default)]
+    pub project_confidence: f64,
 }
 
 /// A metadata entry for one attachment.
@@ -548,6 +558,48 @@ mod tests {
     fn classification_rejects_unknown_fields() {
         let j = r#"{"category":"x","confidence":0.5,"reason":"r","bogus":1}"#;
         assert!(serde_json::from_str::<Classification>(j).is_err());
+    }
+
+    #[test]
+    fn old_classification_without_project_parses() {
+        // Spec §3: `project` and `project_confidence` are additive. A response
+        // from before the journal feature means "no project".
+        let c: Classification = serde_json::from_str(
+            r#"{"category":"invoice","confidence":0.9,"reason":"r","facts":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(c.project, None);
+        assert_eq!(c.project_confidence, 0.0);
+    }
+
+    #[test]
+    fn classification_project_fields_round_trip() {
+        let c = Classification {
+            category: "invoice".into(),
+            confidence: 0.9,
+            reason: "r".into(),
+            facts: Facts::default(),
+            project: Some("krantz".into()),
+            project_confidence: 0.81,
+        };
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(
+            json.contains(r#""project":"krantz""#),
+            "project must serialize: {json}"
+        );
+        assert!(json.contains(r#""project_confidence":0.81"#), "{json}");
+        assert_eq!(serde_json::from_str::<Classification>(&json).unwrap(), c);
+    }
+
+    #[test]
+    fn null_project_parses_as_none() {
+        // The model is told to use null for "no project".
+        let c: Classification = serde_json::from_str(
+            r#"{"category":"invoice","confidence":0.9,"reason":"r","project":null,"project_confidence":0.0}"#,
+        )
+        .unwrap();
+        assert_eq!(c.project, None);
+        assert_eq!(c.project_confidence, 0.0);
     }
 
     #[test]

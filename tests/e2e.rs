@@ -144,6 +144,8 @@ impl Classifier for FakeClassifier {
                 }),
                 ..Facts::default()
             },
+            project: None,
+            project_confidence: 0.0,
         })
     }
 }

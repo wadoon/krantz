@@ -6,6 +6,7 @@
 
 use krantz::categories::CategorySet;
 use krantz::config::LlmConfig;
+use krantz::journal::ProjectSummary;
 use krantz::llm::client::{Classifier, LlmClient};
 use krantz::model::{Extracted, ResponseFormat};
 use serde_json::json;
@@ -19,6 +20,15 @@ const VALID: &str = r#"{"category":"invoice","confidence":0.9,"reason":"r"}"#;
 
 fn cats() -> CategorySet {
     CategorySet::parse(SRC).unwrap()
+}
+
+fn projects() -> Vec<ProjectSummary> {
+    vec![ProjectSummary {
+        slug: "krantz".into(),
+        name: "Krantz".into(),
+        description: "Mail triage agent.".into(),
+        aliases: vec!["mail agent".into()],
+    }]
 }
 
 fn cfg(base_url: &str) -> LlmConfig {
@@ -82,7 +92,7 @@ async fn returns_valid_classification() {
         .mount(&server)
         .await;
 
-    let mut client = LlmClient::new(cfg(&server.uri()), cats()).unwrap();
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), vec![]).unwrap();
     let cls = client.classify(&extracted()).unwrap();
     assert_eq!(cls.category, "invoice");
     assert_eq!(cls.confidence, 0.9);
@@ -123,7 +133,7 @@ async fn falls_back_when_json_schema_is_rejected() {
         .mount(&server)
         .await;
 
-    let mut client = LlmClient::new(cfg(&server.uri()), cats()).unwrap();
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), vec![]).unwrap();
     let cls = client.classify(&extracted()).unwrap();
     assert_eq!(cls.category, "invoice");
     // The negotiation is sticky: the client now runs at the lower cap.
@@ -156,7 +166,7 @@ async fn retries_429_then_succeeds() {
         .mount(&server)
         .await;
 
-    let mut client = LlmClient::new(cfg(&server.uri()), cats()).unwrap();
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), vec![]).unwrap();
     let cls = client.classify(&extracted()).unwrap();
     assert_eq!(cls.category, "invoice");
 
@@ -175,7 +185,7 @@ async fn oversized_response_is_an_error() {
 
     let mut cfg = cfg(&server.uri());
     cfg.max_response_bytes = 16; // any real completion is far larger
-    let mut client = LlmClient::new(cfg, cats()).unwrap();
+    let mut client = LlmClient::new(cfg, cats(), vec![]).unwrap();
     let err = client.classify(&extracted()).unwrap_err();
     assert!(
         err.to_string().contains("max_response_bytes"),
@@ -196,7 +206,7 @@ async fn malformed_json_triggers_one_repair_then_fails() {
         .mount(&server)
         .await;
 
-    let mut client = LlmClient::new(cfg(&server.uri()), cats()).unwrap();
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), vec![]).unwrap();
     let err = client.classify(&extracted()).unwrap_err();
     assert!(err.to_string().contains("invalid model output"), "{err}");
 
@@ -224,7 +234,7 @@ async fn validation_failure_triggers_one_repair_then_fails() {
         .mount(&server)
         .await;
 
-    let mut client = LlmClient::new(cfg(&server.uri()), cats()).unwrap();
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), vec![]).unwrap();
     let err = client.classify(&extracted()).unwrap_err();
     assert!(err.to_string().contains("not a known slug"), "{err}");
 
@@ -255,7 +265,7 @@ async fn fallback_model_is_tried_after_failed_repair() {
 
     let mut cfg = cfg(&server.uri());
     cfg.fallback_models = vec!["fb-model".into()];
-    let mut client = LlmClient::new(cfg, cats()).unwrap();
+    let mut client = LlmClient::new(cfg, cats(), vec![]).unwrap();
     let cls = client.classify(&extracted()).unwrap();
     assert_eq!(cls.category, "invoice");
 
@@ -290,7 +300,7 @@ async fn steps_down_to_plain_when_structured_formats_are_rejected() {
         .mount(&server)
         .await;
 
-    let mut client = LlmClient::new(cfg(&server.uri()), cats()).unwrap();
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), vec![]).unwrap();
     let cls = client.classify(&extracted()).unwrap();
     assert_eq!(cls.category, "invoice");
     assert_eq!(client.response_format(), ResponseFormat::Plain);
@@ -315,7 +325,7 @@ async fn cache_hit_skips_the_api() {
         .mount(&server)
         .await;
 
-    let mut client = LlmClient::new(cfg(&server.uri()), cats()).unwrap();
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), vec![]).unwrap();
     let ex = extracted();
     let a = client.classify(&ex).unwrap();
     let b = client.classify(&ex).unwrap();
@@ -337,7 +347,7 @@ async fn save_and_load_cache_round_trip() {
 
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("cache.json");
-    let mut client = LlmClient::new(cfg(&server.uri()), cats()).unwrap();
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), vec![]).unwrap();
     let ex = extracted();
     client.classify(&ex).unwrap();
     assert!(
@@ -351,7 +361,7 @@ async fn save_and_load_cache_round_trip() {
     );
 
     // A fresh client loads the snapshot and serves from cache: no new API call.
-    let mut client2 = LlmClient::new(cfg(&server.uri()), cats()).unwrap();
+    let mut client2 = LlmClient::new(cfg(&server.uri()), cats(), vec![]).unwrap();
     client2.load_cache(&path).unwrap();
     let cls = client2.classify(&ex).unwrap();
     assert_eq!(cls.category, "invoice");
@@ -361,10 +371,50 @@ async fn save_and_load_cache_round_trip() {
 }
 
 #[tokio::test]
+async fn enabling_projects_does_not_reuse_a_projectless_cache_entry() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(completion(VALID))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(completion(
+            r#"{"category":"invoice","confidence":0.9,"reason":"r","project":"krantz","project_confidence":0.81}"#,
+        ))
+        .mount(&server)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("cache.json");
+    let ex = extracted();
+
+    // A pre-journal client classifies and saves without a project.
+    let mut without = LlmClient::new(cfg(&server.uri()), cats(), vec![]).unwrap();
+    assert_eq!(without.classify(&ex).unwrap().project, None);
+    without.save_cache(&path).unwrap();
+
+    // Enabling the journal changes the prompt, so the old entry is not reused.
+    let mut with = LlmClient::new(cfg(&server.uri()), cats(), projects()).unwrap();
+    with.load_cache(&path).unwrap();
+    let cls = with.classify(&ex).unwrap();
+    assert_eq!(cls.project.as_deref(), Some("krantz"));
+
+    let reqs = received(&server).await;
+    assert_eq!(
+        reqs.len(),
+        2,
+        "the project list invalidates the cached entry"
+    );
+}
+
+#[tokio::test]
 async fn load_cache_missing_file_is_empty() {
     let tmp = tempfile::tempdir().unwrap();
     let missing = tmp.path().join("missing.json");
-    let mut client = LlmClient::new(cfg("http://127.0.0.1:1"), cats()).unwrap();
+    let mut client = LlmClient::new(cfg("http://127.0.0.1:1"), cats(), vec![]).unwrap();
     client.load_cache(&missing).unwrap();
 
     // An empty cache saves an empty entry list.
@@ -392,17 +442,17 @@ async fn bearer_header_sent_only_when_env_is_nonempty() {
 
     let mut c1 = cfg(&server.uri());
     c1.api_key_env = Some(set_var.into());
-    let mut client = LlmClient::new(c1, cats()).unwrap();
+    let mut client = LlmClient::new(c1, cats(), vec![]).unwrap();
     client.classify(&extracted()).unwrap();
 
     let mut c2 = cfg(&server.uri());
     c2.api_key_env = Some(empty_var.into());
-    let mut client2 = LlmClient::new(c2, cats()).unwrap();
+    let mut client2 = LlmClient::new(c2, cats(), vec![]).unwrap();
     client2.classify(&extracted()).unwrap();
 
     let mut c3 = cfg(&server.uri());
     c3.api_key_env = Some("KRANTZ_TEST_API_KEY_UNSET".into());
-    let mut client3 = LlmClient::new(c3, cats()).unwrap();
+    let mut client3 = LlmClient::new(c3, cats(), vec![]).unwrap();
     client3.classify(&extracted()).unwrap();
 
     let reqs = received(&server).await;
@@ -436,10 +486,110 @@ async fn transport_failures_exhaust_the_retry_budget() {
         .mount(&server)
         .await;
 
-    let mut client = LlmClient::new(cfg(&server.uri()), cats()).unwrap();
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), vec![]).unwrap();
     let err = client.classify(&extracted()).unwrap_err();
     assert!(err.to_string().contains("after 2 retries"), "{err}");
 
     let reqs = received(&server).await;
     assert_eq!(reqs.len(), 3, "original + two retries, then give up");
+}
+
+// --- project label (design §3) ---
+
+#[tokio::test]
+async fn client_sends_the_project_list_in_the_system_prompt() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(completion(VALID))
+        .mount(&server)
+        .await;
+
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), projects()).unwrap();
+    client.classify(&extracted()).unwrap();
+
+    let reqs = received(&server).await;
+    let body = reqs[0].body_json::<serde_json::Value>().unwrap();
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("## Projects"), "system: {system}");
+    assert!(
+        system.contains("- krantz — Krantz: Mail triage agent. (aliases: mail agent)"),
+        "system: {system}"
+    );
+    assert!(
+        body["response_format"]["json_schema"]["schema"]["properties"]
+            .get("project")
+            .is_some(),
+        "the json_schema cap must allow the label: {body}"
+    );
+}
+
+#[tokio::test]
+async fn known_project_is_returned() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(completion(
+            r#"{"category":"invoice","confidence":0.9,"reason":"r","project":"krantz","project_confidence":0.81}"#,
+        ))
+        .mount(&server)
+        .await;
+
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), projects()).unwrap();
+    let cls = client.classify(&extracted()).unwrap();
+    assert_eq!(cls.project.as_deref(), Some("krantz"));
+    assert_eq!(cls.project_confidence, 0.81);
+}
+
+#[tokio::test]
+async fn old_response_without_project_still_parses() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(completion(VALID))
+        .mount(&server)
+        .await;
+
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), projects()).unwrap();
+    let cls = client.classify(&extracted()).unwrap();
+    assert_eq!(cls.project, None);
+    assert_eq!(cls.project_confidence, 0.0);
+}
+
+#[tokio::test]
+async fn unknown_project_from_the_model_is_nulled() {
+    // Prompt injection can at worst name a slug; validation drops it instead
+    // of failing the mail.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(completion(
+            r#"{"category":"invoice","confidence":0.9,"reason":"r","project":"evil","project_confidence":0.99}"#,
+        ))
+        .mount(&server)
+        .await;
+
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), projects()).unwrap();
+    let cls = client.classify(&extracted()).unwrap();
+    assert_eq!(cls.project, None);
+    let reqs = received(&server).await;
+    assert_eq!(reqs.len(), 1, "an unknown slug is not a repair round trip");
+}
+
+#[tokio::test]
+async fn project_confidence_out_of_range_triggers_one_repair_then_fails() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(completion(
+            r#"{"category":"invoice","confidence":0.9,"reason":"r","project":"krantz","project_confidence":1.2}"#,
+        ))
+        .mount(&server)
+        .await;
+
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), projects()).unwrap();
+    let err = client.classify(&extracted()).unwrap_err();
+    assert!(err.to_string().contains("project_confidence"), "{err}");
+    let reqs = received(&server).await;
+    assert_eq!(reqs.len(), 2, "validation failures take the repair path");
 }

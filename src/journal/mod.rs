@@ -20,6 +20,6 @@ pub mod types;
 
 pub use audit::{DecisionSource, JournalAudit, JournalDetail, JournalEvent};
 pub use guard::{GuardFailure, GuardLimits, check_summary, check_thread};
-pub use registry::{JournalRegistry, Project, ProjectSummary, parse_project};
+pub use registry::{JournalRegistry, Project, ProjectSummary, classifier_projects, parse_project};
 pub use store::{JournalStore, render_index};
 pub use types::{ThreadMeta, ThreadStatus, parse_thread, thread_display, validate_summary};

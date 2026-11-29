@@ -204,7 +204,9 @@ impl Runtime {
 
         let notifier = build_notifier(&cfg)?;
 
-        let mut classifier = LlmClient::new(cfg.llm.clone(), cats.clone())
+        let projects = crate::journal::classifier_projects(&cfg, &paths)
+            .context("loading journal projects for the classifier")?;
+        let mut classifier = LlmClient::new(cfg.llm.clone(), cats.clone(), projects)
             .with_context(|| "building the LLM client")?;
         // Restore the negotiated caps from the previous run (spec §8/§12).
         classifier.set_response_format(state.llm_caps.clone());
@@ -333,8 +335,10 @@ impl Runtime {
     /// state, and calendar stay in place.
     pub fn reload(&mut self, cfg: Config, cats: CategorySet) -> Result<()> {
         let notifier = build_notifier(&cfg).context("rebuilding the notifier")?;
-        let mut classifier =
-            LlmClient::new(cfg.llm.clone(), cats.clone()).context("rebuilding the LLM client")?;
+        let projects = crate::journal::classifier_projects(&cfg, &self.paths)
+            .context("reloading journal projects for the classifier")?;
+        let mut classifier = LlmClient::new(cfg.llm.clone(), cats.clone(), projects)
+            .context("rebuilding the LLM client")?;
         classifier.set_response_format(self.state.llm_caps.clone());
         if let Err(err) = classifier.load_cache(&self.paths.cache_file) {
             log::warn!("reload: starting with an empty LLM cache: {err:#}");
@@ -2044,6 +2048,8 @@ mod tests {
                 confidence,
                 reason: "fake classifier".into(),
                 facts: Facts::default(),
+                project: None,
+                project_confidence: 0.0,
             })
         }
     }

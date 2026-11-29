@@ -152,6 +152,8 @@ mod tests {
                 needs_reply: None,
                 language: None,
             },
+            project: None,
+            project_confidence: 0.0,
         }
     }
 

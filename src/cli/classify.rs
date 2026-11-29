@@ -38,8 +38,10 @@ pub fn classify(paths: &Paths, eml: &Path, json: bool, account: Option<&str>) ->
     let (cfg, cats) = load_inputs(paths)?;
     let raw = std::fs::read(eml).with_context(|| format!("reading {}", eml.display()))?;
     let account = resolve_account(&cfg, account, &raw)?;
-    let mut classifier =
-        LlmClient::new(cfg.llm.clone(), cats.clone()).context("building the LLM classifier")?;
+    let projects = crate::journal::classifier_projects(&cfg, paths)
+        .context("loading journal projects for the classifier")?;
+    let mut classifier = LlmClient::new(cfg.llm.clone(), cats.clone(), projects)
+        .context("building the LLM classifier")?;
     let state = State::load(&paths.state_file).ok();
     let policy = policy_ctx(&cfg, state.as_ref());
     let report = classify_bytes_with_policy(&cfg, &cats, &mut classifier, &raw, account, &policy)?;
@@ -232,6 +234,8 @@ fn report_json(report: &Report) -> serde_json::Value {
     let mut json = serde_json::json!({
         "category": report.classification.category,
         "confidence": report.classification.confidence,
+        "project": report.classification.project,
+        "project_confidence": report.classification.project_confidence,
         "reason": report.classification.reason,
         "facts": report.classification.facts,
         "plan": report.plan.iter().map(|item| serde_json::json!({
@@ -254,6 +258,12 @@ fn render_human(report: &Report) -> String {
         "confidence: {:.2}\n",
         report.classification.confidence
     ));
+    if let Some(project) = &report.classification.project {
+        out.push_str(&format!(
+            "project: {project} ({:.2})\n",
+            report.classification.project_confidence
+        ));
+    }
     out.push_str(&format!("reason: {}\n", report.classification.reason));
     let facts =
         serde_json::to_string(&report.classification.facts).unwrap_or_else(|_| "{}".to_string());
@@ -411,6 +421,8 @@ Fallback.
                 confidence: 0.93,
                 reason: "fake classifier".into(),
                 facts: self.facts.clone(),
+                project: None,
+                project_confidence: 0.0,
             })
         }
     }
@@ -700,6 +712,8 @@ Fallback.
                 confidence: 0.93,
                 reason: "fake classifier".into(),
                 facts: Facts::default(),
+                project: None,
+                project_confidence: 0.0,
             },
             plan: Vec::new(),
             smime: SmimeFacts {
@@ -738,6 +752,43 @@ Fallback.
             report_json(&plain).get("smime").is_none(),
             "default facts must add nothing"
         );
+    }
+
+    #[test]
+    fn classify_prints_the_project_label() {
+        let report = Report {
+            classification: Classification {
+                category: "invoice".into(),
+                confidence: 0.93,
+                reason: "fake classifier".into(),
+                facts: Facts::default(),
+                project: Some("krantz".into()),
+                project_confidence: 0.81,
+            },
+            plan: Vec::new(),
+            smime: SmimeFacts::default(),
+        };
+
+        let human = render_human(&report);
+        assert!(human.contains("project: krantz (0.81)"), "{human}");
+        let json = report_json(&report);
+        assert_eq!(json["project"], "krantz");
+        assert_eq!(json["project_confidence"], 0.81);
+
+        let unlabeled = Report {
+            classification: Classification {
+                project: None,
+                project_confidence: 0.0,
+                ..report.classification.clone()
+            },
+            plan: report.plan.clone(),
+            smime: report.smime.clone(),
+        };
+        assert!(
+            !render_human(&unlabeled).contains("project:"),
+            "no project line for an unlabeled mail"
+        );
+        assert_eq!(report_json(&unlabeled)["project"], serde_json::Value::Null);
     }
 
     #[test]

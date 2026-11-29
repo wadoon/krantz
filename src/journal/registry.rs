@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::config::Config;
+use crate::paths::Paths;
+
 /// What the classifier prompt sees of an enabled project (design §3).
 ///
 /// Deliberately excludes [`Project::notes`], `keywords`, and `dir`: nothing
@@ -80,6 +83,20 @@ fn enabled_by_default() -> bool {
 /// Largest accepted `PROJECT.md`. The file is human notes and registry
 /// metadata; 64 KiB is far above any legitimate entry.
 const MAX_PROJECT_MD_BYTES: u64 = 64 * 1024;
+
+/// The enabled project summaries the classifier may choose from (design §3).
+///
+/// The journal being disabled means "no projects" and no filesystem access at
+/// all. When it is enabled, a missing or malformed journal root is an error:
+/// design §11 makes discovery failures fatal at startup, and silently
+/// classifying without projects would hide a broken configuration.
+pub fn classifier_projects(cfg: &Config, paths: &Paths) -> Result<Vec<ProjectSummary>> {
+    if !cfg.journal.enabled {
+        return Ok(Vec::new());
+    }
+    let root = paths.journal_root(&cfg.journal)?;
+    Ok(JournalRegistry::discover(&root)?.summaries())
+}
 
 impl JournalRegistry {
     /// Discover every project directly under `root`.
@@ -603,5 +620,75 @@ Anything here is yours; Krantz only reads it.
         let msg = format!("{err:#}");
         assert!(msg.contains("journal root"), "{msg}");
         assert!(msg.contains("gone"), "{msg}");
+    }
+
+    // --- classifier project list (design §3) ---
+
+    const MINIMAL_CONFIG: &str = r#"
+[general]
+timezone = "UTC"
+dry_run = false
+log_level = "warn"
+log_message_bodies = false
+
+[llm]
+base_url = "http://127.0.0.1:9/v1"
+model = "test"
+max_input_chars = 6000
+max_response_bytes = 65536
+temperature = 0.0
+fallback_models = []
+send_body = true
+
+[notify]
+backend = "none"
+
+[limits]
+"#;
+
+    fn config(enabled: bool) -> Config {
+        let mut cfg = Config::parse(MINIMAL_CONFIG).unwrap();
+        cfg.journal.enabled = enabled;
+        cfg
+    }
+
+    #[test]
+    fn classifier_projects_are_empty_when_the_journal_is_disabled() {
+        let tmp = TempDir::new().unwrap();
+        let paths = Paths::under(tmp.path());
+        // The journal root does not exist: a disabled journal must not look.
+        let projects = classifier_projects(&config(false), &paths).unwrap();
+        assert!(projects.is_empty());
+    }
+
+    #[test]
+    fn classifier_projects_are_the_enabled_summaries() {
+        let tmp = TempDir::new().unwrap();
+        let paths = Paths::under(tmp.path());
+        let cfg = config(true);
+        let root = paths.journal_root(&cfg.journal).unwrap();
+        project_dir(&root, "krantz", KRANTZ);
+        project_dir(
+            &root,
+            "off",
+            &KRANTZ
+                .replace("slug = \"krantz\"", "slug = \"off\"")
+                .replace("enabled = true", "enabled = false"),
+        );
+
+        let projects = classifier_projects(&cfg, &paths).unwrap();
+        assert_eq!(projects.len(), 1, "disabled projects are not offered");
+        assert_eq!(projects[0].slug, "krantz");
+        assert_eq!(projects[0].name, "Krantz");
+        assert_eq!(projects[0].description, "Mail triage agent.");
+        assert_eq!(projects[0].aliases, vec!["mail agent".to_owned()]);
+    }
+
+    #[test]
+    fn an_enabled_journal_with_a_missing_root_is_an_error() {
+        let tmp = TempDir::new().unwrap();
+        let paths = Paths::under(tmp.path());
+        let err = classifier_projects(&config(true), &paths).unwrap_err();
+        assert!(format!("{err:#}").contains("journal root"), "{err:#}");
     }
 }
