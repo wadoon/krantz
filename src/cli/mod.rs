@@ -189,6 +189,9 @@ pub struct InitArgs {
     /// Overwrite existing starter files
     #[arg(long)]
     pub force: bool,
+    /// Also create the journal root and a sample PROJECT.md
+    #[arg(long)]
+    pub journal: bool,
 }
 
 /// Validate an item or undo id: non-empty ASCII letters, digits, and `-`.

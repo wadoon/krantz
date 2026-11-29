@@ -20,7 +20,7 @@ fn main() -> Result<()> {
 fn dispatch(cmd: Cmd) -> Result<()> {
     let paths = krantz::paths::Paths::from_env()?;
     match cmd {
-        Cmd::Init(args) => init(&paths, args.force),
+        Cmd::Init(args) => init(&paths, args.force, args.journal),
         Cmd::Run => krantz::daemon::run(paths),
         Cmd::Status => status(&paths),
         Cmd::Pause => pause(&paths),

@@ -73,6 +73,20 @@ impl JournalStore {
     /// with a warning: one bad thread must not make the whole index fail
     /// (design §11).
     pub fn threads(&self, slug: &str) -> Result<Vec<ThreadMeta>> {
+        self.read_threads(slug, false)
+    }
+
+    /// Validate every thread in `<project>/threads` and return the count.
+    ///
+    /// Unlike [`threads`](Self::threads), the first broken thread is an error
+    /// naming its path: `krantz check` must report a bad file instead of
+    /// silently ignoring it (design §11). Read-only.
+    pub fn validate_threads(&self, slug: &str) -> Result<usize> {
+        Ok(self.read_threads(slug, true)?.len())
+    }
+
+    /// Read threads, either strict (for `check`) or skip-and-warn (index).
+    fn read_threads(&self, slug: &str, strict: bool) -> Result<Vec<ThreadMeta>> {
         let project = self.resolve_project(slug)?;
         let dir = project.join(THREADS_DIR);
         let metadata = match fs::symlink_metadata(&dir) {
@@ -100,6 +114,9 @@ impl JournalStore {
                 .file_type()
                 .with_context(|| format!("reading file type of {}", path.display()))?;
             if file_type.is_symlink() {
+                if strict {
+                    bail!("refusing symlinked journal thread {}", path.display());
+                }
                 log::warn!("skipping symlinked journal thread {}", path.display());
                 continue;
             }
@@ -114,6 +131,7 @@ impl JournalStore {
         for path in files {
             let bytes = match read_file(&project, &path) {
                 Ok(bytes) => bytes,
+                Err(err) if strict => return Err(err),
                 Err(err) => {
                     log::warn!("skipping journal thread {}: {err:#}", path.display());
                     continue;
@@ -121,24 +139,31 @@ impl JournalStore {
             };
             let text = match String::from_utf8(bytes) {
                 Ok(text) => text,
+                Err(_) if strict => bail!("{} is not UTF-8", path.display()),
                 Err(_) => {
                     log::warn!("skipping journal thread {}: not UTF-8", path.display());
                     continue;
                 }
             };
-            match super::types::parse_thread(&text, &path) {
-                Ok(meta) => {
-                    if !super::guard::is_safe_thread_id(&meta.id) {
-                        log::warn!(
-                            "skipping journal thread {}: id is not a safe path component",
-                            path.display()
-                        );
-                        continue;
-                    }
-                    threads.push(meta);
+            let meta = match super::types::parse_thread(&text, &path) {
+                Ok(meta) => meta,
+                Err(err) if strict => return Err(err),
+                Err(err) => {
+                    log::warn!("skipping journal thread {}: {err:#}", path.display());
+                    continue;
                 }
-                Err(err) => log::warn!("skipping journal thread {}: {err:#}", path.display()),
+            };
+            if !super::guard::is_safe_thread_id(&meta.id) {
+                if strict {
+                    bail!("{}: thread id is not a safe path component", path.display());
+                }
+                log::warn!(
+                    "skipping journal thread {}: id is not a safe path component",
+                    path.display()
+                );
+                continue;
             }
+            threads.push(meta);
         }
         threads.sort_by(|a, b| b.id.cmp(&a.id));
         Ok(threads)
@@ -923,6 +948,29 @@ mod tests {
     fn a_project_without_a_threads_directory_has_no_threads() {
         let fx = fixture();
         assert!(fx.store.threads("krantz").unwrap().is_empty());
+        assert_eq!(fx.store.validate_threads("krantz").unwrap(), 0);
+    }
+
+    #[test]
+    fn validate_threads_is_strict_and_names_the_broken_file() {
+        let fx = fixture();
+        put(
+            &fx.dir,
+            "threads/2026-11-28-imap-timeouts.md",
+            thread("2026-11-28-imap-timeouts", "active", "2026-11-28", None),
+        );
+        assert_eq!(fx.store.validate_threads("krantz").unwrap(), 1);
+
+        let broken = fx.dir.join("threads/broken.md");
+        put(&fx.dir, "threads/broken.md", "not a thread");
+        let err = fx.store.validate_threads("krantz").unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(&broken.display().to_string()),
+            "the strict walk must name the broken file: {message}"
+        );
+        // The lenient index path still skips it.
+        assert_eq!(fx.store.threads("krantz").unwrap().len(), 1);
     }
 
     #[test]

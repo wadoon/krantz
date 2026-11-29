@@ -1,7 +1,7 @@
 //! `krantz check`: verify configuration and connectivity (spec §17).
 //!
 //! The checks run in a fixed order and the first failure stops the run with
-//! a non-zero exit: config, categories, state-directory writability,
+//! a non-zero exit: config, categories, journal, state-directory writability,
 //! notification backend, IMAP accounts, S/MIME tools/identity, CalDAV
 //! calendars, LLM endpoint.
 //! Each step prints one `ok: …` or `fail: …` line.
@@ -23,6 +23,7 @@ use crate::categories::CategorySet;
 use crate::config::{Config, NotifyBackend};
 use crate::folders;
 use crate::imapx::{ImapSession, MailSource};
+use crate::journal::{JournalRegistry, JournalStore, ProjectSummary};
 use crate::llm::{Classifier, LlmClient};
 use crate::model::Extracted;
 use crate::paths::Paths;
@@ -33,6 +34,7 @@ use crate::smime;
 trait Probes {
     fn config(&mut self) -> Result<String>;
     fn categories(&mut self) -> Result<String>;
+    fn journal(&mut self) -> Result<String>;
     fn state_dir(&mut self) -> Result<String>;
     fn notifications(&mut self) -> Result<String>;
     fn accounts(&mut self) -> Result<String>;
@@ -52,6 +54,7 @@ pub fn check(paths: &Paths) -> Result<()> {
 fn run_checks(probes: &mut dyn Probes, out: &mut dyn Write) -> Result<()> {
     check_step(out, "config", probes.config())?;
     check_step(out, "categories", probes.categories())?;
+    check_step(out, "journal", probes.journal())?;
     check_step(out, "state directory", probes.state_dir())?;
     check_step(out, "notifications", probes.notifications())?;
     check_step(out, "accounts", probes.accounts())?;
@@ -74,9 +77,9 @@ fn check_step(out: &mut dyn Write, label: &str, result: Result<String>) -> Resul
     Ok(())
 }
 
-/// The real probes: config and category files, the state directory, the
-/// notification program, and one connection per account/calendar plus one
-/// LLM request.
+/// The real probes: config and category files, the journal registry and
+/// threads, the state directory, the notification program, and one
+/// connection per account/calendar plus one LLM request.
 struct RealProbes<'a> {
     paths: &'a Paths,
     cfg: Option<Config>,
@@ -132,6 +135,34 @@ impl Probes for RealProbes<'_> {
         );
         self.cats = Some(cats);
         Ok(detail)
+    }
+
+    /// Discover every project and validate each thread file. A disabled
+    /// journal is an empty, filesystem-free success; when it is enabled a
+    /// discovery or thread failure names the offending path. Nothing is
+    /// written.
+    fn journal(&mut self) -> Result<String> {
+        let cfg = self.cfg()?;
+        if !cfg.journal.enabled {
+            return Ok(String::new());
+        }
+        let root = self
+            .paths
+            .journal_root(&cfg.journal)
+            .context("resolving journal.root")?;
+        let registry = JournalRegistry::discover(&root)
+            .with_context(|| format!("discovering journal projects under {}", root.display()))?;
+        let store = JournalStore::new(root);
+        let mut threads = 0;
+        for project in registry.projects.values() {
+            threads += store
+                .validate_threads(&project.slug)
+                .with_context(|| format!("validating journal project {:?}", project.slug))?;
+        }
+        Ok(format!(
+            "{} project(s), {threads} thread(s)",
+            registry.projects.len()
+        ))
     }
 
     /// Create, read back, and remove a `0600` probe file in the state
@@ -329,12 +360,15 @@ impl Probes for RealProbes<'_> {
     }
 
     /// One minimal classification request: authentication, negotiation, and
-    /// validation all run exactly as they would for real mail.
+    /// validation all run exactly as they would for real mail. When the
+    /// journal is enabled the prompt and schema carry the same project
+    /// summaries as production, so this cannot green-light a broken registry.
     fn llm(&mut self) -> Result<String> {
         let model = self.cfg()?.llm.model.clone();
         let cfg = self.cfg()?;
         let cats = self.cats()?;
-        let mut client = LlmClient::new(cfg.llm.clone(), cats.clone(), Vec::new())
+        let projects = llm_projects(cfg, self.paths)?;
+        let mut client = LlmClient::new(cfg.llm.clone(), cats.clone(), projects)
             .context("building the LLM client")?;
         let classification = client
             .classify(&check_message())
@@ -344,6 +378,16 @@ impl Probes for RealProbes<'_> {
             classification.category, classification.confidence
         ))
     }
+}
+
+/// The enabled project summaries the production classifier prompt carries.
+///
+/// A disabled journal is the empty list; an enabled one discovers the
+/// registry exactly as `classify` and the daemon do, so a broken `PROJECT.md`
+/// fails the LLM check before any request is sent.
+fn llm_projects(cfg: &Config, paths: &Paths) -> Result<Vec<ProjectSummary>> {
+    crate::journal::classifier_projects(cfg, paths)
+        .context("discovering journal projects for the LLM prompt")
 }
 
 /// The synthetic message used for the LLM reachability check. It never
@@ -428,6 +472,7 @@ fn resolve_password(plain: Option<&str>, cmd: &[String]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     /// A probe set that records the call order and can fail at one step.
     #[derive(Default)]
@@ -452,6 +497,9 @@ mod tests {
         }
         fn categories(&mut self) -> Result<String> {
             self.enter("categories")
+        }
+        fn journal(&mut self) -> Result<String> {
+            self.enter("journal")
         }
         fn state_dir(&mut self) -> Result<String> {
             self.enter("state directory")
@@ -481,9 +529,10 @@ mod tests {
             .collect()
     }
 
-    const ORDER: [&str; 8] = [
+    const ORDER: [&str; 9] = [
         "config",
         "categories",
+        "journal",
         "state directory",
         "notifications",
         "accounts",
@@ -520,6 +569,7 @@ mod tests {
             [
                 "config",
                 "categories",
+                "journal",
                 "state directory",
                 "notifications",
                 "accounts"
@@ -528,9 +578,19 @@ mod tests {
         );
         assert!(err.to_string().contains("accounts"), "{err}");
         let lines = lines(&out);
-        assert_eq!(lines.len(), 5);
-        assert!(lines[4].starts_with("fail: accounts:"), "{}", lines[4]);
-        assert!(lines[4].contains("simulated failure"));
+        assert_eq!(lines.len(), 6);
+        assert!(lines[5].starts_with("fail: accounts:"), "{}", lines[5]);
+        assert!(lines[5].contains("simulated failure"));
+    }
+
+    #[test]
+    fn check_runs_journal_right_after_categories() {
+        let mut probes = FakeProbes::default();
+        let mut out = Vec::new();
+        run_checks(&mut probes, &mut out).unwrap();
+
+        assert_eq!(probes.calls[1], "categories");
+        assert_eq!(probes.calls[2], "journal");
     }
 
     #[test]
@@ -581,6 +641,214 @@ mod tests {
         probes.cfg = Some(Config::parse(WITH_ACCOUNT).unwrap());
 
         assert_eq!(probes.smime().unwrap(), "");
+    }
+
+    const JOURNAL_PROJECT: &str = r#"+++
+slug = "krantz"
+name = "Krantz"
+description = "Mail triage agent."
+aliases = ["mail agent"]
++++
+# Krantz
+Anything here is yours; Krantz only reads it.
+"#;
+
+    const JOURNAL_DISABLED_PROJECT: &str = r#"+++
+slug = "side"
+name = "Side project"
+description = "Disabled sample."
+enabled = false
++++
+# Side project
+"#;
+
+    const JOURNAL_THREAD: &str = r#"+++
+id = "2026-11-28-imap-timeouts"
+title = "IMAP timeout hardening"
+status = "active"
+created = "2026-11-28"
+last_touched = "2026-11-28"
++++
+# IMAP timeout hardening
+
+## Summary
+
+The IMAP client times out when the server stalls.
+
+## Log
+
+- 2026-11-28: opened.
+
+## Links
+
+- none
+"#;
+
+    const JOURNAL_ENABLED: &str = r#"
+[general]
+timezone = "UTC"
+dry_run = false
+log_level = "info"
+log_message_bodies = false
+
+[llm]
+base_url = "http://127.0.0.1:9/v1"
+model = "test"
+max_input_chars = 1000
+max_response_bytes = 1000
+temperature = 0.0
+fallback_models = []
+send_body = false
+
+[notify]
+backend = "none"
+
+[journal]
+enabled = true
+
+[limits]
+"#;
+
+    /// Write `<root>/<slug>/PROJECT.md` and return the project directory.
+    fn journal_project(root: &Path, slug: &str, text: &str) -> PathBuf {
+        let dir = root.join(slug);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("PROJECT.md"), text).unwrap();
+        dir
+    }
+
+    /// Write `<project>/threads/<id>.md`.
+    fn journal_thread(project: &Path, id: &str, text: &str) {
+        let dir = project.join("threads");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{id}.md")), text).unwrap();
+    }
+
+    /// The default journal root for a sandbox layout.
+    fn journal_root(paths: &Paths) -> PathBuf {
+        paths
+            .journal_root(&crate::config::JournalConfig::default())
+            .unwrap()
+    }
+
+    /// Every path below `root`, sorted, for proving a probe wrote nothing.
+    fn tree(root: &Path) -> Vec<PathBuf> {
+        fn walk(dir: &Path, paths: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                paths.push(path.clone());
+                if path.is_dir() {
+                    walk(&path, paths);
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        walk(root, &mut paths);
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn journal_probe_reports_projects_and_threads_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let root = journal_root(&paths);
+        let project = journal_project(&root, "krantz", JOURNAL_PROJECT);
+        journal_thread(&project, "2026-11-28-imap-timeouts", JOURNAL_THREAD);
+        let before = tree(&root);
+
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(Config::parse(JOURNAL_ENABLED).unwrap());
+
+        let detail = probes.journal().unwrap();
+        assert!(detail.contains("1 project"), "{detail}");
+        assert!(detail.contains("1 thread"), "{detail}");
+        assert_eq!(tree(&root), before, "the journal probe must not write");
+    }
+
+    #[test]
+    fn journal_probe_reports_a_broken_project_with_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let root = journal_root(&paths);
+        let project = journal_project(
+            &root,
+            "krantz",
+            "+++\nslug = \"krantz\"\nname = \"Krantz\"\ndescription = \"x\"\n",
+        );
+        let broken = project.join("PROJECT.md");
+
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(Config::parse(JOURNAL_ENABLED).unwrap());
+
+        let err = probes.journal().unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(&broken.display().to_string()),
+            "the error must name the broken project file: {message}"
+        );
+    }
+
+    #[test]
+    fn journal_probe_reports_a_broken_thread_with_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let root = journal_root(&paths);
+        let project = journal_project(&root, "krantz", JOURNAL_PROJECT);
+        journal_thread(
+            &project,
+            "2026-11-28-imap-timeouts",
+            "This is not a thread.\n",
+        );
+        let broken = project.join("threads/2026-11-28-imap-timeouts.md");
+
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(Config::parse(JOURNAL_ENABLED).unwrap());
+
+        let err = probes.journal().unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(&broken.display().to_string()),
+            "the error must name the broken thread file: {message}"
+        );
+    }
+
+    #[test]
+    fn journal_probe_is_empty_when_the_journal_is_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(Config::parse(NOTIFY_NONE).unwrap());
+
+        assert_eq!(probes.journal().unwrap(), "");
+        assert!(
+            !journal_root(&paths).exists(),
+            "a disabled journal must not touch the filesystem"
+        );
+    }
+
+    #[test]
+    fn llm_projects_carry_the_enabled_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let root = journal_root(&paths);
+        journal_project(&root, "krantz", JOURNAL_PROJECT);
+        journal_project(&root, "side", JOURNAL_DISABLED_PROJECT);
+
+        let cfg = Config::parse(JOURNAL_ENABLED).unwrap();
+        let projects = llm_projects(&cfg, &paths).unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].slug, "krantz");
+        assert_eq!(projects[0].name, "Krantz");
+
+        let disabled = Config::parse(NOTIFY_NONE).unwrap();
+        assert!(
+            llm_projects(&disabled, &paths).unwrap().is_empty(),
+            "a disabled journal must produce the empty prompt"
+        );
     }
 
     /// A fake `certutil` that answers `-H`, lists one personal certificate,

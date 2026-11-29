@@ -4,7 +4,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-use crate::paths::{Paths, write_atomic};
+use crate::config::JournalConfig;
+use crate::paths::{Paths, create_dir_all_0700, write_atomic};
 
 /// Starter config: the spec's example, with comments.
 const STARTER_CONFIG: &str = r#"# Krantz configuration — starter file written by `krantz init`.
@@ -101,10 +102,56 @@ params = { urgency = "normal" }
 
 /// Write the layout directories and the starter files. Existing files are
 /// refused without `force`.
-pub fn init(paths: &Paths, force: bool) -> Result<()> {
+///
+/// With `journal`, also create the default journal root and one sample
+/// project containing only `PROJECT.md`: `SUMMARY.md` and threads are written
+/// by the journal engine, never by `init`.
+pub fn init(paths: &Paths, force: bool, journal: bool) -> Result<()> {
     paths.ensure()?;
     write_starter(&paths.config_file, STARTER_CONFIG, force)?;
     write_starter(&paths.categories_file, STARTER_CATEGORIES, force)?;
+    if journal {
+        write_journal_sample(paths, force)?;
+    }
+    Ok(())
+}
+
+/// The sample project slug; also the directory name under the journal root.
+const STARTER_PROJECT_SLUG: &str = "journal";
+
+/// A sample `PROJECT.md`: registry front matter plus human-owned notes.
+const STARTER_PROJECT: &str = r#"+++
+slug = "journal"
+name = "Example project"
+description = "A sample project journal."
+aliases = ["example"]
+keywords = []
+enabled = true
++++
+# Example project
+
+Anything here is yours. Krantz reads this page for context but never sends
+it to the model and never rewrites it.
+"#;
+
+/// Create `<journal root>/<slug>/PROJECT.md`, refusing an existing file
+/// without `force`.
+fn write_journal_sample(paths: &Paths, force: bool) -> Result<()> {
+    let root = paths
+        .journal_root(&JournalConfig::default())
+        .context("resolving the default journal root")?;
+    let project = root.join(STARTER_PROJECT_SLUG);
+    let project_md = project.join("PROJECT.md");
+    if project_md.exists() && !force {
+        bail!(
+            "refusing to overwrite existing {} (use --force to replace it)",
+            project_md.display()
+        );
+    }
+    create_dir_all_0700(&project).with_context(|| format!("creating {}", project.display()))?;
+    write_atomic(&project_md, STARTER_PROJECT)
+        .with_context(|| format!("writing {}", project_md.display()))?;
+    println!("wrote {}", project_md.display());
     Ok(())
 }
 
@@ -118,4 +165,82 @@ fn write_starter(path: &Path, contents: &str, force: bool) -> Result<()> {
     write_atomic(path, contents).with_context(|| format!("writing {}", path.display()))?;
     println!("wrote {}", path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::JournalConfig;
+    use crate::journal::JournalRegistry;
+
+    fn journal_root(paths: &Paths) -> std::path::PathBuf {
+        paths.journal_root(&JournalConfig::default()).unwrap()
+    }
+
+    #[test]
+    fn init_without_journal_leaves_the_journal_root_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+
+        init(&paths, false, false).unwrap();
+
+        assert!(
+            !journal_root(&paths).exists(),
+            "init must not create a journal root without --journal"
+        );
+    }
+
+    #[test]
+    fn init_with_journal_writes_only_project_md() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+
+        init(&paths, false, true).unwrap();
+
+        let root = journal_root(&paths);
+        let project = root.join("journal");
+        let project_md = project.join("PROJECT.md");
+        assert!(project_md.is_file());
+        assert!(!project.join("SUMMARY.md").exists());
+        assert!(!project.join("INDEX.md").exists());
+        assert!(!project.join("threads").exists());
+        assert!(!project.join("history").exists());
+
+        // The sample is a real, discoverable project.
+        let registry = JournalRegistry::discover(&root).unwrap();
+        let sample = registry.get("journal").expect("sample project");
+        assert_eq!(sample.name, "Example project");
+        assert!(!sample.description.is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&project_md).unwrap().permissions().mode();
+            assert_eq!(file_mode & 0o777, 0o600, "PROJECT.md must be 0600");
+            let dir_mode = std::fs::metadata(&project).unwrap().permissions().mode();
+            assert_eq!(dir_mode & 0o777, 0o700, "the project dir must be 0700");
+        }
+    }
+
+    #[test]
+    fn init_journal_refuses_to_overwrite_a_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let project = journal_root(&paths).join("journal");
+        std::fs::create_dir_all(&project).unwrap();
+        let project_md = project.join("PROJECT.md");
+        std::fs::write(&project_md, "hand-written notes\n").unwrap();
+
+        let err = init(&paths, false, true).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(&project_md.display().to_string()),
+            "the error must name the existing project file: {message}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&project_md).unwrap(),
+            "hand-written notes\n",
+            "the sample must not overwrite human notes"
+        );
+    }
 }
