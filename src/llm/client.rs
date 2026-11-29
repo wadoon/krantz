@@ -178,21 +178,30 @@ impl fmt::Display for RequestError {
     }
 }
 
-/// What one HTTP round trip produced; [`LlmClient::request`] drives the
+/// What one HTTP round trip produced; [`LlmClient::request_json`] drives the
 /// retry state machine over these.
 enum RoundTrip {
-    /// 2xx with a valid classification (boxed: the enum is carried through
-    /// the retry loop, and `Classification` is large).
-    Done(Box<Classification>),
+    /// 2xx with a JSON object parsed from the completion content.
+    Done(serde_json::Value),
     /// 2xx with unusable output; the message is model-facing (it goes into
-    /// the repair prompt).
+    /// the repair prompt for classification).
     InvalidOutput(String),
     /// 400 whose body mentions `response_format`: step the caps down.
     FormatRejected,
     /// 429, 5xx, or a transport failure (timeout, connect, ...): retryable.
     Retryable,
-    /// Anything else that will not heal within this classify call.
+    /// Anything else that will not heal within this logical call.
     Fatal(String),
+}
+
+/// Which `response_format` contract a logical call asks for.
+#[derive(Clone, Copy)]
+enum PromptKind {
+    /// The classifier: the strict classification schema at the top cap.
+    Classification,
+    /// A generic JSON object (the journal editor): strictness comes from the
+    /// caller's serde type, not from a named schema.
+    Generic,
 }
 
 impl LlmClient {
@@ -310,7 +319,46 @@ impl LlmClient {
         version
     }
 
-    /// One logical call to `model` with the given prompt.
+    /// A copy of `cfg` with its model replaced by `model`, unless `model` is
+    /// empty.
+    ///
+    /// The journal editor uses this with `[journal] model`: an empty override
+    /// keeps `[llm] model`. Everything else (endpoint, key, timeouts, caps,
+    /// fallbacks) is shared with the classifier.
+    pub fn with_model(
+        mut cfg: LlmConfig,
+        cats: CategorySet,
+        projects: Vec<ProjectSummary>,
+        model: &str,
+    ) -> Result<Self> {
+        if !model.trim().is_empty() {
+            cfg.model = model.to_owned();
+        }
+        Self::new(cfg, cats, projects)
+    }
+
+    /// One generic strict-JSON completion with a custom system/user prompt.
+    ///
+    /// This is the journal editor's call (design §4): it reuses the same
+    /// endpoint negotiation, response size cap, timeouts, retries, circuit
+    /// breaker, and API-key handling as [`Classifier::classify`], but it does
+    /// not validate against the classification contract and never touches the
+    /// classification cache. A malformed completion is returned as an error;
+    /// the caller decides whether to re-ask.
+    pub fn complete_json(
+        &mut self,
+        system: &str,
+        user: &str,
+        max_tokens: u32,
+    ) -> Result<serde_json::Value> {
+        let model = self.cfg.model.clone();
+        match self.request_json(&model, system, user, max_tokens, PromptKind::Generic) {
+            Ok(value) => Ok(value),
+            Err(err) => bail!("{err}"),
+        }
+    }
+
+    /// One logical classification call to `model` with the given prompt.
     ///
     /// Transport-level failures (429, 5xx, timeout, connect error) are
     /// retried twice with [`RETRY_BACKOFF`] sleeps (spec §8). A 400 whose
@@ -323,16 +371,36 @@ impl LlmClient {
         system: &str,
         user: &str,
     ) -> Result<Classification, RequestError> {
+        let value = self.request_json(
+            model,
+            system,
+            user,
+            MAX_OUTPUT_TOKENS,
+            PromptKind::Classification,
+        )?;
+        self.parse_classification(value)
+            .map_err(RequestError::InvalidOutput)
+    }
+
+    /// The shared request/retry/negotiation state machine.
+    fn request_json(
+        &mut self,
+        model: &str,
+        system: &str,
+        user: &str,
+        max_tokens: u32,
+        kind: PromptKind,
+    ) -> Result<serde_json::Value, RequestError> {
         let now = Instant::now();
         if !self.circuit.allows(now) {
             return Err(RequestError::Unavailable(CIRCUIT_UNAVAILABLE.to_string()));
         }
         let mut retries = 0;
         loop {
-            match self.round_trip(model, system, user) {
-                RoundTrip::Done(cls) => {
+            match self.round_trip(model, system, user, max_tokens, kind) {
+                RoundTrip::Done(value) => {
                     self.circuit.record_success();
-                    return Ok(*cls);
+                    return Ok(value);
                 }
                 RoundTrip::InvalidOutput(msg) => {
                     self.circuit.record_success();
@@ -387,8 +455,15 @@ impl LlmClient {
     }
 
     /// One HTTP round trip.
-    fn round_trip(&self, model: &str, system: &str, user: &str) -> RoundTrip {
-        let bytes = match serde_json::to_vec(&self.payload(model, system, user)) {
+    fn round_trip(
+        &self,
+        model: &str,
+        system: &str,
+        user: &str,
+        max_tokens: u32,
+        kind: PromptKind,
+    ) -> RoundTrip {
+        let bytes = match serde_json::to_vec(&self.payload(model, system, user, max_tokens, kind)) {
             Ok(bytes) => bytes,
             Err(e) => return RoundTrip::Fatal(format!("serializing request: {e}")),
         };
@@ -414,8 +489,8 @@ impl LlmClient {
                 Ok(body) => body,
                 Err(msg) => return RoundTrip::Fatal(msg),
             };
-            match self.parse_completion(&body) {
-                Ok(cls) => RoundTrip::Done(Box::new(cls)),
+            match self.parse_content(&body) {
+                Ok(value) => RoundTrip::Done(value),
                 Err(msg) => RoundTrip::InvalidOutput(msg),
             }
         } else if status.as_u16() == 400 {
@@ -438,7 +513,14 @@ impl LlmClient {
 
     /// The request JSON (spec §8): model, messages, temperature, bounded
     /// `max_tokens`, and `response_format` per the negotiated caps.
-    fn payload(&self, model: &str, system: &str, user: &str) -> serde_json::Value {
+    fn payload(
+        &self,
+        model: &str,
+        system: &str,
+        user: &str,
+        max_tokens: u32,
+        kind: PromptKind,
+    ) -> serde_json::Value {
         let mut payload = json!({
             "model": model,
             "messages": [
@@ -446,17 +528,17 @@ impl LlmClient {
                 { "role": "user", "content": user },
             ],
             "temperature": self.cfg.temperature,
-            "max_tokens": MAX_OUTPUT_TOKENS,
+            "max_tokens": max_tokens,
         });
-        if let Some(f) = response_format_json(self.format.clone(), !self.projects.is_empty()) {
+        if let Some(f) = response_format_for(kind, &self.format, !self.projects.is_empty()) {
             payload["response_format"] = f;
         }
         payload
     }
 
-    /// Parse a 2xx chat-completions body into a validated
-    /// [`Classification`]; every failure here is model-side and repairable.
-    fn parse_completion(&self, body: &[u8]) -> Result<Classification, String> {
+    /// Parse a 2xx chat-completions body into the JSON object the model
+    /// emitted; every failure here is model-side and repairable.
+    fn parse_content(&self, body: &[u8]) -> Result<serde_json::Value, String> {
         let envelope: serde_json::Value =
             serde_json::from_slice(body).map_err(|e| format!("response is not valid JSON: {e}"))?;
         let content = envelope
@@ -467,8 +549,13 @@ impl LlmClient {
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| "response has no choices[0].message.content string".to_string())?;
         let output = strip_code_fences(content);
-        let mut cls: Classification = serde_json::from_str(&output)
-            .map_err(|e| format!("model output is not a valid classification JSON: {e}"))?;
+        serde_json::from_str(&output).map_err(|e| format!("model output is not valid JSON: {e}"))
+    }
+
+    /// Turn a parsed JSON object into a validated [`Classification`].
+    fn parse_classification(&self, value: serde_json::Value) -> Result<Classification, String> {
+        let mut cls: Classification = serde_json::from_value(value)
+            .map_err(|e| format!("model output does not match the classification schema: {e}"))?;
         validate(&cls, &self.cats).map_err(|e| format!("model output failed validation: {e}"))?;
         normalize_project(&mut cls, &self.projects);
         Ok(cls)
@@ -572,7 +659,29 @@ fn step_down(f: &ResponseFormat) -> Option<ResponseFormat> {
     }
 }
 
-/// The `response_format` object per caps; `None` at the prompt-only level.
+/// The `response_format` object for a logical call at the current cap.
+///
+/// The journal editor has no fixed schema, so its generic contract asks for a
+/// JSON object at both structured levels and nothing at the prompt-only floor.
+/// Negotiation still steps down through [`step_down`].
+fn response_format_for(
+    kind: PromptKind,
+    format: &ResponseFormat,
+    has_projects: bool,
+) -> Option<serde_json::Value> {
+    match kind {
+        PromptKind::Classification => response_format_json(format.clone(), has_projects),
+        PromptKind::Generic => match format {
+            ResponseFormat::JsonSchema | ResponseFormat::JsonObject => {
+                Some(json!({ "type": "json_object" }))
+            }
+            ResponseFormat::Plain => None,
+        },
+    }
+}
+
+/// The classification `response_format` object per caps; `None` at the
+/// prompt-only level.
 ///
 /// `has_projects` adds the two optional project properties so a strict
 /// `json_schema` endpoint does not force the model to drop the label. With no

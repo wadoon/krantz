@@ -593,3 +593,173 @@ async fn project_confidence_out_of_range_triggers_one_repair_then_fails() {
     let reqs = received(&server).await;
     assert_eq!(reqs.len(), 2, "validation failures take the repair path");
 }
+
+// --- generic JSON completion (journal editor, design §4) ---
+
+#[tokio::test]
+async fn complete_json_returns_parsed_json_and_honours_max_tokens() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(completion(r#"{"thread":"new","ok":true}"#))
+        .mount(&server)
+        .await;
+
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), vec![]).unwrap();
+    let value = client
+        .complete_json("journal system", "journal user", 4096)
+        .unwrap();
+    assert_eq!(value["thread"], "new");
+    assert_eq!(value["ok"], true);
+
+    let reqs = received(&server).await;
+    assert_eq!(reqs.len(), 1);
+    let body = reqs[0].body_json::<serde_json::Value>().unwrap();
+    assert_eq!(body["model"], "test-model");
+    assert_eq!(body["max_tokens"], 4096);
+    assert_eq!(body["messages"][0]["content"], "journal system");
+    assert_eq!(body["messages"][1]["content"], "journal user");
+    // The generic contract asks for a JSON object; no classification schema.
+    assert_eq!(body["response_format"]["type"], "json_object");
+}
+
+#[tokio::test]
+async fn complete_json_retries_429_then_succeeds() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+            "error": { "message": "rate limited" }
+        })))
+        .up_to_n_times(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(completion(r#"{"thread":"new"}"#))
+        .mount(&server)
+        .await;
+
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), vec![]).unwrap();
+    let value = client.complete_json("s", "u", 1024).unwrap();
+    assert_eq!(value["thread"], "new");
+
+    let reqs = received(&server).await;
+    assert_eq!(reqs.len(), 3, "429, 429, then 200");
+}
+
+#[tokio::test]
+async fn complete_json_steps_the_format_down() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": { "message": "Unsupported response_format: json_object" }
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(completion(r#"{"thread":"new"}"#))
+        .mount(&server)
+        .await;
+
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), vec![]).unwrap();
+    client.complete_json("s", "u", 1024).unwrap();
+    assert_eq!(client.response_format(), ResponseFormat::JsonObject);
+
+    let reqs = received(&server).await;
+    assert_eq!(reqs.len(), 2);
+    let b1 = reqs[1].body_json::<serde_json::Value>().unwrap();
+    assert_eq!(b1["response_format"]["type"], "json_object");
+}
+
+#[tokio::test]
+async fn complete_json_malformed_output_is_an_error_without_a_repair() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(completion("not JSON at all"))
+        .mount(&server)
+        .await;
+
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), vec![]).unwrap();
+    let err = client.complete_json("s", "u", 1024).unwrap_err();
+    assert!(err.to_string().contains("invalid model output"), "{err}");
+
+    let reqs = received(&server).await;
+    assert_eq!(reqs.len(), 1, "generic completion does not repair");
+}
+
+#[tokio::test]
+async fn complete_json_keeps_the_response_size_cap() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(completion(r#"{"thread":"new"}"#))
+        .mount(&server)
+        .await;
+
+    let mut cfg = cfg(&server.uri());
+    cfg.max_response_bytes = 16;
+    let mut client = LlmClient::new(cfg, cats(), vec![]).unwrap();
+    let err = client.complete_json("s", "u", 1024).unwrap_err();
+    assert!(err.to_string().contains("max_response_bytes"), "{err}");
+
+    let reqs = received(&server).await;
+    assert_eq!(reqs.len(), 1);
+}
+
+#[tokio::test]
+async fn complete_json_does_not_use_the_classification_cache() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(completion(r#"{"thread":"new"}"#))
+        .mount(&server)
+        .await;
+
+    let mut client = LlmClient::new(cfg(&server.uri()), cats(), vec![]).unwrap();
+    client.complete_json("s", "same user", 1024).unwrap();
+    client.complete_json("s", "same user", 1024).unwrap();
+
+    let reqs = received(&server).await;
+    assert_eq!(reqs.len(), 2, "generic completions are never cached");
+    assert!(!client.cache_changed());
+}
+
+#[tokio::test]
+async fn with_model_overrides_the_configured_model() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(completion(r#"{"thread":"new"}"#))
+        .mount(&server)
+        .await;
+
+    let mut client =
+        LlmClient::with_model(cfg(&server.uri()), cats(), vec![], "journal-model").unwrap();
+    client.complete_json("s", "u", 1024).unwrap();
+
+    let reqs = received(&server).await;
+    let body = reqs[0].body_json::<serde_json::Value>().unwrap();
+    assert_eq!(body["model"], "journal-model");
+}
+
+#[tokio::test]
+async fn with_model_empty_override_keeps_the_llm_model() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(completion(r#"{"thread":"new"}"#))
+        .mount(&server)
+        .await;
+
+    let mut client = LlmClient::with_model(cfg(&server.uri()), cats(), vec![], "").unwrap();
+    client.complete_json("s", "u", 1024).unwrap();
+
+    let reqs = received(&server).await;
+    let body = reqs[0].body_json::<serde_json::Value>().unwrap();
+    assert_eq!(body["model"], "test-model");
+}
