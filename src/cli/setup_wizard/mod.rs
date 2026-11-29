@@ -2,8 +2,15 @@
 
 mod draft;
 mod prompt;
+mod secrets;
 
 pub use prompt::{Prompter, TerminalPrompter};
+// Consumed by the IMAP, calendar, and LLM steps in the later tasks; until then
+// the wizard flow does not reference these items.
+#[allow(unused_imports)]
+pub use secrets::{
+    SecretBackend, SecretChoice, ask_backend, resolve_choice, store_with_terminal, verify_choice,
+};
 
 use std::io::IsTerminal;
 
