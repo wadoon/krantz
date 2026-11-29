@@ -64,44 +64,98 @@ fn add_account(
         smime: None,
     };
 
-    let detail = connect(p, probes, &acct, &password)?;
+    let detail = connect(p, probes, &mut acct, &password)?;
     println!("ok: IMAP connection: {detail}");
 
     // A second connection: the wizard needs the LIST result to offer the
     // folders, and `probe_imap` intentionally returns only a summary.
-    let folders = probes
-        .imap_folders(&acct, &password)
+    let folders = list_folders(p, probes, &mut acct, &password)
         .with_context(|| format!("listing folders for account {name:?}"))?;
 
     acct.watch = ask_watch(p, &folders)?;
     acct.trash_folder = ask_trash(p, &folders)?;
 
     draft.accounts.insert(name.clone(), acct);
-    warn_missing_destinations(p, draft, &name, &folders)?;
+    if let Err(err) = warn_missing_destinations(p, draft, &name, &folders) {
+        // A declined confirmation aborts the account; do not leave a partial
+        // entry behind for a later step or a final write.
+        draft.accounts.remove(&name);
+        return Err(err);
+    }
 
     println!("added account {name:?}");
     Ok(())
 }
 
-/// Probe the connection, offering an unchanged retry on failure. The last
-/// error is returned when the user declines, so its `{:#}` chain survives.
+/// What to do after a failed probe.
+enum FailureChoice {
+    Retry,
+    Edit,
+    Abort,
+}
+
+/// Report a failed connection/LIST attempt and ask how to proceed. Abort
+/// keeps the current error, so its `{:#}` chain survives to the caller.
+fn failure_choice(p: &mut dyn Prompter, what: &str, err: &anyhow::Error) -> Result<FailureChoice> {
+    println!("fail: {what}: {err:#}");
+    let options = vec![
+        "Retry".to_string(),
+        "Edit connection settings".to_string(),
+        "Abort".to_string(),
+    ];
+    Ok(match p.select("What now?", &options)? {
+        0 => FailureChoice::Retry,
+        1 => FailureChoice::Edit,
+        _ => FailureChoice::Abort,
+    })
+}
+
+/// Probe the connection. Retry reuses the same settings; Edit re-prompts the
+/// connection fields (the stored secret is kept) and tries again.
 fn connect(
     p: &mut dyn Prompter,
     probes: &mut dyn WizardProbes,
-    acct: &AccountConfig,
+    acct: &mut AccountConfig,
     password: &str,
 ) -> Result<String> {
     loop {
         match probes.probe_imap(acct, password) {
             Ok(detail) => return Ok(detail),
-            Err(err) => {
-                println!("fail: IMAP connection: {err:#}");
-                if !p.confirm("Retry the connection?", true)? {
-                    return Err(err);
-                }
-            }
+            Err(err) => match failure_choice(p, "IMAP connection", &err)? {
+                FailureChoice::Retry => continue,
+                FailureChoice::Edit => edit_connection(p, acct)?,
+                FailureChoice::Abort => return Err(err),
+            },
         }
     }
+}
+
+/// List the folders, with the same retry/edit/abort choice as the probe.
+fn list_folders(
+    p: &mut dyn Prompter,
+    probes: &mut dyn WizardProbes,
+    acct: &mut AccountConfig,
+    password: &str,
+) -> Result<Vec<String>> {
+    loop {
+        match probes.imap_folders(acct, password) {
+            Ok(folders) => return Ok(folders),
+            Err(err) => match failure_choice(p, "IMAP folder listing", &err)? {
+                FailureChoice::Retry => continue,
+                FailureChoice::Edit => edit_connection(p, acct)?,
+                FailureChoice::Abort => return Err(err),
+            },
+        }
+    }
+}
+
+/// Re-prompt the four connection fields; the secret command is unchanged.
+fn edit_connection(p: &mut dyn Prompter, acct: &mut AccountConfig) -> Result<()> {
+    acct.host = p.ask("IMAP host", None)?;
+    acct.port = ask_port(p)?;
+    acct.tls = ask_tls(p)?;
+    acct.username = p.ask("IMAP username", None)?;
+    Ok(())
 }
 
 /// An account name: non-empty, `[A-Za-z0-9_-]+`, and unused in the draft.
@@ -127,13 +181,14 @@ fn is_valid_account_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// A decimal port; invalid answers re-ask with the accepted range.
+/// A decimal port in `1..=65535`; invalid answers re-ask with the range.
 fn ask_port(p: &mut dyn Prompter) -> Result<u16> {
     loop {
         let answer = p.ask("IMAP port", Some("993"))?;
         match answer.parse::<u16>() {
+            Ok(0) => println!("The IMAP port must be between 1 and 65535: {answer:?}"),
             Ok(port) => return Ok(port),
-            Err(_) => println!("The IMAP port must be a number between 0 and 65535: {answer:?}"),
+            Err(_) => println!("The IMAP port must be between 1 and 65535: {answer:?}"),
         }
     }
 }
@@ -147,33 +202,44 @@ fn ask_tls(p: &mut dyn Prompter) -> Result<TlsMode> {
     }
 }
 
-/// One comma-separated answer; at least one name, and every name must be in
-/// the `LIST` result. A missing name re-asks with the missing list.
+/// One comma-separated answer; at least one name, every name must be in the
+/// `LIST` result, and duplicates are collapsed. A missing name re-asks with
+/// the missing list. Accepted names are stored with their `LIST` spelling so
+/// `krantz check` (which compares exactly) agrees with the wizard.
 fn ask_watch(p: &mut dyn Prompter, folders: &[String]) -> Result<Vec<String>> {
     loop {
+        println!("Available IMAP folders: {}", folders.join(", "));
         let answer = p.ask("Watch folders (comma-separated)", Some("INBOX"))?;
-        let watch: Vec<String> = answer
+        let names: Vec<&str> = answer
             .split(',')
             .map(str::trim)
             .filter(|name| !name.is_empty())
-            .map(str::to_string)
             .collect();
-        if watch.is_empty() {
+        if names.is_empty() {
             println!("At least one watched folder is required");
             continue;
         }
-        let missing: Vec<&str> = watch
+        let missing: Vec<&str> = names
             .iter()
-            .map(String::as_str)
-            .filter(|name| !folder_exists(folders, name))
+            .copied()
+            .filter(|name| canonical_folder(folders, name).is_none())
             .collect();
-        if missing.is_empty() {
-            return Ok(watch);
+        if !missing.is_empty() {
+            println!(
+                "These watched folder(s) are not in the IMAP LIST: {}",
+                quoted_list(&missing)
+            );
+            continue;
         }
-        println!(
-            "These watched folder(s) are not in the IMAP LIST: {}",
-            quoted_list(&missing)
-        );
+        let mut watch: Vec<String> = Vec::new();
+        for name in names {
+            // Every name was checked above.
+            let folder = canonical_folder(folders, name).expect("all names were checked");
+            if !watch.contains(&folder) {
+                watch.push(folder);
+            }
+        }
+        return Ok(watch);
     }
 }
 
@@ -181,9 +247,10 @@ fn ask_watch(p: &mut dyn Prompter, folders: &[String]) -> Result<Vec<String>> {
 /// is only needed when Krantz deletes something.
 fn ask_trash(p: &mut dyn Prompter, folders: &[String]) -> Result<String> {
     loop {
+        println!("Available IMAP folders: {}", folders.join(", "));
         let trash = p.ask("Trash folder", Some("Trash"))?;
-        if folder_exists(folders, &trash) {
-            return Ok(trash);
+        if let Some(folder) = canonical_folder(folders, &trash) {
+            return Ok(folder);
         }
         println!(
             "warning: the trash folder {trash:?} is not in the IMAP LIST; \
@@ -211,7 +278,9 @@ fn warn_missing_destinations(
     let missing: Vec<String> = folders::required_folders(&cfg, &cats, name)
         .into_iter()
         .filter(|(folder, watched)| {
-            !*watched && folder.as_str() != trash && !folder_exists(folders, folder.as_str())
+            !*watched
+                && folder.as_str() != trash
+                && canonical_folder(folders, folder.as_str()).is_none()
         })
         .map(|(folder, _)| folder)
         .collect();
@@ -233,15 +302,22 @@ fn warn_missing_destinations(
     Ok(())
 }
 
+/// The `LIST` spelling of `name`, or `None` when it is absent.
+///
 /// `INBOX` is the one case-insensitive name (RFC 3501 reserves it); every
-/// other folder name must match exactly.
-fn folder_exists(folders: &[String], name: &str) -> bool {
+/// other folder name must match exactly. Returning the `LIST` spelling keeps
+/// the stored config in sync with `krantz check`, which compares exactly.
+fn canonical_folder(folders: &[String], name: &str) -> Option<String> {
     if name.eq_ignore_ascii_case("INBOX") {
         folders
             .iter()
-            .any(|folder| folder.eq_ignore_ascii_case("INBOX"))
+            .find(|folder| folder.eq_ignore_ascii_case("INBOX"))
+            .cloned()
     } else {
-        folders.iter().any(|folder| folder == name)
+        folders
+            .iter()
+            .find(|folder| folder.as_str() == name)
+            .cloned()
     }
 }
 
@@ -268,6 +344,7 @@ mod tests {
     struct FakeProbes {
         folders: Vec<String>,
         fail_first_imap: bool,
+        fail_first_folders: bool,
         imap_calls: usize,
         imap_passwords: Vec<String>,
         imap_accounts: Vec<AccountConfig>,
@@ -286,9 +363,12 @@ mod tests {
             Ok(format!("{} folder(s)", self.folders.len()))
         }
 
-        fn imap_folders(&mut self, _acct: &AccountConfig, password: &str) -> Result<Vec<String>> {
+        fn imap_folders(&mut self, acct: &AccountConfig, password: &str) -> Result<Vec<String>> {
             self.folder_calls += 1;
             self.folder_passwords.push(password.to_string());
+            if self.fail_first_folders && self.folder_calls == 1 {
+                bail!("listing {}: simulated LIST failure", acct.host);
+            }
             Ok(self.folders.clone())
         }
 
@@ -319,7 +399,15 @@ mod tests {
     }
 
     /// Write a POSIX-shell fake secret command and return its absolute path.
-    fn secret_script(dir: &std::path::Path, secret: &str) -> String {
+    ///
+    /// The guard serializes the write/exec with every other fake-tool test:
+    /// a concurrent fork while the script is still open can make `exec` fail
+    /// with `ETXTBSY`. Callers must keep the guard alive for the whole test.
+    fn secret_script(
+        dir: &std::path::Path,
+        secret: &str,
+    ) -> (std::sync::MutexGuard<'static, ()>, String) {
+        let lock = crate::smime::test_support::lock_fake_tools();
         let path = dir.join("secret-command");
         std::fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{secret}'\n")).unwrap();
         #[cfg(unix)]
@@ -329,7 +417,7 @@ mod tests {
             perms.set_mode(0o755);
             std::fs::set_permissions(&path, perms).unwrap();
         }
-        path.to_string_lossy().into_owned()
+        (lock, path.to_string_lossy().into_owned())
     }
 
     /// The prompts for one account using the `command` secret backend.
@@ -366,7 +454,7 @@ mod tests {
     #[test]
     fn happy_path_adds_an_account_with_the_secret_command() {
         let dir = tempfile::tempdir().unwrap();
-        let program = secret_script(dir.path(), "s3cret");
+        let (_lock, program) = secret_script(dir.path(), "s3cret");
         let mut answers = account_answers("", "imap.example.org", &program);
         answers.push(Answer::Text(String::new())); // Add another account? default no
         let mut p = ScriptedPrompter::new(answers);
@@ -401,9 +489,9 @@ mod tests {
     #[test]
     fn a_failed_probe_is_retried_with_the_same_settings() {
         let dir = tempfile::tempdir().unwrap();
-        let program = secret_script(dir.path(), "s3cret");
+        let (_lock, program) = secret_script(dir.path(), "s3cret");
         let mut answers = account_answers("work", "imap.example.org", &program);
-        answers.insert(8, Answer::Text("y".into())); // Retry the connection?
+        answers.insert(8, Answer::Index(0)); // What now? Retry
         answers.push(Answer::Text(String::new())); // Add another account?
         let mut p = ScriptedPrompter::new(answers);
         let mut probes = FakeProbes {
@@ -424,11 +512,48 @@ mod tests {
     }
 
     #[test]
-    fn declining_the_retry_returns_the_original_error() {
+    fn editing_the_connection_then_retrying_succeeds() {
         let dir = tempfile::tempdir().unwrap();
-        let program = secret_script(dir.path(), "s3cret");
+        let (_lock, program) = secret_script(dir.path(), "s3cret");
         let mut answers = account_answers("work", "imap.example.org", &program);
-        answers.insert(8, Answer::Text("n".into())); // Retry the connection?
+        answers.insert(8, Answer::Index(1)); // What now? Edit connection settings
+        answers.insert(9, Answer::Text("imap.example.net".into()));
+        answers.insert(10, Answer::Text(String::new())); // port: default 993
+        answers.insert(11, Answer::Index(1)); // TLS: starttls
+        answers.insert(12, Answer::Text("me2@imap.example.net".into()));
+        answers.push(Answer::Text(String::new())); // Add another account?
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes {
+            fail_first_imap: true,
+            ..fake_with_folders(happy_folders())
+        };
+        let mut draft = Draft::new();
+
+        run(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(probes.imap_calls, 2);
+        assert_eq!(probes.imap_accounts[0].host, "imap.example.org");
+        assert_eq!(probes.imap_accounts[1].host, "imap.example.net");
+        assert_eq!(probes.imap_accounts[1].tls, TlsMode::Starttls);
+        assert_eq!(probes.imap_accounts[1].username, "me2@imap.example.net");
+        assert_eq!(
+            probes.imap_passwords,
+            ["s3cret", "s3cret"],
+            "the stored secret must survive an edit"
+        );
+        let account = &draft.accounts["work"];
+        assert_eq!(account.host, "imap.example.net");
+        assert_eq!(account.tls, TlsMode::Starttls);
+        assert_eq!(account.username, "me2@imap.example.net");
+        assert_eq!(account.password_cmd, [program]);
+    }
+
+    #[test]
+    fn aborting_the_retry_returns_the_original_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "s3cret");
+        let mut answers = account_answers("work", "imap.example.org", &program);
+        answers.insert(8, Answer::Index(2)); // What now? Abort
         let mut p = ScriptedPrompter::new(answers);
         let mut probes = FakeProbes {
             fail_first_imap: true,
@@ -445,9 +570,51 @@ mod tests {
     }
 
     #[test]
+    fn a_list_failure_is_retried_and_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "s3cret");
+        let mut answers = account_answers("work", "imap.example.org", &program);
+        answers.insert(8, Answer::Index(0)); // What now? Retry the LIST
+        answers.push(Answer::Text(String::new())); // Add another account?
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes {
+            fail_first_folders: true,
+            ..fake_with_folders(happy_folders())
+        };
+        let mut draft = Draft::new();
+
+        run(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(probes.folder_calls, 2, "the LIST failure must be retried");
+        assert_eq!(probes.folder_passwords, ["s3cret", "s3cret"]);
+        assert_eq!(draft.accounts["work"].watch, ["INBOX"]);
+    }
+
+    #[test]
+    fn aborting_a_list_failure_returns_the_original_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "s3cret");
+        let mut answers = account_answers("work", "imap.example.org", &program);
+        answers.insert(8, Answer::Index(2)); // What now? Abort
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes {
+            fail_first_folders: true,
+            ..fake_with_folders(happy_folders())
+        };
+        let mut draft = Draft::new();
+
+        let err = run(&mut p, &mut probes, &mut draft).unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(message.contains("simulated LIST failure"), "{message}");
+        assert!(message.contains("listing folders"), "{message}");
+        assert!(draft.accounts.is_empty());
+    }
+
+    #[test]
     fn a_missing_watch_folder_is_reported_and_reasked() {
         let dir = tempfile::tempdir().unwrap();
-        let program = secret_script(dir.path(), "s3cret");
+        let (_lock, program) = secret_script(dir.path(), "s3cret");
         let mut answers = account_answers("work", "imap.example.org", &program);
         // Replace the default watch answer with a missing folder, then fix it.
         answers[8] = Answer::Text("INBOX, Missing".into());
@@ -472,9 +639,9 @@ mod tests {
     }
 
     #[test]
-    fn watch_folder_matching_is_case_sensitive_except_for_inbox() {
+    fn lowercase_inbox_is_stored_with_the_list_spelling() {
         let dir = tempfile::tempdir().unwrap();
-        let program = secret_script(dir.path(), "s3cret");
+        let (_lock, program) = secret_script(dir.path(), "s3cret");
         let mut answers = account_answers("work", "imap.example.org", &program);
         answers[8] = Answer::Text("inbox".into());
         answers.push(Answer::Text(String::new())); // Add another account?
@@ -484,18 +651,66 @@ mod tests {
 
         run(&mut p, &mut probes, &mut draft).unwrap();
 
-        assert_eq!(draft.accounts["work"].watch, ["inbox"]);
+        assert_eq!(
+            draft.accounts["work"].watch,
+            ["INBOX"],
+            "the stored name must match LIST exactly so `krantz check` passes"
+        );
+    }
+
+    #[test]
+    fn a_wrong_case_non_inbox_folder_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "s3cret");
+        let mut answers = account_answers("work", "imap.example.org", &program);
+        answers[8] = Answer::Text("INBOX, projects".into());
+        answers.insert(9, Answer::Text("INBOX, Projects".into())); // re-ask
+        answers.push(Answer::Text(String::new())); // Add another account?
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = fake_with_folders(vec![
+            "INBOX".into(),
+            "Trash".into(),
+            "Receipts".into(),
+            "Projects".into(),
+        ]);
+        let mut draft = Draft::new();
+
+        run(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.accounts["work"].watch, ["INBOX", "Projects"]);
+    }
+
+    #[test]
+    fn duplicate_watch_names_are_collapsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "s3cret");
+        let mut answers = account_answers("work", "imap.example.org", &program);
+        answers[8] = Answer::Text("INBOX, Projects, INBOX, Projects".into());
+        answers.push(Answer::Text(String::new())); // Add another account?
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = fake_with_folders(vec![
+            "INBOX".into(),
+            "Trash".into(),
+            "Receipts".into(),
+            "Projects".into(),
+        ]);
+        let mut draft = Draft::new();
+
+        run(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.accounts["work"].watch, ["INBOX", "Projects"]);
     }
 
     #[test]
     fn an_invalid_name_and_port_are_reasked() {
         let dir = tempfile::tempdir().unwrap();
-        let program = secret_script(dir.path(), "s3cret");
+        let (_lock, program) = secret_script(dir.path(), "s3cret");
         let answers = vec![
             Answer::Text("bad name".into()), // rejected: space
             Answer::Text("work".into()),     // accepted name
             Answer::Text("imap.example.org".into()),
             Answer::Text("not-a-port".into()), // rejected: not a u16
+            Answer::Text("0".into()),          // rejected: reserved
             Answer::Text("993".into()),        // accepted port
             Answer::Index(0),                  // TLS: implicit
             Answer::Text("me@imap.example.org".into()),
@@ -520,7 +735,7 @@ mod tests {
     #[test]
     fn a_duplicate_account_name_is_reasked() {
         let dir = tempfile::tempdir().unwrap();
-        let program = secret_script(dir.path(), "s3cret");
+        let (_lock, program) = secret_script(dir.path(), "s3cret");
         let mut answers = account_answers("work", "imap.example.org", &program);
         answers.insert(1, Answer::Text("personal".into())); // after the duplicate
         answers.push(Answer::Text(String::new())); // Add another account?
@@ -541,7 +756,7 @@ mod tests {
     #[test]
     fn trash_defaults_to_trash_and_a_missing_trash_honors_continue() {
         let dir = tempfile::tempdir().unwrap();
-        let program = secret_script(dir.path(), "s3cret");
+        let (_lock, program) = secret_script(dir.path(), "s3cret");
         let mut answers = account_answers("work", "imap.example.org", &program);
         answers.push(Answer::Text("y".into())); // Continue with this trash folder?
         answers.push(Answer::Text(String::new())); // Add another account?
@@ -557,7 +772,7 @@ mod tests {
     #[test]
     fn declining_a_missing_trash_reasks_for_it() {
         let dir = tempfile::tempdir().unwrap();
-        let program = secret_script(dir.path(), "s3cret");
+        let (_lock, program) = secret_script(dir.path(), "s3cret");
         let mut answers = account_answers("work", "imap.example.org", &program);
         answers.push(Answer::Text("n".into())); // Continue with this trash folder?
         answers.push(Answer::Text("Archive".into())); // re-ask, present in LIST
@@ -575,7 +790,7 @@ mod tests {
     #[test]
     fn a_missing_action_destination_warns_and_continues() {
         let dir = tempfile::tempdir().unwrap();
-        let program = secret_script(dir.path(), "s3cret");
+        let (_lock, program) = secret_script(dir.path(), "s3cret");
         let mut answers = account_answers("work", "imap.example.org", &program);
         answers.push(Answer::Text("y".into())); // Continue anyway?
         answers.push(Answer::Text(String::new())); // Add another account?
@@ -591,7 +806,7 @@ mod tests {
     #[test]
     fn declining_a_missing_action_destination_names_it_in_the_error() {
         let dir = tempfile::tempdir().unwrap();
-        let program = secret_script(dir.path(), "s3cret");
+        let (_lock, program) = secret_script(dir.path(), "s3cret");
         let mut answers = account_answers("work", "imap.example.org", &program);
         answers.push(Answer::Text("n".into())); // Continue anyway?
         let mut p = ScriptedPrompter::new(answers);
@@ -603,12 +818,16 @@ mod tests {
         let message = format!("{err:#}");
         assert!(message.contains("Receipts"), "{message}");
         assert!(message.contains("create"), "{message}");
+        assert!(
+            draft.accounts.is_empty(),
+            "a declined destination must not leave a partial account"
+        );
     }
 
     #[test]
     fn a_second_account_is_added_then_the_loop_stops() {
         let dir = tempfile::tempdir().unwrap();
-        let program = secret_script(dir.path(), "s3cret");
+        let (_lock, program) = secret_script(dir.path(), "s3cret");
         let mut answers = account_answers("work", "imap.example.org", &program);
         answers.push(Answer::Text("y".into())); // Add another account?
         answers.extend(account_answers("personal", "imap.example.net", &program));
@@ -630,7 +849,7 @@ mod tests {
     fn the_step_writes_no_files_and_leaves_only_the_draft() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(dir.path());
-        let program = secret_script(dir.path(), "s3cret");
+        let (_lock, program) = secret_script(dir.path(), "s3cret");
         let mut answers = account_answers("work", "imap.example.org", &program);
         answers.push(Answer::Text(String::new())); // Add another account?
         let mut p = ScriptedPrompter::new(answers);

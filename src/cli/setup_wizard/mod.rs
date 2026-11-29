@@ -26,7 +26,9 @@ use crate::paths::Paths;
 ///
 /// Object-safe on purpose: every step takes `&mut dyn WizardProbes`, so tests
 /// can script failures and successes without touching the network.
-pub trait WizardProbes {
+// The wizard flow (Task 8) is the first non-test caller.
+#[allow(dead_code)]
+pub(crate) trait WizardProbes {
     fn probe_imap(&mut self, acct: &AccountConfig, password: &str) -> Result<String>;
     fn imap_folders(&mut self, acct: &AccountConfig, password: &str) -> Result<Vec<String>>;
     fn probe_calendar(&mut self, cal: &CalendarConfig, password: &str) -> Result<String>;
@@ -43,7 +45,8 @@ pub trait WizardProbes {
 
 /// The production adapter: each method delegates to the matching `check`
 /// probe, so the wizard and `krantz check` cannot disagree.
-pub struct RealWizardProbes;
+#[allow(dead_code)]
+pub(crate) struct RealWizardProbes;
 
 impl WizardProbes for RealWizardProbes {
     fn probe_imap(&mut self, acct: &AccountConfig, password: &str) -> Result<String> {
@@ -122,6 +125,24 @@ mod tests {
         let expected = crate::cli::check::probe_journal(&journal, &paths).unwrap();
         assert_eq!(probes.probe_journal(&journal, &paths).unwrap(), expected);
         assert_eq!(expected, "");
+
+        let account = AccountConfig {
+            host: "imap.example.org".into(),
+            port: 993,
+            tls: crate::config::TlsMode::Implicit,
+            username: "me@example.org".into(),
+            password: None,
+            password_cmd: Vec::new(),
+            watch: vec!["INBOX".into()],
+            trash_folder: "Trash".into(),
+            max_message_bytes: 1_048_576,
+            smime: None,
+        };
+        assert_eq!(probes.probe_smime(&account).unwrap(), "");
+        assert_eq!(
+            probes.probe_smime(&account).unwrap(),
+            crate::cli::check::probe_smime(&account).unwrap()
+        );
     }
 
     #[test]
