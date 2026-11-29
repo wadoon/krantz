@@ -268,6 +268,20 @@ pub struct JournalConfig {
     pub shrink_guard_percent: u8,
     /// Snapshots kept per thread.
     pub history_limit: usize,
+    /// Store extracted attachment text as a `.txt` sidecar (design §6).
+    pub store_extracted_text: bool,
+    /// Send capped attachment excerpts to the model (design §12).
+    pub send_attachment_text: bool,
+    /// Largest single attachment stored, in bytes (design §6).
+    pub max_attachment_bytes: usize,
+    /// Largest total attachment bytes per mail, in bytes (design §6).
+    pub max_mail_attachment_bytes: usize,
+    /// Largest number of attachments stored per mail (design §6).
+    pub max_attachments_per_mail: usize,
+    /// Cap on characters kept from one extracted attachment text.
+    pub max_extract_chars: usize,
+    /// PATH-resolved `pdftotext` binary used for PDF text (design §6).
+    pub pdftotext: String,
 }
 
 impl Default for JournalConfig {
@@ -280,6 +294,13 @@ impl Default for JournalConfig {
             max_file_bytes: 65536,
             shrink_guard_percent: 40,
             history_limit: 100,
+            store_extracted_text: true,
+            send_attachment_text: true,
+            max_attachment_bytes: 10 * 1024 * 1024,
+            max_mail_attachment_bytes: 25 * 1024 * 1024,
+            max_attachments_per_mail: 20,
+            max_extract_chars: 200_000,
+            pdftotext: "pdftotext".into(),
         }
     }
 }
@@ -401,6 +422,22 @@ impl Config {
         }
         if journal.history_limit == 0 {
             bail!("journal.history_limit must be greater than 0");
+        }
+        for (field, value) in [
+            ("max_attachment_bytes", journal.max_attachment_bytes),
+            (
+                "max_mail_attachment_bytes",
+                journal.max_mail_attachment_bytes,
+            ),
+            ("max_attachments_per_mail", journal.max_attachments_per_mail),
+            ("max_extract_chars", journal.max_extract_chars),
+        ] {
+            if value == 0 {
+                bail!("journal.{field} must be greater than 0");
+            }
+        }
+        if journal.pdftotext.trim().is_empty() {
+            bail!("journal.pdftotext must not be empty");
         }
         Ok(())
     }
@@ -883,6 +920,13 @@ mod tests {
         assert_eq!(journal.max_file_bytes, 65536);
         assert_eq!(journal.shrink_guard_percent, 40);
         assert_eq!(journal.history_limit, 100);
+        assert!(journal.store_extracted_text);
+        assert!(journal.send_attachment_text);
+        assert_eq!(journal.max_attachment_bytes, 10485760);
+        assert_eq!(journal.max_mail_attachment_bytes, 26214400);
+        assert_eq!(journal.max_attachments_per_mail, 20);
+        assert_eq!(journal.max_extract_chars, 200000);
+        assert_eq!(journal.pdftotext, "pdftotext");
     }
 
     #[test]
@@ -895,6 +939,13 @@ mod tests {
         assert_eq!(c.journal.max_file_bytes, 65536);
         assert_eq!(c.journal.shrink_guard_percent, 40);
         assert_eq!(c.journal.history_limit, 100);
+        assert!(c.journal.store_extracted_text);
+        assert!(c.journal.send_attachment_text);
+        assert_eq!(c.journal.max_attachment_bytes, 10485760);
+        assert_eq!(c.journal.max_mail_attachment_bytes, 26214400);
+        assert_eq!(c.journal.max_attachments_per_mail, 20);
+        assert_eq!(c.journal.max_extract_chars, 200000);
+        assert_eq!(c.journal.pdftotext, "pdftotext");
     }
 
     #[test]
@@ -907,6 +958,13 @@ mod tests {
         assert_eq!(c.journal.max_file_bytes, 65536);
         assert_eq!(c.journal.shrink_guard_percent, 40);
         assert_eq!(c.journal.history_limit, 100);
+        assert!(c.journal.store_extracted_text);
+        assert!(c.journal.send_attachment_text);
+        assert_eq!(c.journal.max_attachment_bytes, 10485760);
+        assert_eq!(c.journal.max_mail_attachment_bytes, 26214400);
+        assert_eq!(c.journal.max_attachments_per_mail, 20);
+        assert_eq!(c.journal.max_extract_chars, 200000);
+        assert_eq!(c.journal.pdftotext, "pdftotext");
     }
 
     #[test]
@@ -941,11 +999,94 @@ mod tests {
                 "max_file_bytes = 0",
             ),
             ("history_limit", "history_limit = 100", "history_limit = 0"),
+            (
+                "max_attachment_bytes",
+                "max_attachment_bytes = 10485760",
+                "max_attachment_bytes = 0",
+            ),
+            (
+                "max_mail_attachment_bytes",
+                "max_mail_attachment_bytes = 26214400",
+                "max_mail_attachment_bytes = 0",
+            ),
+            (
+                "max_attachments_per_mail",
+                "max_attachments_per_mail = 20",
+                "max_attachments_per_mail = 0",
+            ),
+            (
+                "max_extract_chars",
+                "max_extract_chars = 200000",
+                "max_extract_chars = 0",
+            ),
         ] {
             let toml = full_toml().replace(current, zero);
             let err = parse_error(&toml);
             assert!(err.contains(field), "unexpected error for {field}: {err}");
         }
+    }
+
+    #[test]
+    fn rejects_empty_journal_pdftotext() {
+        for value in ["\"\"", "\"   \""] {
+            let toml =
+                full_toml().replace("pdftotext = \"pdftotext\"", &format!("pdftotext = {value}"));
+            let err = parse_error(&toml);
+            assert!(
+                err.contains("journal.pdftotext"),
+                "unexpected error for {value}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_old_journal_block_with_attachment_defaults() {
+        let toml = format!(
+            "{}[journal]\nenabled = true\nroot = \"~/.local/share/krantz/journal\"\n\
+             min_confidence = 0.6\nmodel = \"\"\nmax_file_bytes = 65536\n\
+             shrink_guard_percent = 40\nhistory_limit = 100\n",
+            without_journal()
+        );
+        let c = Config::parse(&toml).unwrap();
+        assert!(c.journal.enabled);
+        assert_eq!(c.journal.history_limit, 100);
+        assert!(c.journal.store_extracted_text);
+        assert_eq!(c.journal.max_attachment_bytes, 10485760);
+        assert_eq!(c.journal.pdftotext, "pdftotext");
+    }
+
+    /// The `[journal]` block from design §11, verbatim.
+    #[test]
+    fn accepts_spec_journal_block_verbatim() {
+        let toml = format!(
+            "{}[journal]\nenabled = true\nroot = \"~/.local/share/krantz/journal\"\n\
+             min_confidence = 0.6\nmodel = \"\"                       # optional override\n\
+             max_file_bytes = 65536\nshrink_guard_percent = 40\nhistory_limit = 100\n\
+             store_extracted_text = true\nmax_attachment_bytes = 10485760\n\
+             max_mail_attachment_bytes = 26214400\nmax_attachments_per_mail = 20\n\
+             max_extract_chars = 200000\npdftotext = \"pdftotext\"          # PATH-resolved, bounded\n",
+            without_journal()
+        );
+        let c = Config::parse(&toml).unwrap();
+        assert!(c.journal.enabled);
+        assert!(c.journal.store_extracted_text);
+        assert_eq!(c.journal.max_mail_attachment_bytes, 26214400);
+    }
+
+    #[test]
+    fn journal_attachment_switches_accept_false() {
+        let toml = full_toml()
+            .replace(
+                "store_extracted_text = true",
+                "store_extracted_text = false",
+            )
+            .replace(
+                "send_attachment_text = true",
+                "send_attachment_text = false",
+            );
+        let c = Config::parse(&toml).unwrap();
+        assert!(!c.journal.store_extracted_text);
+        assert!(!c.journal.send_attachment_text);
     }
 
     #[test]
@@ -979,12 +1120,29 @@ mod tests {
                 )
                 .replace("shrink_guard_percent = 40", "shrink_guard_percent = 100")
                 .replace("max_file_bytes = 65536", "max_file_bytes = 1")
-                .replace("history_limit = 100", "history_limit = 1");
+                .replace("history_limit = 100", "history_limit = 1")
+                .replace(
+                    "max_attachment_bytes = 10485760",
+                    "max_attachment_bytes = 1",
+                )
+                .replace(
+                    "max_mail_attachment_bytes = 26214400",
+                    "max_mail_attachment_bytes = 1",
+                )
+                .replace(
+                    "max_attachments_per_mail = 20",
+                    "max_attachments_per_mail = 1",
+                )
+                .replace("max_extract_chars = 200000", "max_extract_chars = 1");
             let c = Config::parse(&toml).unwrap();
             assert_eq!(c.journal.min_confidence, confidence.parse::<f64>().unwrap());
             assert_eq!(c.journal.shrink_guard_percent, 100);
             assert_eq!(c.journal.max_file_bytes, 1);
             assert_eq!(c.journal.history_limit, 1);
+            assert_eq!(c.journal.max_attachment_bytes, 1);
+            assert_eq!(c.journal.max_mail_attachment_bytes, 1);
+            assert_eq!(c.journal.max_attachments_per_mail, 1);
+            assert_eq!(c.journal.max_extract_chars, 1);
         }
     }
 }

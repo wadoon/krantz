@@ -341,7 +341,7 @@ max_extract_chars = 200000
 pdftotext = "pdftotext"          # PATH-resolved, bounded
 ```
 
-The attachment keys above (`store_extracted_text`, `send_attachment_text`, `max_attachment_bytes`, `max_mail_attachment_bytes`, `max_attachments_per_mail`, `max_extract_chars`, `pdftotext`) are accepted from the assets milestone; until then `deny_unknown_fields` rejects a verbatim copy of this block.
+The attachment keys above, plus `send_attachment_text` (default `true`; see §12), are accepted since the assets milestone. Sizes and counts must be greater than 0 and `pdftotext` must not be empty.
 
 `krantz check` validates the root, every `PROJECT.md`, unique slugs, thread
 front matter/headings, attachment manifests, generated-index consistency, and

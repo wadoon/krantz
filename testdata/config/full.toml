@@ -63,6 +63,13 @@ model = ""                         # empty = [llm] model
 max_file_bytes = 65536
 shrink_guard_percent = 40
 history_limit = 100
+store_extracted_text = true        # .txt sidecars for extracted attachment text
+send_attachment_text = true        # send capped attachment excerpts to the model
+max_attachment_bytes = 10485760    # 10 MiB per attachment
+max_mail_attachment_bytes = 26214400 # 25 MiB per mail (all attachments)
+max_attachments_per_mail = 20
+max_extract_chars = 200000
+pdftotext = "pdftotext"            # PATH-resolved, bounded
 
 [actions.command.cleanup]
 path = "/usr/local/bin/krantz-cleanup"
