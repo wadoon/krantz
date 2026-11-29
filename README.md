@@ -152,10 +152,13 @@ naming the folder to create, followed by a confirmation before continuing.
 argv is written to the config, and the secret value never appears in the file.
 `secret-tool` stores the secret by prompting on the terminal; the live
 connection test then resolves it, so a broken lookup fails that test (the
-S/MIME key check can only report it as not verified). `pass` and your own
-command are run once to verify they return a non-empty value. For your own
-command, arguments are split on whitespace with no shell quoting, so an
-argument containing spaces cannot be expressed.
+S/MIME key check can only report it as not verified). The final `krantz check`
+may resolve the same command again. `pass` and your own command are run once
+to verify they return a non-empty value. A `pass` entry must already exist:
+the wizard only reads it with `pass show` and never creates or edits it. For
+your own command, arguments are split on whitespace with no shell quoting, so
+an argument containing spaces cannot be expressed; the program and its
+arguments are persisted in `config.toml`.
 
 **Existing configuration is never silently replaced.** If a config already
 exists, the wizard asks before going further (unless `--force`), and in every
@@ -170,8 +173,9 @@ you asked for a first journal project, only its `PROJECT.md` is created; no
 `SUMMARY.md`, index, or thread pages.
 
 **After writing.** The wizard runs the full `krantz check` against the new
-config. A failure is printed as a warning and the config stays in place: fix
-the reported problem and re-run `krantz check`. The written config and
+config. A failure is printed as a warning and the config stays in place;
+`krantz setup` still exits successfully. Fix the reported problem and re-run
+`krantz check`. The written config and
 categories are ordinary files you can edit later; re-run `krantz check` after
 any change. The wizard then prints the systemd user-unit commands, but never
 installs or starts the unit itself.

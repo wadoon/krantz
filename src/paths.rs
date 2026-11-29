@@ -176,6 +176,42 @@ pub(crate) fn create_dir_all_0700(dir: &Path) -> std::io::Result<()> {
     builder.create(dir)
 }
 
+/// Create `dir` and any missing parents, each with mode `0700`, following an
+/// existing symlink that resolves to a directory.
+///
+/// Unlike [`create_dir_all_0700`], an existing symlink-to-directory is
+/// accepted; every other non-directory (including a dangling symlink) is
+/// refused.
+pub(crate) fn create_dir_all_0700_follow(dir: &Path) -> std::io::Result<()> {
+    match fs::metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} exists and is not a directory", dir.display()),
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    if fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} is a dangling symlink", dir.display()),
+        ));
+    }
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_dir_all_0700_follow(parent)?;
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
 /// Write `contents` to `path` atomically: a temp file in the same directory,
 /// mode `0600`, fsync, then rename over the destination.
 pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<()> {
@@ -303,6 +339,65 @@ mod tests {
         ] {
             assert!(dir.is_dir(), "{}", dir.display());
             assert_mode(dir, 0o700);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_dir_all_0700_follow_accepts_a_symlinked_directory() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let link = tmp.path().join("link");
+        symlink(&target, &link).unwrap();
+
+        create_dir_all_0700_follow(&link).unwrap();
+        let nested = link.join("nested/deeper");
+        create_dir_all_0700_follow(&nested).unwrap();
+
+        assert!(nested.is_dir());
+        assert_eq!(
+            fs::canonicalize(&nested).unwrap(),
+            target.join("nested/deeper")
+        );
+        assert_mode(&target.join("nested"), 0o700);
+        assert_mode(&target.join("nested/deeper"), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_dir_all_0700_follow_refuses_a_non_directory_and_a_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        fs::write(&file, "not a directory").unwrap();
+        let err = create_dir_all_0700_follow(&file).unwrap_err();
+        assert!(err.to_string().contains("not a directory"), "{err}");
+
+        let dangling = tmp.path().join("dangling");
+        symlink(tmp.path().join("missing-target"), &dangling).unwrap();
+        let err = create_dir_all_0700_follow(&dangling).unwrap_err();
+        assert!(err.to_string().contains("dangling symlink"), "{err}");
+    }
+
+    #[test]
+    fn create_dir_all_0700_refuses_a_symlinked_directory() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let target = tmp.path().join("target");
+            fs::create_dir(&target).unwrap();
+            let link = tmp.path().join("link");
+            symlink(&target, &link).unwrap();
+            assert!(
+                create_dir_all_0700(&link).is_err(),
+                "the non-following helper must refuse a symlink"
+            );
         }
     }
 

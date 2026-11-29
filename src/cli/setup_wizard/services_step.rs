@@ -10,10 +10,7 @@ use crate::categories::CategorySet;
 use crate::config::{CalendarConfig, NotifyBackend};
 
 use super::draft::{Draft, starter_categories};
-use super::{
-    FailureChoice, Prompter, WizardProbes, ask_backend, failure_choice, resolve_choice,
-    store_with_terminal,
-};
+use super::{FailureChoice, Prompter, WizardProbes, ask_secret, failure_choice, resolve_choice};
 
 /// Ask for zero or more CalDAV calendars and add them to the draft.
 pub fn calendar(
@@ -43,8 +40,7 @@ fn add_calendar(
     let username = p.ask("CalDAV username", None)?;
     let display_name = p.ask("Display name", Some(&name))?;
 
-    let backend = ask_backend(p)?;
-    let choice = store_with_terminal(backend, "calendar", &name, p)?;
+    let choice = ask_secret(p, "calendar", &name)?;
     let password = resolve_choice(&choice)
         .with_context(|| format!("resolving the secret for calendar {name:?}"))?;
 
@@ -69,12 +65,14 @@ fn add_calendar(
     Ok(())
 }
 
-/// An unused calendar name: non-empty, `[A-Za-z0-9_-]+`.
+/// An unused calendar name: non-empty, `[A-Za-z0-9_-]+`, not leading `-`.
 fn ask_calendar_name(p: &mut dyn Prompter, draft: &Draft) -> Result<String> {
     loop {
         let name = p.ask("Calendar name", Some("personal"))?;
         if !is_valid_calendar_name(&name) {
-            println!("The calendar name must match [A-Za-z0-9_-]+: {name:?}");
+            println!(
+                "The calendar name must match [A-Za-z0-9_-]+ and must not start with '-': {name:?}"
+            );
             continue;
         }
         if draft.calendars.contains_key(&name) {
@@ -87,6 +85,7 @@ fn ask_calendar_name(p: &mut dyn Prompter, draft: &Draft) -> Result<String> {
 
 fn is_valid_calendar_name(name: &str) -> bool {
     !name.is_empty()
+        && !name.starts_with('-')
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
@@ -99,30 +98,52 @@ fn is_valid_calendar_name(name: &str) -> bool {
 /// The accepted value is the normalized URL (`Url::to_string`), so the draft
 /// always satisfies both `Config::validate` and CalDAV client semantics:
 /// lowercase scheme, a root path for a bare host, no query and no fragment.
+/// Credentials embedded in the URL are rejected, and rejection messages echo
+/// only a redacted `scheme://host/path`.
 fn ask_calendar_url(p: &mut dyn Prompter) -> Result<(String, bool)> {
     loop {
         let raw = p.ask("CalDAV URL", None)?;
         let parsed = match url::Url::parse(&raw) {
             Ok(parsed) => parsed,
             Err(err) => {
+                // `url::ParseError` never echoes the input.
                 println!("The calendar URL is not a valid URL: {err}");
                 continue;
             }
         };
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            println!(
+                "The calendar URL must not contain a username or password: {}",
+                redacted_url(&parsed)
+            );
+            continue;
+        }
         if !matches!(parsed.scheme(), "http" | "https") {
-            println!("The calendar URL must use http or https: {raw:?}");
+            println!(
+                "The calendar URL must use http or https: {}",
+                redacted_url(&parsed)
+            );
             continue;
         }
         if parsed.query().is_some() {
-            println!("The calendar URL must not have a query string: {raw:?}");
+            println!(
+                "The calendar URL must not have a query string: {}",
+                redacted_url(&parsed)
+            );
             continue;
         }
         if parsed.fragment().is_some() {
-            println!("The calendar URL must not have a fragment: {raw:?}");
+            println!(
+                "The calendar URL must not have a fragment: {}",
+                redacted_url(&parsed)
+            );
             continue;
         }
         if !parsed.path().ends_with('/') {
-            println!("The calendar URL path must end with '/': {raw:?}");
+            println!(
+                "The calendar URL path must end with '/': {}",
+                redacted_url(&parsed)
+            );
             continue;
         }
         let needs_insecure = parsed.scheme() != "https";
@@ -136,6 +157,16 @@ fn ask_calendar_url(p: &mut dyn Prompter) -> Result<(String, bool)> {
         }
         return Ok((parsed.to_string(), needs_insecure));
     }
+}
+
+/// `scheme://host[:port]/path`, with any userinfo removed.
+fn redacted_url(parsed: &url::Url) -> String {
+    let host = parsed.host_str().unwrap_or("<host>");
+    let port = parsed
+        .port()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    format!("{}://{host}{port}{}", parsed.scheme(), parsed.path())
 }
 
 /// Probe the calendar. Retry reuses the same settings; Edit re-prompts the
@@ -175,8 +206,7 @@ pub fn llm(p: &mut dyn Prompter, probes: &mut dyn WizardProbes, draft: &mut Draf
     draft.llm.model = p.ask("LLM model", Some(&default))?;
 
     if p.confirm("Does the LLM endpoint need an API key?", false)? {
-        let backend = ask_backend(p)?;
-        let choice = store_with_terminal(backend, "llm", "api", p)?;
+        let choice = ask_secret(p, "llm", "api")?;
         draft.llm.api_key_cmd = choice.password_cmd;
         // Mutual exclusion: `Config::validate` rejects both being set.
         draft.llm.api_key_env = None;
@@ -211,14 +241,34 @@ pub fn llm(p: &mut dyn Prompter, probes: &mut dyn WizardProbes, draft: &mut Draf
     }
 }
 
-/// A base URL with a scheme the client accepts.
+/// An `http`/`https` base URL without embedded credentials. Rejections echo
+/// only a redacted `scheme://host/path`.
 fn ask_base_url(p: &mut dyn Prompter, default: &str) -> Result<String> {
     loop {
-        let url = p.ask("LLM base URL", Some(default))?;
-        if url.starts_with("http://") || url.starts_with("https://") {
-            return Ok(url);
+        let raw = p.ask("LLM base URL", Some(default))?;
+        let parsed = match url::Url::parse(&raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                // `url::ParseError` never echoes the input.
+                println!("The LLM base URL is not a valid URL: {err}");
+                continue;
+            }
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            println!(
+                "The LLM base URL must start with http:// or https://: {}",
+                redacted_url(&parsed)
+            );
+            continue;
         }
-        println!("The LLM base URL must start with http:// or https://: {url:?}");
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            println!(
+                "The LLM base URL must not contain a username or password: {}",
+                redacted_url(&parsed)
+            );
+            continue;
+        }
+        return Ok(raw);
     }
 }
 
@@ -274,6 +324,7 @@ mod tests {
 
     use super::*;
     use crate::cli::setup_wizard::prompt::{Answer, ScriptedPrompter};
+    use crate::cli::setup_wizard::review;
     use crate::config::{AccountConfig, JournalConfig, LlmConfig, NotifyConfig, SmimeConfig};
     use crate::journal::ProjectSummary;
     use crate::paths::Paths;
@@ -382,6 +433,27 @@ mod tests {
             std::fs::set_permissions(&path, perms).unwrap();
         }
         (lock, path.to_string_lossy().into_owned())
+    }
+
+    /// Run the named test once in a child process with `--nocapture`, returning
+    /// its stdout. The parent test checks the output; the child sees the env
+    /// var and returns immediately from this helper, then runs the test body
+    /// normally.
+    fn child_test_stdout(env: &str, test_name: &str) -> String {
+        if std::env::var_os(env).is_some() {
+            return String::new();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env(env, "1")
+            .output()
+            .expect("run the child test process");
+        assert!(
+            output.status.success(),
+            "child test failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
     /// The prompts for one calendar using the `command` secret backend.
@@ -569,6 +641,38 @@ mod tests {
     }
 
     #[test]
+    fn a_credential_bearing_calendar_url_never_reaches_the_draft_summary_or_stdout() {
+        let child_stdout = child_test_stdout(
+            "KRANTZ_CALENDAR_URL_CHILD",
+            "cli::setup_wizard::services_step::tests::a_credential_bearing_calendar_url_never_reaches_the_draft_summary_or_stdout",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (_lock, program) = secret_script(dir.path(), "cal-secret");
+        let mut answers = calendar_answers(HAPPY_URL, "work", &program, "");
+        answers.insert(
+            2,
+            Answer::Text("https://user:pass@cloud.example.org/dav/cal/".into()),
+        );
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        calendar(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.calendars["work"].url, HAPPY_URL);
+        assert_eq!(probes.calendars[0].url, HAPPY_URL);
+        let summary = review::summary(&draft);
+        assert!(
+            !summary.contains("user:pass") && !summary.contains("pass@"),
+            "the review leaked the URL credentials:\n{summary}"
+        );
+        assert!(
+            !child_stdout.contains("user:pass"),
+            "the wizard printed the URL credentials:\n{child_stdout}"
+        );
+    }
+
+    #[test]
     fn a_non_https_calendar_url_sets_allow_insecure_on_confirm() {
         let dir = tempfile::tempdir().unwrap();
         let (_lock, program) = secret_script(dir.path(), "cal-secret");
@@ -636,6 +740,7 @@ mod tests {
         let mut p = ScriptedPrompter::new([
             Answer::Text("y".into()),              // Configure a CalDAV calendar?
             Answer::Text("bad name".into()),       // rejected: space
+            Answer::Text("-work".into()),          // rejected: leading dash
             Answer::Text(String::new()),           // rejected: default is taken
             Answer::Text("work".into()),           // accepted name
             Answer::Text(HAPPY_URL.into()),        // CalDAV URL
@@ -663,6 +768,16 @@ mod tests {
         assert_eq!(draft.calendars.len(), 2);
         assert_eq!(draft.calendars["work"].url, HAPPY_URL);
         assert_eq!(probes.calendar_calls, 1);
+    }
+
+    #[test]
+    fn calendar_names_reject_a_leading_dash_and_other_characters() {
+        for name in ["-work", "--work", "bad name", "bad/name", ""] {
+            assert!(!is_valid_calendar_name(name), "{name:?} must be rejected");
+        }
+        for name in ["work", "work-2", "_work", "Work"] {
+            assert!(is_valid_calendar_name(name), "{name:?} must be accepted");
+        }
     }
 
     #[test]
@@ -828,6 +943,36 @@ mod tests {
 
         assert_eq!(draft.llm.base_url, "http://127.0.0.1:11434/v1");
         assert_eq!(probes.llm_calls, 1);
+    }
+
+    #[test]
+    fn a_credential_bearing_llm_url_never_reaches_the_draft_summary_or_stdout() {
+        let child_stdout = child_test_stdout(
+            "KRANTZ_LLM_URL_CHILD",
+            "cli::setup_wizard::services_step::tests::a_credential_bearing_llm_url_never_reaches_the_draft_summary_or_stdout",
+        );
+        let mut p = ScriptedPrompter::new([
+            Answer::Text("https://user:pass@api.example.org/v1".into()),
+            Answer::Text("https://api.example.org/v1".into()),
+            Answer::Text("gpt-4o-mini".into()),
+            Answer::Text("n".into()),
+        ]);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        llm(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(draft.llm.base_url, "https://api.example.org/v1");
+        assert_eq!(probes.llm_configs[0].base_url, "https://api.example.org/v1");
+        let summary = review::summary(&draft);
+        assert!(
+            !summary.contains("user:pass") && !summary.contains("pass@"),
+            "the review leaked the URL credentials:\n{summary}"
+        );
+        assert!(
+            !child_stdout.contains("user:pass"),
+            "the wizard printed the URL credentials:\n{child_stdout}"
+        );
     }
 
     #[test]

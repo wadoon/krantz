@@ -116,26 +116,30 @@ pub struct InstallReport {
 ///
 /// Validation and serialization run before the first filesystem call, so a
 /// rejected draft leaves no config, backup or directory behind. An existing
-/// config is refused without `force`; with `force` its exact contents are
-/// first copied to `config.toml.bak.<UTC timestamp>` (mode `0600`). Existing
+/// config is refused without `force` before any directory is created; with
+/// `force` its exact contents are first copied to
+/// `config.toml.bak.<UTC timestamp>` (mode `0600`, `-1`, `-2`, … on a name
+/// collision). A missing categories file is written before the new config, so
+/// a categories failure leaves an existing config untouched. Existing
 /// categories are never rewritten.
 pub fn install(paths: &Paths, draft: &Draft, force: bool) -> Result<InstallReport> {
     let config_text = draft.to_toml()?;
+    let config = paths.config_file.clone();
+    let config_existed = config.exists();
+    if config_existed && !force {
+        bail!(
+            "refusing to overwrite existing {} (re-run with --force to replace it; \
+             the old file is backed up first)",
+            config.display()
+        );
+    }
     paths.ensure()?;
 
-    let config = paths.config_file.clone();
-    let backup = if config.exists() {
-        if !force {
-            bail!(
-                "refusing to overwrite existing {} (re-run with --force to replace it; \
-                 the old file is backed up first)",
-                config.display()
-            );
-        }
+    let backup = if config_existed {
         let old = std::fs::read_to_string(&config)
             .with_context(|| format!("reading the existing config {}", config.display()))?;
         let timestamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-        let path = backup_path(&config, &timestamp);
+        let path = available_backup_path(&config, &timestamp);
         write_atomic(&path, &old)
             .with_context(|| format!("backing up {} to {}", config.display(), path.display()))?;
         Some(path)
@@ -143,13 +147,13 @@ pub fn install(paths: &Paths, draft: &Draft, force: bool) -> Result<InstallRepor
         None
     };
 
-    write_atomic(&config, &config_text).with_context(|| format!("writing {}", config.display()))?;
-
     let categories = paths.categories_file.clone();
     if !categories.exists() {
         write_atomic(&categories, starter_categories())
             .with_context(|| format!("writing {}", categories.display()))?;
     }
+
+    write_atomic(&config, &config_text).with_context(|| format!("writing {}", config.display()))?;
 
     Ok(InstallReport {
         config,
@@ -168,6 +172,23 @@ fn backup_path(config_file: &Path, timestamp: &str) -> PathBuf {
     let mut name = config_file.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".bak.{timestamp}"));
     config_file.with_file_name(name)
+}
+
+/// The first free `config.toml.bak.<timestamp>[-N]` path.
+fn available_backup_path(config_file: &Path, timestamp: &str) -> PathBuf {
+    let base = backup_path(config_file, timestamp);
+    if !base.exists() {
+        return base;
+    }
+    for suffix in 1_u64.. {
+        let mut name = config_file.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".bak.{timestamp}-{suffix}"));
+        let candidate = config_file.with_file_name(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!("an unused backup suffix always exists")
 }
 
 #[cfg(test)]
@@ -280,6 +301,26 @@ mod tests {
     }
 
     #[test]
+    fn backup_names_avoid_existing_collisions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config.toml");
+        let timestamp = "20261129T141500Z";
+        let first = available_backup_path(&config, timestamp);
+        assert_eq!(first, tmp.path().join("config.toml.bak.20261129T141500Z"));
+        std::fs::write(&first, "first").unwrap();
+
+        let second = available_backup_path(&config, timestamp);
+        assert_eq!(
+            second,
+            tmp.path().join("config.toml.bak.20261129T141500Z-1")
+        );
+        std::fs::write(&second, "second").unwrap();
+
+        let third = available_backup_path(&config, timestamp);
+        assert_eq!(third, tmp.path().join("config.toml.bak.20261129T141500Z-2"));
+    }
+
+    #[test]
     fn install_without_force_refuses_an_existing_config_untouched() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths::under(tmp.path());
@@ -302,6 +343,55 @@ mod tests {
         );
         assert!(backup_files(&paths.config_dir).is_empty());
         assert!(!paths.categories_file.exists());
+    }
+
+    #[test]
+    fn install_refuses_before_creating_any_other_layout_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(&paths.config_file, "original = true\n").unwrap();
+
+        let err = install(&paths, &Draft::new(), false).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("--force"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !paths.state_dir.exists(),
+            "the refusal created the state dir"
+        );
+        assert!(!paths.data_dir.exists(), "the refusal created the data dir");
+        assert!(!paths.pending_dir.exists());
+        assert_eq!(
+            std::fs::read_to_string(&paths.config_file).unwrap(),
+            "original = true\n"
+        );
+    }
+
+    #[test]
+    fn a_categories_failure_leaves_the_existing_config_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        paths.ensure().unwrap();
+        let old = "original = true\n";
+        std::fs::write(&paths.config_file, old).unwrap();
+        // The atomic writer's temp name for categories.md is deterministic;
+        // occupying it makes the categories write fail.
+        std::fs::create_dir(paths.config_dir.join(".categories.md.tmp")).unwrap();
+
+        let err = install(&paths, &Draft::new(), true).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("categories.md"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&paths.config_file).unwrap(),
+            old,
+            "the new config must not replace the old one when categories fail"
+        );
     }
 
     #[test]

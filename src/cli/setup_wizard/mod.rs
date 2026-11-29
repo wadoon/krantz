@@ -10,7 +10,8 @@ mod services_step;
 
 pub use prompt::{Prompter, TerminalPrompter};
 // Shared by the IMAP, calendar, LLM, S/MIME, and journal steps.
-pub use secrets::{ask_backend, resolve_choice, store_with_terminal};
+pub use secrets::resolve_choice;
+use secrets::{SecretChoice, ask_backend, store_with_terminal};
 
 use std::io::IsTerminal;
 
@@ -123,6 +124,30 @@ pub(super) fn failure_choice(
     })
 }
 
+/// Ask for a secret through the chosen backend, retrying a failed acquisition
+/// with the shared retry/edit/abort menu.
+///
+/// Retry runs the same backend again; Edit re-asks which backend to use;
+/// Abort returns the original error. Errors name the backend and the
+/// non-secret label, never the secret value. The returned choice has already
+/// been verified to resolve to a non-empty secret; the live connection probe
+/// and the final check resolve it again when they need the value.
+pub(super) fn ask_secret(p: &mut dyn Prompter, kind: &str, name: &str) -> Result<SecretChoice> {
+    loop {
+        let backend = ask_backend(p)?;
+        loop {
+            match store_with_terminal(backend, kind, name, p) {
+                Ok(choice) => return Ok(choice),
+                Err(err) => match failure_choice(p, "secret", &err)? {
+                    FailureChoice::Retry => continue,
+                    FailureChoice::Edit => break,
+                    FailureChoice::Abort => return Err(err),
+                },
+            }
+        }
+    }
+}
+
 /// The systemd user-unit commands the wizard prints but never runs (design
 /// §8). Kept verbatim so the documentation and the printed text cannot drift.
 const SYSTEMD_COMMANDS: &str = "\
@@ -144,9 +169,11 @@ pub fn setup(paths: &Paths, force: bool) -> Result<()> {
 /// The wizard flow behind the TTY guard, with every input and connection
 /// check injected so a test can run the whole conversation offline.
 ///
-/// Nothing is written before the final confirmation. After it, `install` owns
-/// the atomic config/backup/categories write, and the final check runs against
-/// the written config, just like `krantz check`.
+/// No config, backup, categories, or journal file is written before the final
+/// confirmation; the one exception is a keyring/pass entry created while
+/// collecting a secret. After the confirmation, `install` owns the atomic
+/// config/backup/categories write, and the final check runs against the
+/// written config, just like `krantz check`.
 fn setup_with(
     paths: &Paths,
     force: bool,
@@ -205,10 +232,13 @@ fn setup_with(
         Ok(Some(project)) => println!("wrote {}", project.display()),
         Ok(None) => {}
         Err(err) => {
-            return Err(err.context(format!(
-                "the configuration was written to {}; the journal project was not written",
+            // The config is already installed: warn and keep going so the
+            // final check and the systemd instructions still run.
+            println!("warning: the journal project was not written: {err:#}");
+            println!(
+                "The configuration is written at {}; fix the journal root, then re-run `krantz check`.",
                 report.config.display()
-            )));
+            );
         }
     }
 
@@ -753,9 +783,80 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_secret_acquisition_can_be_retried_and_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let program = secret_script(tmp.path());
+        let mut p = ScriptedPrompter::new([
+            Answer::Index(2), // secret backend: command
+            Answer::Text("/definitely/missing/secret-command".into()),
+            Answer::Text(String::new()), // no arguments
+            Answer::Index(0),            // What now? Retry
+            Answer::Text(program.clone()),
+            Answer::Text(String::new()), // no arguments
+        ]);
+
+        let choice = ask_secret(&mut p, "account", "work").unwrap();
+
+        assert_eq!(choice.password_cmd, [program]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_journal_project_write_warns_and_still_runs_the_final_check() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let secret = secret_script(tmp.path());
+        let root = tmp.path().join("read-only-journal");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let root_text = root.to_string_lossy().into_owned();
+
+        let mut answers = happy_answers(&secret);
+        answers.truncate(18); // keep everything through the S/MIME answer
+        answers.extend([
+            Answer::Text("y".into()),            // enable journals
+            Answer::Text(root_text),             // journal root (exists, read-only)
+            Answer::Text("y".into()),            // create a first project
+            Answer::Text(String::new()),         // slug: journal
+            Answer::Text("Krantz".into()),       // project name
+            Answer::Text("Mail triage.".into()), // description
+            Answer::Text(String::new()),         // write the configuration
+        ]);
+        let mut p = ScriptedPrompter::new(answers);
+        let mut probes = FakeProbes::default();
+        let mut checks = 0_usize;
+        let mut final_check = |paths: &Paths| -> Result<()> {
+            checks += 1;
+            assert!(
+                paths.config_file.is_file(),
+                "the final check must still run after a journal failure"
+            );
+            Ok(())
+        };
+
+        setup_with(&paths, false, &mut p, &mut probes, &mut final_check).unwrap();
+
+        assert_eq!(checks, 1, "the final check runs exactly once");
+        assert!(
+            paths.config_file.is_file(),
+            "the installed config must stay after a journal failure"
+        );
+        assert!(
+            !root.join("journal").exists(),
+            "the read-only root must not receive a project directory"
+        );
+
+        // Restore write permission so the tempdir can be removed.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
     fn the_review_summary_names_values_but_never_secrets_or_arguments() {
         let mut draft = Draft::new();
         draft.general.timezone = "Europe/Berlin".into();
+        draft.general.allow_insecure = true;
 
         let mut account = AccountConfig {
             host: "imap.example.org".into(),
@@ -838,6 +939,7 @@ mod tests {
         for expected in [
             "Europe/Berlin",
             "dry_run = true",
+            "allow_insecure = true",
             "imap.example.org",
             "https://cloud.example.org/remote.php/dav/calendars/me/personal/",
             "/usr/local/bin/krantz-notify",

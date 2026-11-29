@@ -44,6 +44,9 @@ fn write_general(out: &mut String, draft: &Draft) {
         draft.general.poll_interval_seconds
     )
     .expect("writing to a String cannot fail");
+    if draft.general.allow_insecure {
+        writeln!(out, "  allow_insecure = true").expect("writing to a String cannot fail");
+    }
 }
 
 fn write_accounts(out: &mut String, draft: &Draft) {

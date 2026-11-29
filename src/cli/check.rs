@@ -272,8 +272,9 @@ impl Probes for RealProbes<'_> {
 
 /// Connect to one account and return its IMAP `LIST` result.
 ///
-/// The wizard uses this to offer watch folders; both probes below share it so
-/// no caller has to reconnect just to list folders.
+/// The wizard deliberately calls [`probe_imap`] and then this function: two
+/// connections, so the first proves the summary probe and the second obtains
+/// the folder list it needs. No session is shared between them.
 pub(crate) fn imap_folders(acct: &AccountConfig, password: &str) -> Result<Vec<String>> {
     let mut session = ImapSession::connect(acct, password)
         .with_context(|| format!("connecting to {}", acct.host))?;
@@ -406,6 +407,50 @@ pub(crate) fn probe_smime(acct: &AccountConfig) -> Result<String> {
     ))
 }
 
+/// Prove that a journal root accepts a new file. The probe is a unique `0600`
+/// file that is always removed; a failure names the root and says it is not
+/// writable.
+fn probe_journal_root_writable(root: &Path) -> Result<()> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe = root.join(format!(".check-{}-{nanos}", std::process::id()));
+
+    let attempt = (|| -> Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&probe)
+            .with_context(|| format!("creating a probe file in {}", root.display()))?;
+        file.write_all(b"krantz check\n")
+            .with_context(|| format!("writing the probe file {}", probe.display()))?;
+        file.sync_all()
+            .with_context(|| format!("syncing the probe file {}", probe.display()))?;
+        Ok(())
+    })();
+
+    match attempt {
+        Ok(()) => {
+            std::fs::remove_file(&probe)
+                .with_context(|| format!("removing the probe file {}", probe.display()))?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&probe);
+            Err(err.context(format!(
+                "the journal root {} is not writable",
+                root.display()
+            )))
+        }
+    }
+}
+
 /// Discover every journal project and validate each thread file. A disabled
 /// journal is an empty, filesystem-free success; when it is enabled a
 /// discovery or thread failure names the offending path. Nothing is written.
@@ -414,6 +459,9 @@ pub(crate) fn probe_journal(cfg: &JournalConfig, paths: &Paths) -> Result<String
         return Ok(String::new());
     }
     let root = paths.journal_root(cfg).context("resolving journal.root")?;
+    if root.exists() {
+        probe_journal_root_writable(&root)?;
+    }
     let registry = JournalRegistry::discover(&root)
         .with_context(|| format!("discovering journal projects under {}", root.display()))?;
     let store = JournalStore::new(root);
@@ -887,6 +935,37 @@ enabled = true
             !journal_root(&paths).exists(),
             "a disabled journal must not touch the filesystem"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_probe_rejects_a_read_only_root_without_leaving_a_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let root = dir.path().join("read-only-journal");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut cfg = Config::parse(JOURNAL_ENABLED).unwrap();
+        cfg.journal.root = root.to_string_lossy().into_owned();
+        let before = tree(&root);
+
+        let err = probe_journal(&cfg.journal, &paths).unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(&root.display().to_string()),
+            "the error must name the root: {message}"
+        );
+        assert!(
+            message.contains("not writable"),
+            "the error must say the root is not writable: {message}"
+        );
+        assert_eq!(tree(&root), before, "the failed probe must leave no file");
+
+        // Restore write permission so the tempdir can be removed.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]

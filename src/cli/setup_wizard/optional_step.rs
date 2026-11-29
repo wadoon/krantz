@@ -8,18 +8,17 @@
 //!
 //! [`install`]: super::draft::install
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
 use crate::config::SmimeConfig;
-use crate::paths::{Paths, create_dir_all_0700, write_atomic};
+use crate::paths::{Paths, create_dir_all_0700_follow, write_atomic};
 
 use super::draft::Draft;
-use super::{
-    FailureChoice, Prompter, WizardProbes, ask_backend, failure_choice, store_with_terminal,
-};
+use super::{FailureChoice, Prompter, WizardProbes, ask_secret, failure_choice};
 
 /// The first journal project, collected now and written after `install`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,8 +59,7 @@ pub fn smime(p: &mut dyn Prompter, probes: &mut dyn WizardProbes, draft: &mut Dr
     // keyring/pass entry is created.
     cfg.identity = ask_identity(p, probes, &mut cfg)?;
 
-    let backend = ask_backend(p)?;
-    let choice = store_with_terminal(backend, "nss", &account_name, p)?;
+    let choice = ask_secret(p, "nss", &account_name)?;
     cfg.password_cmd = choice.password_cmd;
 
     // Probe a clone of the account; the draft is assigned only after success.
@@ -284,7 +282,7 @@ pub fn write_journal_project(paths: &Paths, draft: &Draft) -> Result<Option<Path
     let Some(project) = draft.journal_project.as_ref() else {
         // An enabled journal with no first project still needs its root: an
         // empty existing root is valid, a missing one is not.
-        create_dir_all_0700(&root)
+        create_dir_all_0700_follow(&root)
             .with_context(|| format!("creating the journal root {}", root.display()))?;
         return Ok(None);
     };
@@ -301,9 +299,26 @@ pub fn write_journal_project(paths: &Paths, draft: &Draft) -> Result<Option<Path
     // Serialize before the first filesystem call so a bad project leaves no
     // directory behind.
     let text = render_project_md(project)?;
-    create_dir_all_0700(&root)
+    create_dir_all_0700_follow(&root)
         .with_context(|| format!("creating the journal root {}", root.display()))?;
-    create_dir_all_0700(&dir)
+    match fs::symlink_metadata(&dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!(
+                "refusing to use symlinked project directory {}",
+                dir.display()
+            );
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            bail!("{} exists and is not a directory", dir.display());
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspecting the project directory {}", dir.display()));
+        }
+    }
+    create_dir_all_0700_follow(&dir)
         .with_context(|| format!("creating the project directory {}", dir.display()))?;
     // Another process may have created the file while the directories were
     // being made; refuse instead of replacing its contents.
@@ -1128,6 +1143,58 @@ mod tests {
             .map(|entry| entry.unwrap().path())
             .collect();
         assert!(entries.is_empty(), "no project file without a project");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_journal_project_accepts_a_symlinked_root() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let target = tmp.path().join("journal-target");
+        fs::create_dir(&target).unwrap();
+        let root = tmp.path().join("journal-link");
+        symlink(&target, &root).unwrap();
+        let mut draft = Draft::new();
+        draft.journal.enabled = true;
+        draft.journal.root = root.to_string_lossy().into_owned();
+        draft.journal_project = Some(project());
+
+        let path = write_journal_project(&paths, &draft).unwrap().unwrap();
+
+        assert_eq!(path, root.join("krantz").join("PROJECT.md"));
+        assert!(target.join("krantz").join("PROJECT.md").is_file());
+        assert_mode(&target.join("krantz"), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_journal_project_refuses_a_symlinked_project_directory() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let root = tmp.path().join("journal");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, root.join("krantz")).unwrap();
+        let mut draft = Draft::new();
+        draft.journal.enabled = true;
+        draft.journal.root = root.to_string_lossy().into_owned();
+        draft.journal_project = Some(project());
+
+        let err = write_journal_project(&paths, &draft).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("symlinked project directory"),
+            "{err:#}"
+        );
+        assert!(
+            !outside.join("PROJECT.md").exists(),
+            "a symlinked project directory must not receive the file"
+        );
     }
 
     #[test]

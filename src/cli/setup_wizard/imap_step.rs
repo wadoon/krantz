@@ -13,10 +13,7 @@ use crate::config::{AccountConfig, TlsMode};
 use crate::folders;
 
 use super::draft::{Draft, starter_categories};
-use super::{
-    FailureChoice, Prompter, WizardProbes, ask_backend, failure_choice, resolve_choice,
-    store_with_terminal,
-};
+use super::{FailureChoice, Prompter, WizardProbes, ask_secret, failure_choice, resolve_choice};
 
 /// The default size limit written for a wizard-created account.
 const MAX_MESSAGE_BYTES: usize = 1_048_576;
@@ -43,8 +40,7 @@ fn add_account(
     let tls = ask_tls(p)?;
     let username = p.ask("IMAP username", None)?;
 
-    let backend = ask_backend(p)?;
-    let choice = store_with_terminal(backend, "account", &name, p)?;
+    let choice = ask_secret(p, "account", &name)?;
     let password = resolve_choice(&choice)
         .with_context(|| format!("resolving the secret for account {name:?}"))?;
 
@@ -134,12 +130,15 @@ fn edit_connection(p: &mut dyn Prompter, acct: &mut AccountConfig) -> Result<()>
     Ok(())
 }
 
-/// An account name: non-empty, `[A-Za-z0-9_-]+`, and unused in the draft.
+/// An account name: non-empty, `[A-Za-z0-9_-]+`, not leading `-`, and unused
+/// in the draft.
 fn ask_name(p: &mut dyn Prompter, draft: &Draft) -> Result<String> {
     loop {
         let name = p.ask("Account name", Some("work"))?;
         if !is_valid_account_name(&name) {
-            println!("The account name must match [A-Za-z0-9_-]+: {name:?}");
+            println!(
+                "The account name must match [A-Za-z0-9_-]+ and must not start with '-': {name:?}"
+            );
             continue;
         }
         if draft.accounts.contains_key(&name) {
@@ -152,6 +151,7 @@ fn ask_name(p: &mut dyn Prompter, draft: &Draft) -> Result<String> {
 
 fn is_valid_account_name(name: &str) -> bool {
     !name.is_empty()
+        && !name.starts_with('-')
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
@@ -690,6 +690,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_lock, program) = secret_script(dir.path(), "s3cret");
         let answers = vec![
+            Answer::Text("-work".into()),    // rejected: leading dash
             Answer::Text("bad name".into()), // rejected: space
             Answer::Text("work".into()),     // accepted name
             Answer::Text("imap.example.org".into()),
@@ -714,6 +715,16 @@ mod tests {
         assert_eq!(draft.accounts.len(), 1);
         assert_eq!(draft.accounts["work"].host, "imap.example.org");
         assert_eq!(draft.accounts["work"].port, 993);
+    }
+
+    #[test]
+    fn account_names_reject_a_leading_dash_and_other_characters() {
+        for name in ["-work", "--work", "bad name", "bad/name", ""] {
+            assert!(!is_valid_account_name(name), "{name:?} must be rejected");
+        }
+        for name in ["work", "work-2", "_work", "Work"] {
+            assert!(is_valid_account_name(name), "{name:?} must be accepted");
+        }
     }
 
     #[test]

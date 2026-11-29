@@ -372,6 +372,15 @@ pub struct Config {
     pub actions: ActionsConfig,
 }
 
+/// Reject a non-empty command vector whose first element cannot name a
+/// program; a later argument may legitimately be empty.
+fn validate_command(label: &str, cmd: &[String]) -> Result<()> {
+    if cmd.first().is_some_and(|program| program.trim().is_empty()) {
+        bail!("{label}: the command must not start with an empty program");
+    }
+    Ok(())
+}
+
 impl Config {
     /// Read and parse the config file at `path`.
     ///
@@ -413,6 +422,7 @@ impl Config {
                 self.llm.base_url
             );
         }
+        validate_command("llm.api_key_cmd", &self.llm.api_key_cmd)?;
         if self.llm.api_key_env.is_some() && !self.llm.api_key_cmd.is_empty() {
             bail!(
                 "llm.api_key_env and llm.api_key_cmd are mutually exclusive; set only one of them"
@@ -493,6 +503,10 @@ impl Config {
     }
 
     fn validate_account(&self, name: &str, account: &AccountConfig) -> Result<()> {
+        validate_command(
+            &format!("account {name}: password_cmd"),
+            &account.password_cmd,
+        )?;
         if account.watch.is_empty() {
             bail!("account {name}: watch must not be empty");
         }
@@ -524,6 +538,10 @@ impl Config {
     /// Whether `nss_db` exists and holds a matching identity is checked at
     /// startup by the NSS bridge, never from config validation.
     fn validate_smime(&self, name: &str, smime: &SmimeConfig) -> Result<()> {
+        validate_command(
+            &format!("account {name}: smime.password_cmd"),
+            &smime.password_cmd,
+        )?;
         if !smime.enabled {
             return Ok(());
         }
@@ -552,6 +570,10 @@ impl Config {
     }
 
     fn validate_calendar(&self, name: &str, calendar: &CalendarConfig) -> Result<()> {
+        validate_command(
+            &format!("calendar {name}: password_cmd"),
+            &calendar.password_cmd,
+        )?;
         if !calendar.url.ends_with('/') {
             bail!(
                 "calendar {name}: url must end with a trailing slash, got {:?}",
@@ -739,6 +761,52 @@ mod tests {
         let err = parse_error(&toml);
         assert!(err.contains("api_key_env"), "unexpected error: {err}");
         assert!(err.contains("api_key_cmd"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_command_vectors_with_an_empty_program() {
+        let mut llm = Config::parse(full_toml()).unwrap();
+        llm.llm.api_key_cmd = vec!["  ".into(), "lookup".into()];
+        let err = format!("{:#}", llm.validate().unwrap_err());
+        assert!(err.contains("api_key_cmd"), "unexpected error: {err}");
+
+        let mut account = Config::parse(full_toml()).unwrap();
+        account.accounts.get_mut("work").unwrap().password_cmd =
+            vec![String::new(), "lookup".into()];
+        let err = format!("{:#}", account.validate().unwrap_err());
+        assert!(err.contains("password_cmd"), "unexpected error: {err}");
+        assert!(err.contains("work"), "unexpected error: {err}");
+
+        let mut calendar = Config::parse(full_toml()).unwrap();
+        calendar.calendars.get_mut("personal").unwrap().password_cmd =
+            vec!["\t".into(), "lookup".into()];
+        let err = format!("{:#}", calendar.validate().unwrap_err());
+        assert!(err.contains("password_cmd"), "unexpected error: {err}");
+        assert!(err.contains("personal"), "unexpected error: {err}");
+
+        let mut smime = Config::parse(full_toml()).unwrap();
+        smime
+            .accounts
+            .get_mut("work")
+            .unwrap()
+            .smime
+            .as_mut()
+            .unwrap()
+            .password_cmd = vec![" ".into(), "lookup".into()];
+        let err = format!("{:#}", smime.validate().unwrap_err());
+        assert!(
+            err.contains("smime.password_cmd"),
+            "unexpected error: {err}"
+        );
+        assert!(err.contains("work"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn an_empty_first_argument_after_the_program_is_allowed() {
+        let mut c = Config::parse(full_toml()).unwrap();
+        c.accounts.get_mut("work").unwrap().password_cmd =
+            vec!["secret-tool".into(), String::new()];
+        c.validate().unwrap();
     }
 
     #[test]
