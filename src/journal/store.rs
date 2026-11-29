@@ -519,7 +519,7 @@ fn validate_slug(slug: &str) -> Result<()> {
 /// Validate a journal-relative path: non-empty, relative, UTF-8, no `..`,
 /// no `.` component, no root/prefix component, no backslash or control
 /// character.
-fn validate_rel(rel: &Path) -> Result<()> {
+pub(crate) fn validate_rel(rel: &Path) -> Result<()> {
     let text = rel
         .to_str()
         .ok_or_else(|| anyhow!("journal path is not UTF-8"))?;

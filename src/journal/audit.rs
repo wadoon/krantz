@@ -55,6 +55,8 @@ pub enum JournalEvent {
     AttachmentExtracted,
     /// Text extraction was attempted and failed.
     AttachmentExtractFailed,
+    /// Extracted and selected link counts were recorded (no URLs).
+    LinksRecorded,
 }
 
 impl JournalEvent {
@@ -73,6 +75,7 @@ impl JournalEvent {
             | Self::AttachmentFiled
             | Self::AttachmentExtracted
             | Self::AttachmentExtractFailed => "journal.attachment",
+            Self::LinksRecorded => "journal.link",
         }
     }
 
@@ -93,6 +96,7 @@ impl JournalEvent {
             Self::AttachmentFiled => "filed",
             Self::AttachmentExtracted => "extracted",
             Self::AttachmentExtractFailed => "extract_failed",
+            Self::LinksRecorded => "recorded",
         }
     }
 
@@ -113,6 +117,7 @@ impl JournalEvent {
             Self::AttachmentFiled => "attachment filed",
             Self::AttachmentExtracted => "attachment extracted",
             Self::AttachmentExtractFailed => "attachment extract failed",
+            Self::LinksRecorded => "links recorded",
         }
     }
 
@@ -124,6 +129,12 @@ impl JournalEvent {
     /// Whether the event is a `journal.attachment` carrying attachment detail.
     fn is_attachment(self) -> bool {
         self.kind() == "journal.attachment"
+    }
+
+    /// Whether the event is a `journal.link` carrying extracted/selected
+    /// counts.
+    fn is_link(self) -> bool {
+        self.kind() == "journal.link"
     }
 }
 
@@ -194,6 +205,10 @@ pub struct JournalDetail {
     pub extractor: Option<String>,
     /// Extraction or filing error.
     pub error: Option<String>,
+    /// Links extracted from the mail and its attachments.
+    pub links_extracted: Option<usize>,
+    /// Links the accepted page selected in `## Links`.
+    pub links_selected: Option<usize>,
 }
 
 /// Writes journal events to the shared JSONL audit and the project's
@@ -334,6 +349,12 @@ impl JournalAudit<'_> {
         if let Some(chars) = detail.text_chars {
             fields.insert("text_chars".into(), serde_json::json!(chars));
         }
+        if let Some(count) = detail.links_extracted {
+            fields.insert("links_extracted".into(), serde_json::json!(count));
+        }
+        if let Some(count) = detail.links_selected {
+            fields.insert("links_selected".into(), serde_json::json!(count));
+        }
         if detail.forced {
             fields.insert("forced".into(), serde_json::json!(true));
         }
@@ -403,6 +424,14 @@ impl JournalAudit<'_> {
             && event == JournalEvent::GuardTripped
         {
             line.push_str(&format!(" — guard {}", inline_code(guard)));
+        }
+        if event.is_link() {
+            if let Some(count) = detail.links_extracted {
+                line.push_str(&format!(" — extracted {count}"));
+            }
+            if let Some(count) = detail.links_selected {
+                line.push_str(&format!(" — selected {count}"));
+            }
         }
         if detail.forced {
             line.push_str(" — forced");
@@ -565,6 +594,8 @@ mod tests {
         "text_chars",
         "extractor",
         "error",
+        "links_extracted",
+        "links_selected",
     ];
 
     fn assert_only_allowed_keys(record: &serde_json::Value) {
@@ -1098,6 +1129,49 @@ mod tests {
             "keep me\n",
             "the symlink target must not be written"
         );
+    }
+
+    #[test]
+    fn a_link_event_records_counts_without_urls() {
+        let (tmp, dir) = project("alpha");
+        let path = tmp.path().join("audit.jsonl");
+        let mut audit = Audit::open(&path, 100_000, 2).unwrap();
+        let mut journal = JournalAudit {
+            audit: &mut audit,
+            project_dir: dir.clone(),
+        };
+        let detail = JournalDetail {
+            links_extracted: Some(7),
+            links_selected: Some(2),
+            mail_id_hash: Some("ab12cd34ef567890".into()),
+            ..JournalDetail::default()
+        };
+
+        journal
+            .log_with(
+                "2026-12-02T10:00:00Z",
+                JournalEvent::LinksRecorded,
+                Some("2026-12-01-report"),
+                "",
+                &detail,
+            )
+            .unwrap();
+
+        let record = &read_jsonl(&path)[0];
+        assert_only_allowed_keys(record);
+        assert_eq!(record["kind"], "journal.link");
+        assert_eq!(record["event"], "recorded");
+        assert_eq!(record["links_extracted"], 7);
+        assert_eq!(record["links_selected"], 2);
+        assert!(
+            !record.to_string().contains("http"),
+            "the audit record carries no URLs: {record}"
+        );
+        let markdown = read_markdown(&dir);
+        assert!(markdown.contains("links recorded"), "{markdown}");
+        assert!(markdown.contains("extracted 7"), "{markdown}");
+        assert!(markdown.contains("selected 2"), "{markdown}");
+        assert!(!markdown.contains("http"), "{markdown}");
     }
 
     #[test]

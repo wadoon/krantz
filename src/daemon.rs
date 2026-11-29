@@ -1727,9 +1727,9 @@ struct RuntimeJournal<'a> {
 }
 
 impl crate::pipeline::JournalSink for RuntimeJournal<'_> {
-    fn update(&mut self, project: &str, mail: &MailDigest, _raw: &[u8]) -> Result<()> {
+    fn update(&mut self, project: &str, mail: &MailDigest, raw: &[u8]) -> Result<()> {
         let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-        match JournalService::update(self.service, project, mail, &now) {
+        match JournalService::update(self.service, project, mail, raw, &now) {
             Ok(outcome) => {
                 log::debug!("journal update for {project:?}: {outcome:?}");
             }

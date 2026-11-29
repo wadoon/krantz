@@ -174,9 +174,9 @@ struct PollJournal<'a> {
 }
 
 impl JournalSink for PollJournal<'_> {
-    fn update(&mut self, project: &str, mail: &MailDigest, _raw: &[u8]) -> anyhow::Result<()> {
+    fn update(&mut self, project: &str, mail: &MailDigest, raw: &[u8]) -> anyhow::Result<()> {
         self.outcomes
-            .push(self.service.update(project, mail, self.now)?);
+            .push(self.service.update(project, mail, raw, self.now)?);
         Ok(())
     }
 }

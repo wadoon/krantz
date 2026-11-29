@@ -16,13 +16,14 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use super::diff::{DEFAULT_CONTEXT, unified_diff_named};
+use super::links::LinkCandidate;
 use super::service::{JournalService, UpdateOutcome};
 use crate::store::atomic;
 
@@ -76,6 +77,70 @@ pub struct PendingJournal {
     /// summary yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_summary_hash: Option<String>,
+    /// Attachments staged under `.unfiled/` when the proposal was queued.
+    /// Accept files the ones the proposal assigned to its thread; the rest
+    /// stay staged. Absent in pending files written before attachments were
+    /// journaled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<PendingAttachment>,
+    /// Link candidates extracted from the mail and its attachments. Accept
+    /// validates the stored `## Links` against this list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<LinkCandidate>,
+}
+
+/// One staged attachment recorded in a pending proposal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingAttachment {
+    /// Sanitized attachment name.
+    pub name: String,
+    /// Attachment MIME type.
+    pub mime: String,
+    /// Size in bytes.
+    pub size: usize,
+    /// SHA-256 of the staged bytes.
+    pub sha256: String,
+    /// Project-relative `.unfiled/<mail-hash>/<safe-name>` path.
+    pub staged_path: String,
+    /// Account that delivered the mail.
+    pub account: String,
+    /// Account-specific message id.
+    pub message_id: String,
+    /// RFC 3339 timestamp the attachment arrived at.
+    pub received_at: String,
+    /// True when the queued proposal assigned this attachment to the thread.
+    /// Accept files only assigned attachments; the others stay staged.
+    #[serde(default)]
+    pub assigned: bool,
+}
+
+impl PendingJournal {
+    /// Validate every staged path a queued attachment names.
+    ///
+    /// Paths are engine-generated and project-relative; a tampered pending
+    /// file must not be able to point accept at a file outside `.unfiled/`.
+    fn validate_assets(&self) -> Result<()> {
+        for attachment in &self.attachments {
+            validate_staged_path(&attachment.staged_path)?;
+        }
+        Ok(())
+    }
+}
+
+/// A staged path must be a safe project-relative path under `.unfiled/`.
+pub(crate) fn validate_staged_path(path: &str) -> Result<()> {
+    let rel = Path::new(path);
+    super::store::validate_rel(rel)?;
+    let mut components = rel.components();
+    match components.next() {
+        Some(Component::Normal(name)) if name == ".unfiled" => {}
+        _ => bail!("staged attachment path {path:?} is not under `.unfiled/`"),
+    }
+    if components.next().is_none() {
+        bail!("staged attachment path {path:?} has no staged file");
+    }
+    Ok(())
 }
 
 /// Write `p` to `<project_dir>/pending/<id>.json` and its unified diff to
@@ -90,6 +155,7 @@ pub fn write_pending(project_dir: &Path, p: &PendingJournal) -> Result<()> {
         bail!("pending id {:?} is not a safe path component", p.id);
     }
     pending_thread_id(p)?;
+    p.validate_assets()?;
 
     let dir = ensure_pending_dir(project_dir)?;
     let json_path = dir.join(format!("{}.json", p.id));
@@ -182,6 +248,7 @@ pub fn list_pending(project_dir: &Path) -> Result<Vec<PendingJournal>> {
             bail!("pending id {:?} is not a safe path component", pending.id);
         }
         pending_thread_id(&pending)?;
+        pending.validate_assets()?;
         listed.push(pending);
     }
     // Sort by the instant `created_at` denotes, not by the text: RFC 3339
@@ -250,6 +317,7 @@ pub fn read_pending(project_dir: &Path, id: &str) -> Result<PendingJournal> {
         );
     }
     pending_thread_id(&pending)?;
+    pending.validate_assets()?;
     Ok(pending)
 }
 
@@ -462,6 +530,8 @@ mod tests {
             mail_id_hash: Some("ab12cd34ef567890".into()),
             base_thread_hash: None,
             base_summary_hash: None,
+            attachments: Vec::new(),
+            links: Vec::new(),
         }
     }
 
@@ -549,6 +619,74 @@ mod tests {
             "a legacy proposal has no pinned base"
         );
         assert!(parsed.base_summary_hash.is_none());
+        assert!(parsed.attachments.is_empty());
+        assert!(parsed.links.is_empty());
+    }
+
+    #[test]
+    fn staged_attachments_and_link_candidates_round_trip() {
+        let (_tmp, dir) = fixture();
+        let mut p = pending("review-1");
+        p.attachments = vec![PendingAttachment {
+            name: "notes.txt".into(),
+            mime: "text/plain".into(),
+            size: 12,
+            sha256: "a".repeat(64),
+            staged_path: ".unfiled/ab12cd34/notes.txt".into(),
+            account: "work".into(),
+            message_id: "<m@example.org>".into(),
+            received_at: "2026-11-29T12:00:00Z".into(),
+            assigned: true,
+        }];
+        p.links = vec![LinkCandidate {
+            url: "https://example.org/design".into(),
+            canonical: "https://example.org/design".into(),
+            label: Some("design".into()),
+            source: "mail:ab12cd34".into(),
+            context: "the design".into(),
+        }];
+        write_pending(&dir, &p).unwrap();
+
+        let parsed = read_pending(&dir, "review-1").unwrap();
+        assert_eq!(parsed.attachments, p.attachments);
+        assert_eq!(parsed.links, p.links);
+    }
+
+    #[test]
+    fn a_staged_path_outside_unfiled_is_refused() {
+        let (_tmp, dir) = fixture();
+        for staged_path in [
+            ".unfiled",
+            ".unfiled-x/notes.txt",
+            "notes.txt",
+            ".unfiled/../outside.txt",
+            "/tmp/notes.txt",
+            ".unfiled/nested/../../outside.txt",
+        ] {
+            let mut p = pending("review-1");
+            let mut record = pending_attachment();
+            record.staged_path = staged_path.into();
+            p.attachments = vec![record];
+            assert!(
+                write_pending(&dir, &p).is_err(),
+                "staged path {staged_path:?} was accepted"
+            );
+        }
+        assert!(!dir.join("pending").exists());
+    }
+
+    fn pending_attachment() -> PendingAttachment {
+        PendingAttachment {
+            name: "notes.txt".into(),
+            mime: "text/plain".into(),
+            size: 4,
+            sha256: "a".repeat(64),
+            staged_path: ".unfiled/ab12cd34/notes.txt".into(),
+            account: "work".into(),
+            message_id: "<m@example.org>".into(),
+            received_at: "2026-11-29T12:00:00Z".into(),
+            assigned: true,
+        }
     }
 
     #[test]

@@ -437,6 +437,8 @@ fn pending_for(id: &str, path: &str, thread: String, summary: String) -> Pending
         mail_id_hash: None,
         base_thread_hash: None,
         base_summary_hash: None,
+        attachments: Vec::new(),
+        links: Vec::new(),
     }
 }
 

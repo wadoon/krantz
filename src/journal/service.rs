@@ -26,13 +26,23 @@ use sha2::Digest;
 
 use crate::audit::{Audit, message_id_hash};
 use crate::config::JournalConfig;
+use crate::journal::attach::{
+    AttachmentCaps, AttachmentData, AttachmentSource, extract_text, file_attachment,
+    normalize_doc_stem, stage_unfiled, write_attachment_indexes,
+};
 use crate::journal::audit::{DecisionSource, JournalAudit, JournalDetail, JournalEvent};
 use crate::journal::guard::{GuardFailure, GuardLimits, GuardMode, check_summary, check_thread};
+use crate::journal::links::{
+    LinkCandidate, append_links_jsonl, cap_mail_links, extract_links, render_links_md,
+    selected_links, validate_selected,
+};
 use crate::journal::model::{
-    JOURNAL_PROMPT_VERSION, JournalModel, JournalProposal, JournalRequest, MailDigest,
+    AttachmentInput, JOURNAL_PROMPT_VERSION, JournalModel, JournalProposal, JournalRequest,
+    MailDigest,
 };
 use crate::journal::pending::{
-    PendingJournal, pending_thread_id, read_pending, remove_pending, write_pending,
+    PendingAttachment, PendingJournal, pending_thread_id, read_pending, remove_pending,
+    write_pending,
 };
 use crate::journal::registry::{JournalRegistry, Project};
 use crate::journal::store::{JournalStore, render_index};
@@ -64,6 +74,58 @@ pub enum UpdateOutcome {
     Failed,
 }
 
+/// One attachment collected from the raw mail, staged under `.unfiled/`.
+///
+/// The bytes live in [`AttachmentData`]; `staged` is the project-relative
+/// path the bytes were written to. Text is extracted once, before the model
+/// call, and reused for the sidecar on filing.
+struct StagedAttachment {
+    data: AttachmentData,
+    /// Project-relative `.unfiled/<mail-hash>/<safe-name>` path.
+    staged: String,
+    text: Option<String>,
+    extractor: String,
+    error: Option<String>,
+    account: String,
+    message_id: String,
+    received_at: String,
+}
+
+impl StagedAttachment {
+    /// The model-facing digest of this attachment.
+    ///
+    /// Excerpts are omitted when `[journal] send_attachment_text = false`;
+    /// metadata is always included.
+    fn input(&self, cfg: &JournalConfig) -> AttachmentInput {
+        AttachmentInput {
+            name: self.data.name.clone(),
+            mime: self.data.mime.clone(),
+            size: self.data.size,
+            sha256: self.data.sha256.clone(),
+            text_excerpt: if cfg.send_attachment_text {
+                self.text.clone()
+            } else {
+                None
+            },
+        }
+    }
+
+    /// The pending record for this attachment.
+    fn pending(&self, assigned: bool) -> PendingAttachment {
+        PendingAttachment {
+            name: self.data.name.clone(),
+            mime: self.data.mime.clone(),
+            size: self.data.size,
+            sha256: self.data.sha256.clone(),
+            staged_path: self.staged.clone(),
+            account: self.account.clone(),
+            message_id: self.message_id.clone(),
+            received_at: self.received_at.clone(),
+            assigned,
+        }
+    }
+}
+
 /// One proposal after target resolution, ready for the shared
 /// validate-snapshot-write transaction.
 struct Proposal<'a> {
@@ -90,6 +152,12 @@ struct Proposal<'a> {
     /// True when a human explicitly forced a review past the shrink/stale
     /// checks.
     forced: bool,
+    /// Attachments staged for this update.
+    attachments: &'a [StagedAttachment],
+    /// Names of the staged attachments the proposal assigned to the thread.
+    assigned: &'a [String],
+    /// Link candidates extracted from this mail and its attachments.
+    links: &'a [LinkCandidate],
 }
 
 /// Result of the shared validate-snapshot-write transaction.
@@ -177,6 +245,7 @@ impl JournalService {
         &mut self,
         project_slug: &str,
         mail: &MailDigest,
+        raw: &[u8],
         now: &str,
     ) -> Result<UpdateOutcome> {
         let Some(project) = self.registry.get(project_slug).cloned() else {
@@ -212,6 +281,23 @@ impl JournalService {
                 );
             }
         };
+
+        // Bytes are staged before the model runs. A model or guard failure
+        // leaves them under `.unfiled/`; only an accepted update files and
+        // removes them.
+        let staged = match self.stage_attachments(&project, mail, raw, &mail_id_hash, now) {
+            Ok(staged) => staged,
+            Err(err) => {
+                return self.fail(
+                    &project,
+                    now,
+                    Some(&mail_id_hash),
+                    &format!("staging attachments: {err:#}"),
+                );
+            }
+        };
+        let links = collect_link_candidates(mail, &staged, &mail_id_hash);
+
         let index = render_index(&project, &threads, now);
         let request = JournalRequest {
             project: project.clone(),
@@ -219,12 +305,13 @@ impl JournalService {
             index,
             threads: rank_threads(&threads, mail),
             mail: mail.clone(),
-            attachments: Vec::new(),
-            links: Vec::new(),
+            attachments: staged.iter().map(|a| a.input(&self.cfg)).collect(),
+            links: links.clone(),
         };
         let proposal = match self.model.propose(&request) {
             Ok(proposal) => proposal,
             Err(err) => {
+                self.audit_unfiled(&project, now, &staged, &mail_id_hash);
                 return self.fail(
                     &project,
                     now,
@@ -234,10 +321,24 @@ impl JournalService {
             }
         };
 
+        let assigned = match assigned_names(&staged, &proposal.attachments) {
+            Ok(assigned) => assigned,
+            Err(err) => {
+                self.audit_unfiled(&project, now, &staged, &mail_id_hash);
+                return self.fail(
+                    &project,
+                    now,
+                    Some(&mail_id_hash),
+                    &format!("the model assigned an unknown attachment: {err:#}"),
+                );
+            }
+        };
+
         let new_thread = proposal.thread == "new";
         let (thread_id, thread_markdown) = if new_thread {
             let title = proposal.thread_title.as_deref().unwrap_or_default();
             if title.trim().is_empty() {
+                self.audit_unfiled(&project, now, &staged, &mail_id_hash);
                 return self.fail(
                     &project,
                     now,
@@ -247,6 +348,7 @@ impl JournalService {
             }
             let slug = slugify(title);
             if slug.is_empty() {
+                self.audit_unfiled(&project, now, &staged, &mail_id_hash);
                 return self.fail(
                     &project,
                     now,
@@ -260,6 +362,7 @@ impl JournalService {
         } else {
             let id = proposal.thread.clone();
             if !super::guard::is_safe_thread_id(&id) {
+                self.audit_unfiled(&project, now, &staged, &mail_id_hash);
                 return self.fail(
                     &project,
                     now,
@@ -279,6 +382,9 @@ impl JournalService {
                     &summary,
                     GuardFailure::UnknownThread,
                     proposal.note.as_deref(),
+                    &staged,
+                    &assigned,
+                    &links,
                 );
             }
             (id, proposal.thread_markdown.clone())
@@ -300,6 +406,9 @@ impl JournalService {
                 mail_id_hash: Some(&mail_id_hash),
                 pending_id: None,
                 forced: false,
+                attachments: &staged,
+                assigned: &assigned,
+                links: &links,
             },
         ) {
             ApplyOutcome::Applied { new_thread } => Ok(UpdateOutcome::Applied {
@@ -317,6 +426,9 @@ impl JournalService {
                 &summary,
                 failure,
                 proposal.note.as_deref(),
+                &staged,
+                &assigned,
+                &links,
             ),
             ApplyOutcome::Failed => Ok(UpdateOutcome::Failed),
         }
@@ -423,6 +535,16 @@ impl JournalService {
             );
         }
 
+        // A queued proposal may have staged attachments. The page they were
+        // extracted for is only applied when every one of them can still be
+        // read back and verified; otherwise nothing is written and the queue
+        // stays resolvable.
+        let staged = self.restore_pending_attachments(&project, &pending)?;
+        let assigned: Vec<String> = staged
+            .iter()
+            .map(|attachment| attachment.data.name.clone())
+            .collect();
+
         match self.apply_proposal(
             &project,
             now,
@@ -439,6 +561,9 @@ impl JournalService {
                 mail_id_hash: pending.mail_id_hash.as_deref(),
                 pending_id: Some(&pending.id),
                 forced: force,
+                attachments: &staged,
+                assigned: &assigned,
+                links: &pending.links,
             },
         ) {
             ApplyOutcome::Applied { new_thread } => {
@@ -544,6 +669,380 @@ impl JournalService {
         Ok(project)
     }
 
+    /// Collect and stage this mail's attachments before the model runs.
+    ///
+    /// Nothing is ever deleted here: bytes land under `.unfiled/` and only an
+    /// accepted update files and removes them. An empty `raw` (a synthetic
+    /// `journal add` update) has no attachments to collect.
+    fn stage_attachments(
+        &mut self,
+        project: &Project,
+        mail: &MailDigest,
+        raw: &[u8],
+        mail_id_hash: &str,
+        now: &str,
+    ) -> Result<Vec<StagedAttachment>> {
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let caps = AttachmentCaps {
+            max_file: self.cfg.max_attachment_bytes,
+            max_mail: self.cfg.max_mail_attachment_bytes,
+            max_count: self.cfg.max_attachments_per_mail,
+        };
+        let collected = crate::journal::attach::collect(raw, &caps)?;
+        let mut staged = Vec::with_capacity(collected.len());
+        for data in collected {
+            let path = stage_unfiled(&self.store, project, mail_id_hash, &data)
+                .with_context(|| format!("staging attachment {:?}", data.name))?;
+            let relative = project_relative(project, &path)?;
+
+            let detail = attachment_detail(&data, &relative, Some(mail_id_hash));
+            if let Err(err) = self.log(
+                project,
+                now,
+                JournalEvent::AttachmentStored,
+                None,
+                "staged before the journal model",
+                &detail,
+            ) {
+                log::warn!("journal attachment audit failed after staging: {err:#}");
+            }
+
+            let extract = extract_text(&data, &self.cfg);
+            let mut extract_detail = attachment_detail(&data, &relative, Some(mail_id_hash));
+            extract_detail.extractor = Some(extract.extractor.clone());
+            if let Some(error) = &extract.error {
+                extract_detail.error = Some(error.clone());
+                if let Err(err) = self.log(
+                    project,
+                    now,
+                    JournalEvent::AttachmentExtractFailed,
+                    None,
+                    "text extraction failed",
+                    &extract_detail,
+                ) {
+                    log::warn!("journal extraction audit failed: {err:#}");
+                }
+            } else if let Some(text) = &extract.text {
+                extract_detail.text_chars = Some(text.chars().count());
+                if let Err(err) = self.log(
+                    project,
+                    now,
+                    JournalEvent::AttachmentExtracted,
+                    None,
+                    "text extracted",
+                    &extract_detail,
+                ) {
+                    log::warn!("journal extraction audit failed: {err:#}");
+                }
+            }
+
+            staged.push(StagedAttachment {
+                data,
+                staged: relative,
+                text: extract.text,
+                extractor: extract.extractor,
+                error: extract.error,
+                account: mail.account.clone(),
+                message_id: mail.message_id.clone(),
+                received_at: now.to_owned(),
+            });
+        }
+        Ok(staged)
+    }
+
+    /// Record that every staged attachment is still unfiled.
+    fn audit_unfiled(
+        &mut self,
+        project: &Project,
+        now: &str,
+        staged: &[StagedAttachment],
+        mail_id_hash: &str,
+    ) {
+        for attachment in staged {
+            let detail =
+                attachment_detail(&attachment.data, &attachment.staged, Some(mail_id_hash));
+            if let Err(err) = self.log(
+                project,
+                now,
+                JournalEvent::AttachmentUnfiled,
+                None,
+                "left under .unfiled for a later update",
+                &detail,
+            ) {
+                log::warn!("journal unfiled audit failed: {err:#}");
+            }
+        }
+    }
+
+    /// Read and verify the staged attachments a queued proposal assigned.
+    ///
+    /// A staged file that vanished or changed is an error: accepting must not
+    /// write a page while silently dropping the bytes it was computed with.
+    fn restore_pending_attachments(
+        &self,
+        project: &Project,
+        pending: &PendingJournal,
+    ) -> Result<Vec<StagedAttachment>> {
+        let mut restored = Vec::new();
+        for record in pending.attachments.iter().filter(|record| record.assigned) {
+            ensure_staged_parents(project, &record.staged_path)?;
+            let path = project.dir.join(&record.staged_path);
+            let metadata = fs::symlink_metadata(&path).with_context(|| {
+                format!(
+                    "reading staged attachment {} for pending proposal {}",
+                    path.display(),
+                    pending.id
+                )
+            })?;
+            if metadata.file_type().is_symlink() {
+                bail!("refusing symlinked staged attachment {}", path.display());
+            }
+            if !metadata.is_file() {
+                bail!("staged attachment path {} is not a file", path.display());
+            }
+            let bytes = fs::read(&path)
+                .with_context(|| format!("reading staged attachment {}", path.display()))?;
+            if bytes.len() != record.size {
+                bail!(
+                    "staged attachment {} changed size ({} bytes, expected {})",
+                    path.display(),
+                    bytes.len(),
+                    record.size
+                );
+            }
+            let sha256 = hex::encode(sha2::Sha256::digest(&bytes));
+            if !sha256.eq_ignore_ascii_case(&record.sha256) {
+                bail!(
+                    "staged attachment {} no longer matches its recorded SHA-256",
+                    path.display()
+                );
+            }
+            let data = AttachmentData {
+                name: record.name.clone(),
+                mime: record.mime.clone(),
+                size: bytes.len(),
+                sha256: record.sha256.clone(),
+                bytes,
+            };
+            let extract = extract_text(&data, &self.cfg);
+            restored.push(StagedAttachment {
+                data,
+                staged: record.staged_path.clone(),
+                text: extract.text,
+                extractor: extract.extractor,
+                error: extract.error,
+                account: record.account.clone(),
+                message_id: record.message_id.clone(),
+                received_at: record.received_at.clone(),
+            });
+        }
+        Ok(restored)
+    }
+
+    /// File assigned attachments, rebuild generated indexes, record links,
+    /// and audit the asset events of one accepted update.
+    ///
+    /// This runs only after the page has been published. Every failure here
+    /// is audited and logged, never rolled back: the page is already the
+    /// durable result, and a staged attachment is left under `.unfiled/`
+    /// rather than deleted.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_assets(
+        &mut self,
+        project: &Project,
+        now: &str,
+        thread_id: &str,
+        thread_markdown: &str,
+        attachments: &[StagedAttachment],
+        assigned: &[String],
+        links: &[LinkCandidate],
+        mail_id_hash: Option<&str>,
+    ) {
+        for attachment in attachments
+            .iter()
+            .filter(|attachment| assigned.iter().any(|name| name == &attachment.data.name))
+        {
+            let source = AttachmentSource {
+                account: attachment.account.clone(),
+                message_id: attachment.message_id.clone(),
+                mail_id_hash: mail_id_hash.unwrap_or_default().to_owned(),
+                received_at: attachment.received_at.clone(),
+                thread: thread_id.to_owned(),
+            };
+            match file_attachment(
+                &self.store,
+                project,
+                &source,
+                &attachment.data,
+                attachment.text.as_deref(),
+                &self.cfg,
+            ) {
+                Ok(filed) => {
+                    let relative = project_relative(project, &filed.path).ok();
+                    let event = if filed.duplicate {
+                        JournalEvent::AttachmentDuplicate
+                    } else {
+                        JournalEvent::AttachmentVersioned
+                    };
+                    let mut detail =
+                        attachment_detail(&attachment.data, &attachment.staged, mail_id_hash);
+                    detail.document = Some(filed.document.clone());
+                    detail.version = Some(filed.version);
+                    detail.path = relative.clone();
+                    detail.extractor = Some(attachment.extractor.clone());
+                    detail.text_chars = attachment.text.as_ref().map(|text| text.chars().count());
+                    let note = if filed.duplicate {
+                        "identical bytes already recorded"
+                    } else {
+                        "filed under the selected thread"
+                    };
+                    if let Err(err) = self.log(project, now, event, Some(thread_id), note, &detail)
+                    {
+                        log::warn!("journal attachment audit failed after filing: {err:#}");
+                    }
+                    let mut filed_detail = detail.clone();
+                    filed_detail.path = relative;
+                    if let Err(err) = self.log(
+                        project,
+                        now,
+                        JournalEvent::AttachmentFiled,
+                        Some(thread_id),
+                        "filed from the accepted update",
+                        &filed_detail,
+                    ) {
+                        log::warn!("journal attachment audit failed after filing: {err:#}");
+                    }
+                    // The bytes are filed and recorded; only now is the
+                    // staged copy safe to remove.
+                    let staged_path = project.dir.join(&attachment.staged);
+                    if let Err(err) = remove_if_exists(&staged_path) {
+                        log::warn!(
+                            "removing staged attachment {} failed: {err:#}",
+                            staged_path.display()
+                        );
+                    }
+                }
+                Err(err) => {
+                    let mut detail =
+                        attachment_detail(&attachment.data, &attachment.staged, mail_id_hash);
+                    detail.error = Some(format!("{err:#}"));
+                    let note = format!("filing attachment {:?}: {err:#}", attachment.data.name);
+                    if let Err(audit_err) = self.log(
+                        project,
+                        now,
+                        JournalEvent::Error,
+                        Some(thread_id),
+                        &note,
+                        &detail,
+                    ) {
+                        log::warn!("journal attachment error audit failed: {audit_err:#}");
+                    }
+                    log::warn!(
+                        "journal attachment {:?} was not filed and stays staged: {err:#}",
+                        attachment.data.name
+                    );
+                }
+            }
+        }
+
+        // An attachment the proposal did not assign to the selected thread
+        // stays under `.unfiled/` for a later update. It is never deleted,
+        // and the audit says why.
+        for attachment in attachments
+            .iter()
+            .filter(|attachment| !assigned.iter().any(|name| name == &attachment.data.name))
+        {
+            let detail = attachment_detail(&attachment.data, &attachment.staged, mail_id_hash);
+            if let Err(err) = self.log(
+                project,
+                now,
+                JournalEvent::AttachmentUnfiled,
+                Some(thread_id),
+                "not assigned to this thread; left under .unfiled",
+                &detail,
+            ) {
+                log::warn!("journal unfiled audit failed: {err:#}");
+            }
+        }
+
+        if let Err(err) = write_attachment_indexes(&self.store, project) {
+            let detail = JournalDetail {
+                error: Some(format!("{err:#}")),
+                mail_id_hash: mail_id_hash.map(str::to_owned),
+                ..JournalDetail::default()
+            };
+            if let Err(audit_err) = self.log(
+                project,
+                now,
+                JournalEvent::Error,
+                Some(thread_id),
+                "writing attachment indexes failed",
+                &detail,
+            ) {
+                log::warn!("journal index error audit failed: {audit_err:#}");
+            }
+            log::warn!("journal attachment indexes failed after filing: {err:#}");
+        }
+
+        let selected = selected_links(thread_markdown);
+        if !links.is_empty()
+            && let Err(err) = append_links_jsonl(&project.dir, links, &selected, Some(thread_id))
+        {
+            let detail = JournalDetail {
+                error: Some(format!("{err:#}")),
+                mail_id_hash: mail_id_hash.map(str::to_owned),
+                ..JournalDetail::default()
+            };
+            if let Err(audit_err) = self.log(
+                project,
+                now,
+                JournalEvent::Error,
+                Some(thread_id),
+                "appending links.jsonl failed",
+                &detail,
+            ) {
+                log::warn!("journal link error audit failed: {audit_err:#}");
+            }
+            log::warn!("journal links.jsonl append failed: {err:#}");
+        }
+
+        // LINKS.md is generated from the pages themselves, so a record
+        // failure above cannot make the index claim a different selection.
+        match self.store.threads(&project.slug) {
+            Ok(threads) => {
+                let text = render_links_md(project, &threads);
+                if let Err(err) =
+                    self.store
+                        .write_atomic(&project.slug, Path::new("LINKS.md"), text.as_bytes())
+                {
+                    log::warn!("writing LINKS.md failed: {err:#}");
+                }
+            }
+            Err(err) => log::warn!("reading threads for LINKS.md failed: {err:#}"),
+        }
+
+        if !links.is_empty() || !selected.is_empty() {
+            let detail = JournalDetail {
+                links_extracted: Some(links.len()),
+                links_selected: Some(selected.len()),
+                mail_id_hash: mail_id_hash.map(str::to_owned),
+                ..JournalDetail::default()
+            };
+            if let Err(err) = self.log(
+                project,
+                now,
+                JournalEvent::LinksRecorded,
+                Some(thread_id),
+                "",
+                &detail,
+            ) {
+                log::warn!("journal link audit failed: {err:#}");
+            }
+        }
+    }
+
     /// Validate, snapshot, write, index, and audit one resolved proposal.
     ///
     /// This is the single transaction shared by the automatic path and the
@@ -586,6 +1085,11 @@ impl JournalService {
             &self.limits,
             mode,
         ) {
+            return ApplyOutcome::Refused { failure };
+        }
+        // Every URL in `## Links` must be one this mail or its attachments
+        // actually carried. An invented URL is a guard trip, never a write.
+        if let Err(failure) = validate_selected(proposal.thread_markdown, proposal.links) {
             return ApplyOutcome::Refused { failure };
         }
 
@@ -688,6 +1192,20 @@ impl JournalService {
             return ApplyOutcome::Failed;
         }
 
+        // The page and INDEX.md are now published. Assets are filed and their
+        // generated indexes/records rebuilt here; a later failure is audited
+        // but does not turn a durable page into a rollback.
+        self.publish_assets(
+            project,
+            now,
+            proposal.thread_id,
+            proposal.thread_markdown,
+            proposal.attachments,
+            proposal.assigned,
+            proposal.links,
+            proposal.mail_id_hash,
+        );
+
         let (added, removed) = line_changes(previous_thread, proposal.thread_markdown);
         let detail = JournalDetail {
             added,
@@ -787,6 +1305,9 @@ impl JournalService {
         current_summary: &str,
         failure: GuardFailure,
         note: Option<&str>,
+        staged: &[StagedAttachment],
+        assigned: &[String],
+        links: &[LinkCandidate],
     ) -> Result<UpdateOutcome> {
         let id = next_pending_id(&project.dir, thread_id);
         let previous = threads
@@ -816,6 +1337,13 @@ impl JournalService {
             mail_id_hash: Some(mail_id_hash.to_owned()),
             base_thread_hash,
             base_summary_hash,
+            attachments: staged
+                .iter()
+                .map(|attachment| {
+                    attachment.pending(assigned.iter().any(|name| name == &attachment.data.name))
+                })
+                .collect(),
+            links: links.to_vec(),
         };
         if let Err(err) = write_pending(&project.dir, &pending) {
             return self.fail(
@@ -825,6 +1353,8 @@ impl JournalService {
                 &format!("writing the pending proposal: {err:#}"),
             );
         }
+
+        self.audit_unfiled(project, now, staged, mail_id_hash);
 
         let reason = failure.to_string();
         let detail = JournalDetail {
@@ -901,6 +1431,113 @@ impl JournalService {
         };
         journal.log_with(now, event, thread, note, detail)
     }
+}
+
+/// Audit detail shared by every attachment event.
+fn attachment_detail(
+    data: &AttachmentData,
+    path: &str,
+    mail_id_hash: Option<&str>,
+) -> JournalDetail {
+    JournalDetail {
+        document: Some(normalize_doc_stem(&data.name)),
+        sha: Some(data.sha256.clone()),
+        mime: Some(data.mime.clone()),
+        size: Some(data.size as u64),
+        path: Some(path.to_owned()),
+        mail_id_hash: mail_id_hash.map(str::to_owned),
+        ..JournalDetail::default()
+    }
+}
+
+/// Require every directory between the project and a staged file to be a
+/// real directory, never a symlink.
+///
+/// The staged path itself is checked when read; this closes the window in
+/// which an intermediate `.unfiled/<hash>` directory is swapped for a
+/// symlink after the proposal was queued.
+fn ensure_staged_parents(project: &Project, staged_path: &str) -> Result<()> {
+    let parent = Path::new(staged_path)
+        .parent()
+        .ok_or_else(|| anyhow!("staged attachment path {staged_path:?} has no directory"))?;
+    let mut current = project.dir.clone();
+    for component in parent.components() {
+        let std::path::Component::Normal(name) = component else {
+            bail!("staged attachment path {staged_path:?} has a non-normal component");
+        };
+        current.push(name);
+        let metadata = fs::symlink_metadata(&current)
+            .with_context(|| format!("reading metadata of {}", current.display()))?;
+        if metadata.file_type().is_symlink() {
+            bail!("refusing symlinked staged directory {}", current.display());
+        }
+        if !metadata.is_dir() {
+            bail!("staged path {} is not a directory", current.display());
+        }
+    }
+    Ok(())
+}
+
+/// The project-relative string of a generated absolute journal path.
+fn project_relative(project: &Project, path: &Path) -> Result<String> {
+    let relative = path.strip_prefix(&project.dir).with_context(|| {
+        format!(
+            "generated path {} is outside project {}",
+            path.display(),
+            project.dir.display()
+        )
+    })?;
+    relative
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("generated path {} is not UTF-8", path.display()))
+}
+
+/// Extract links from the mail body and every attachment's text.
+///
+/// Body text is the digest the model sees, so `send_body = false` (empty
+/// body) also keeps body links out of the prompt. Attachment text is the same
+/// text used for the sidecar; a failed or unsupported extraction contributes
+/// no links.
+fn collect_link_candidates(
+    mail: &MailDigest,
+    staged: &[StagedAttachment],
+    mail_id_hash: &str,
+) -> Vec<LinkCandidate> {
+    let source = format!("mail:{mail_id_hash}");
+    let mut candidates = extract_links(&mail.body, None, &source);
+    for attachment in staged {
+        if let Some(text) = &attachment.text {
+            candidates.extend(extract_links(
+                text,
+                None,
+                &format!("attachment:{}", attachment.data.name),
+            ));
+        }
+    }
+    cap_mail_links(candidates)
+}
+
+/// Normalize the model's attachment names against the staged set.
+///
+/// An unknown name is an error rather than silently dropped: the model meant
+/// to file an attachment, and silently ignoring it would strand the bytes
+/// without telling anyone why.
+fn assigned_names(staged: &[StagedAttachment], requested: &[String]) -> Result<Vec<String>> {
+    let mut assigned = Vec::new();
+    for raw in requested {
+        let name = raw.trim();
+        if name.is_empty() {
+            bail!("attachment names must not be empty");
+        }
+        if !staged.iter().any(|attachment| attachment.data.name == name) {
+            bail!("unknown attachment {name:?}: it was not collected from this mail");
+        }
+        if !assigned.iter().any(|seen: &String| seen == name) {
+            assigned.push(name.to_owned());
+        }
+    }
+    Ok(assigned)
 }
 
 /// The `YYYY-MM-DD` date of an update timestamp.
@@ -1241,6 +1878,15 @@ mod tests {
                 .collect()
         }
 
+        /// Parsed `links.jsonl` records.
+        fn links(&self) -> Vec<Value> {
+            fs::read_to_string(self.dir.join("links.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
         /// Every `history/<stamp>/<rel>` copy, oldest first.
         fn snapshots(&self, rel: &str) -> Vec<PathBuf> {
             let history = self.dir.join("history");
@@ -1274,6 +1920,20 @@ mod tests {
         )
     }
 
+    fn thread_markdown_with_links(id: &str, title: &str, summary: &str, links: &[&str]) -> String {
+        let base = thread_markdown_on(id, title, summary, "2026-11-29");
+        let replaced = base.replace("## Links\n\n- none\n", "");
+        let mut links_section = String::from("## Links\n\n");
+        if links.is_empty() {
+            links_section.push_str("- none\n");
+        } else {
+            for url in links {
+                links_section.push_str(&format!("- <{url}>\n"));
+            }
+        }
+        format!("{replaced}{links_section}")
+    }
+
     fn summary_markdown(status: &str) -> String {
         format!("# Krantz\n\n## Status\n\n{status}\n\n## Focus\n\nIMAP timeouts.\n")
     }
@@ -1293,9 +1953,51 @@ mod tests {
         }
     }
 
+    fn mail_with(message_id: &str, body: &str) -> MailDigest {
+        MailDigest {
+            message_id: message_id.into(),
+            body: body.into(),
+            ..mail()
+        }
+    }
+
+    /// A raw MIME message with an optional text body and attachments.
+    ///
+    /// `attachments` are `(name, mime, contents)` and are all valid MIME
+    /// parts; contents are inserted verbatim so tests can use text, HTML or
+    /// arbitrary bytes.
+    fn raw_mail(body: &str, attachments: &[(&str, &str, &str)]) -> Vec<u8> {
+        let mut raw = String::from(
+            "From: Alice <alice@example.org>\r\n\
+             To: me@example.org\r\n\
+             Subject: IMAP timeouts\r\n\
+             Message-ID: <imap-timeouts@example.org>\r\n\
+             Date: Sun, 29 Nov 2026 09:00:00 +0100\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"fixture-boundary\"\r\n\
+             \r\n",
+        );
+        raw.push_str("--fixture-boundary\r\n");
+        raw.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\n");
+        raw.push_str(body);
+        raw.push_str("\r\n");
+        for (name, mime, contents) in attachments {
+            raw.push_str("--fixture-boundary\r\n");
+            raw.push_str(&format!("Content-Type: {mime}; name=\"{name}\"\r\n"));
+            raw.push_str(&format!(
+                "Content-Disposition: attachment; filename=\"{name}\"\r\n\r\n"
+            ));
+            raw.push_str(contents);
+            raw.push_str("\r\n");
+        }
+        raw.push_str("--fixture-boundary--\r\n");
+        raw.into_bytes()
+    }
+
     struct FakeModel {
         reply: std::result::Result<JournalProposal, String>,
         seen: Option<Rc<RefCell<Vec<Vec<String>>>>>,
+        requests: Option<Rc<RefCell<Vec<JournalRequest>>>>,
     }
 
     impl FakeModel {
@@ -1303,6 +2005,7 @@ mod tests {
             Self {
                 reply: Ok(proposal),
                 seen: None,
+                requests: None,
             }
         }
 
@@ -1312,8 +2015,23 @@ mod tests {
                 Self {
                     reply: Ok(proposal),
                     seen: Some(Rc::clone(&seen)),
+                    requests: None,
                 },
                 seen,
+            )
+        }
+
+        /// A model that answers with `proposal` and records every request it
+        /// saw, so tests can inspect the attachment/link digest.
+        fn capturing(proposal: JournalProposal) -> (Self, Rc<RefCell<Vec<JournalRequest>>>) {
+            let requests = Rc::new(RefCell::new(Vec::new()));
+            (
+                Self {
+                    reply: Ok(proposal),
+                    seen: None,
+                    requests: Some(Rc::clone(&requests)),
+                },
+                requests,
             )
         }
 
@@ -1321,6 +2039,7 @@ mod tests {
             Self {
                 reply: Err(message.into()),
                 seen: None,
+                requests: None,
             }
         }
     }
@@ -1334,6 +2053,9 @@ mod tests {
             if let Some(seen) = &self.seen {
                 seen.borrow_mut()
                     .push(req.threads.iter().map(|thread| thread.id.clone()).collect());
+            }
+            if let Some(requests) = &self.requests {
+                requests.borrow_mut().push(req.clone());
             }
             match &self.reply {
                 Ok(proposal) => Ok(proposal.clone()),
@@ -1394,6 +2116,8 @@ mod tests {
             mail_id_hash: Some("fixture-hash".into()),
             base_thread_hash: None,
             base_summary_hash: None,
+            attachments: Vec::new(),
+            links: Vec::new(),
         }
     }
 
@@ -1409,7 +2133,7 @@ mod tests {
         ));
         let mut service = fx.service(Box::new(model));
 
-        let outcome = service.update("krantz", &mail(), NOW).unwrap();
+        let outcome = service.update("krantz", &mail(), b"", NOW).unwrap();
 
         assert_eq!(
             outcome,
@@ -1471,7 +2195,7 @@ mod tests {
         ));
         let mut service = fx.service(Box::new(model));
 
-        let outcome = service.update("krantz", &mail(), NOW).unwrap();
+        let outcome = service.update("krantz", &mail(), b"", NOW).unwrap();
 
         assert_eq!(
             outcome,
@@ -1520,7 +2244,7 @@ mod tests {
         ));
         let mut service = fx.service(Box::new(model));
 
-        let outcome = service.update("krantz", &mail(), NOW).unwrap();
+        let outcome = service.update("krantz", &mail(), b"", NOW).unwrap();
 
         let UpdateOutcome::Queued { id, reason } = outcome else {
             panic!("expected a queued proposal, got {outcome:?}");
@@ -1616,7 +2340,7 @@ mod tests {
         ));
         let mut service = fx.service(Box::new(model));
 
-        let outcome = service.update("krantz", &mail(), NOW).unwrap();
+        let outcome = service.update("krantz", &mail(), b"", NOW).unwrap();
 
         match outcome {
             UpdateOutcome::Queued { reason, .. } => {
@@ -1642,7 +2366,7 @@ mod tests {
         ));
         let mut service = fx.service(Box::new(model));
 
-        let outcome = service.update("krantz", &mail(), NOW).unwrap();
+        let outcome = service.update("krantz", &mail(), b"", NOW).unwrap();
 
         match outcome {
             UpdateOutcome::Queued { reason, .. } => {
@@ -1668,7 +2392,7 @@ mod tests {
         ));
         let mut service = fx.service(Box::new(model));
 
-        let outcome = service.update("krantz", &mail(), NOW).unwrap();
+        let outcome = service.update("krantz", &mail(), b"", NOW).unwrap();
 
         assert_eq!(
             outcome,
@@ -1691,7 +2415,7 @@ mod tests {
 
         assert!(
             service
-                .update("krantz", &mail(), "not a timestamp")
+                .update("krantz", &mail(), b"", "not a timestamp")
                 .is_err()
         );
         assert!(!fx.exists("INDEX.md"));
@@ -1709,7 +2433,7 @@ mod tests {
         ));
         let mut service = fx.service(Box::new(model));
 
-        let outcome = service.update("krantz", &mail(), NOW).unwrap();
+        let outcome = service.update("krantz", &mail(), b"", NOW).unwrap();
 
         assert_eq!(
             outcome,
@@ -1741,7 +2465,7 @@ mod tests {
         ));
         let mut service = fx.service(Box::new(model));
 
-        let outcome = service.update("krantz", &mail(), NOW).unwrap();
+        let outcome = service.update("krantz", &mail(), b"", NOW).unwrap();
 
         assert_eq!(outcome, UpdateOutcome::Failed);
         assert!(!fx.exists("SUMMARY.md"));
@@ -1759,7 +2483,7 @@ mod tests {
         let model = FakeModel::err("must not be called");
         let mut service = fx.service(Box::new(model));
 
-        let result = service.update("missing", &mail(), NOW);
+        let result = service.update("missing", &mail(), b"", NOW);
 
         assert!(result.is_err(), "unknown project must not be a no-op");
         assert!(!fx.exists("INDEX.md"));
@@ -1780,7 +2504,7 @@ mod tests {
         ));
         let mut service = fx.service(Box::new(model));
 
-        let outcome = service.update("krantz", &mail(), NOW).unwrap();
+        let outcome = service.update("krantz", &mail(), b"", NOW).unwrap();
 
         assert_eq!(
             outcome,
@@ -1803,7 +2527,7 @@ mod tests {
         fx.put("SUMMARY.md", &summary_markdown("Before."));
         let mut service = fx.service(Box::new(FakeModel::err("model exploded")));
 
-        let outcome = service.update("krantz", &mail(), NOW).unwrap();
+        let outcome = service.update("krantz", &mail(), b"", NOW).unwrap();
 
         assert_eq!(outcome, UpdateOutcome::Failed);
         assert_eq!(fx.read("SUMMARY.md"), summary_markdown("Before."));
@@ -1839,7 +2563,7 @@ mod tests {
         ));
         let mut service = fx.service(Box::new(model));
 
-        let outcome = service.update("krantz", &mail(), NOW).unwrap();
+        let outcome = service.update("krantz", &mail(), b"", NOW).unwrap();
 
         match outcome {
             UpdateOutcome::Queued { reason, .. } => {
@@ -1856,7 +2580,7 @@ mod tests {
         cfg.enabled = false;
         let mut service = fx.service_with_cfg(Box::new(FakeModel::err("must not be called")), cfg);
 
-        let outcome = service.update("krantz", &mail(), NOW).unwrap();
+        let outcome = service.update("krantz", &mail(), b"", NOW).unwrap();
 
         assert_eq!(outcome, UpdateOutcome::Failed);
         assert!(!fx.exists("SUMMARY.md"));
@@ -1870,7 +2594,7 @@ mod tests {
         fx.disable_project();
         let mut service = fx.service(Box::new(FakeModel::err("must not be called")));
 
-        let outcome = service.update("krantz", &mail(), NOW).unwrap();
+        let outcome = service.update("krantz", &mail(), b"", NOW).unwrap();
 
         assert_eq!(outcome, UpdateOutcome::Failed);
         assert!(!fx.exists("SUMMARY.md"));
@@ -1907,7 +2631,7 @@ mod tests {
         ));
         let mut service = fx.service(Box::new(model));
 
-        let outcome = service.update("krantz", &mail(), NOW).unwrap();
+        let outcome = service.update("krantz", &mail(), b"", NOW).unwrap();
 
         assert!(matches!(outcome, UpdateOutcome::Applied { .. }));
         let seen = seen.borrow();
@@ -1936,7 +2660,7 @@ mod tests {
         ));
         let mut service = fx.service(Box::new(model));
 
-        let outcome = service.update("krantz", &mail(), NOW).unwrap();
+        let outcome = service.update("krantz", &mail(), b"", NOW).unwrap();
 
         assert_eq!(outcome, UpdateOutcome::Failed);
         assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), old_thread);
@@ -2399,6 +3123,601 @@ mod tests {
         assert!(!fx.exists("SUMMARY.md"));
         assert!(!fx.exists("INDEX.md"));
         assert!(fx.records().is_empty());
+    }
+
+    #[test]
+    fn an_accepted_update_files_attachments_and_records_links() {
+        let fx = Fixture::new();
+        fx.put("SUMMARY.md", &summary_markdown("Before."));
+        let body = "The client stalls at https://example.org/design.";
+        let raw = raw_mail(
+            body,
+            &[(
+                "notes.txt",
+                "text/plain",
+                "see https://example.org/notes for details",
+            )],
+        );
+        let mut p = proposal(
+            "new",
+            Some("IMAP timeouts"),
+            thread_markdown_with_links(
+                "new",
+                "IMAP timeouts",
+                "The client stalls.",
+                &["https://example.org/design"],
+            ),
+            summary_markdown("After."),
+        );
+        p.attachments = vec!["notes.txt".into()];
+        let mut service = fx.service(Box::new(FakeModel::ok(p)));
+
+        let outcome = service
+            .update(
+                "krantz",
+                &mail_with("<imap-timeouts@example.org>", body),
+                &raw,
+                NOW,
+            )
+            .unwrap();
+
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Applied {
+                thread: NEW_ID.into(),
+                new_thread: true,
+            }
+        );
+        let doc = format!("attachments/{NEW_ID}/notes");
+        let version = format!("{doc}/v1-notes.txt");
+        assert_eq!(
+            fx.read(&version),
+            "see https://example.org/notes for details"
+        );
+        let sidecar = format!("{version}.txt");
+        assert!(fx.read(&sidecar).contains("https://example.org/notes"));
+        let manifest: Value =
+            serde_json::from_str(&fx.read(&format!("{doc}/MANIFEST.json"))).unwrap();
+        assert_eq!(manifest["versions"][0]["version"], 1);
+        assert_eq!(manifest["versions"][0]["text"], true);
+        assert!(fx.exists(&format!("attachments/{NEW_ID}/INDEX.md")));
+        assert!(fx.exists("ATTACHMENTS.md"));
+        assert!(fx.exists("LINKS.md"));
+        let links_md = fx.read("LINKS.md");
+        assert!(
+            links_md.contains("https://example.org/design"),
+            "{links_md}"
+        );
+        assert!(links_md.contains(NEW_ID), "{links_md}");
+
+        let links = fx.links();
+        assert_eq!(links.len(), 2, "{links:?}");
+        let design = links
+            .iter()
+            .find(|link| link["canonical"] == "https://example.org/design")
+            .expect("the body link was recorded");
+        assert_eq!(design["selected"], true);
+        assert_eq!(design["thread"], NEW_ID);
+        let notes = links
+            .iter()
+            .find(|link| link["canonical"] == "https://example.org/notes")
+            .expect("the attachment link was recorded");
+        assert_eq!(notes["selected"], false);
+
+        let mail_hash = message_id_hash("work", "<imap-timeouts@example.org>");
+        assert!(
+            !fx.exists(&format!(".unfiled/{mail_hash}/notes.txt")),
+            "staged bytes are removed only after a successful filing"
+        );
+
+        let records = fx.records();
+        assert!(
+            records.iter().any(|record| {
+                record["kind"] == "journal.attachment" && record["event"] == "stored"
+            }),
+            "{records:?}"
+        );
+        assert!(
+            records.iter().any(|record| {
+                record["kind"] == "journal.attachment"
+                    && record["event"] == "versioned"
+                    && record["document"] == "notes"
+            }),
+            "{records:?}"
+        );
+        let link_record = records
+            .iter()
+            .find(|record| record["kind"] == "journal.link")
+            .expect("links are audited");
+        assert_eq!(link_record["links_extracted"], 2);
+        assert_eq!(link_record["links_selected"], 1);
+        assert!(
+            !link_record.to_string().contains("example.org"),
+            "the link audit carries counts, never URLs: {link_record}"
+        );
+    }
+
+    #[test]
+    fn a_second_mail_with_the_same_name_files_v2() {
+        let fx = Fixture::new();
+        fx.put(
+            &format!("threads/{EXISTING}.md"),
+            &thread_markdown(EXISTING, "CalDAV sync", "Old text."),
+        );
+        fx.put("SUMMARY.md", &summary_markdown("Before."));
+        let mut p = proposal(
+            EXISTING,
+            None,
+            thread_markdown(EXISTING, "CalDAV sync", "Old text.\n\nNew detail."),
+            summary_markdown("After."),
+        );
+        p.attachments = vec!["notes.txt".into()];
+        let mut service = fx.service(Box::new(FakeModel::ok(p)));
+
+        service
+            .update(
+                "krantz",
+                &mail_with("<first@example.org>", "no links"),
+                &raw_mail("no links", &[("notes.txt", "text/plain", "version one")]),
+                NOW,
+            )
+            .unwrap();
+        service
+            .update(
+                "krantz",
+                &mail_with("<second@example.org>", "no links"),
+                &raw_mail("no links", &[("notes.txt", "text/plain", "version two")]),
+                NOW,
+            )
+            .unwrap();
+
+        let doc = format!("attachments/{EXISTING}/notes");
+        assert_eq!(fx.read(&format!("{doc}/v1-notes.txt")), "version one");
+        assert_eq!(fx.read(&format!("{doc}/v2-notes.txt")), "version two");
+    }
+
+    #[test]
+    fn a_duplicate_attachment_records_a_reference_without_a_new_version() {
+        let fx = Fixture::new();
+        fx.put(
+            &format!("threads/{EXISTING}.md"),
+            &thread_markdown(EXISTING, "CalDAV sync", "Old text."),
+        );
+        fx.put("SUMMARY.md", &summary_markdown("Before."));
+        let mut p = proposal(
+            EXISTING,
+            None,
+            thread_markdown(EXISTING, "CalDAV sync", "Old text.\n\nNew detail."),
+            summary_markdown("After."),
+        );
+        p.attachments = vec!["notes.txt".into()];
+        let mut service = fx.service(Box::new(FakeModel::ok(p)));
+
+        for message_id in ["<first@example.org>", "<second@example.org>"] {
+            service
+                .update(
+                    "krantz",
+                    &mail_with(message_id, "no links"),
+                    &raw_mail("no links", &[("notes.txt", "text/plain", "same bytes")]),
+                    NOW,
+                )
+                .unwrap();
+        }
+
+        let doc = format!("attachments/{EXISTING}/notes");
+        assert_eq!(fx.read(&format!("{doc}/v1-notes.txt")), "same bytes");
+        assert!(
+            !fx.exists(&format!("{doc}/v2-notes.txt")),
+            "a duplicate must not create a version"
+        );
+        let manifest: Value =
+            serde_json::from_str(&fx.read(&format!("{doc}/MANIFEST.json"))).unwrap();
+        assert_eq!(manifest["versions"].as_array().unwrap().len(), 1);
+        assert_eq!(manifest["references"].as_array().unwrap().len(), 1);
+        assert!(
+            fx.records().iter().any(|record| {
+                record["kind"] == "journal.attachment" && record["event"] == "duplicate"
+            }),
+            "{:?}",
+            fx.records()
+        );
+    }
+
+    #[test]
+    fn an_invented_link_queues_and_accept_refuses_it() {
+        let fx = Fixture::new();
+        let old_thread = thread_markdown(EXISTING, "CalDAV sync", "Old text.");
+        let old_summary = summary_markdown("Before.");
+        fx.put(&format!("threads/{EXISTING}.md"), &old_thread);
+        fx.put("SUMMARY.md", &old_summary);
+        let body = "The design is at https://example.org/design.";
+        let raw = raw_mail(body, &[("notes.txt", "text/plain", "attachment notes")]);
+        let mut p = proposal(
+            EXISTING,
+            None,
+            thread_markdown_with_links(
+                EXISTING,
+                "CalDAV sync",
+                "New text.",
+                &["https://invented.example/x"],
+            ),
+            summary_markdown("After."),
+        );
+        p.attachments = vec!["notes.txt".into()];
+        let mut service = fx.service(Box::new(FakeModel::ok(p)));
+
+        let outcome = service
+            .update(
+                "krantz",
+                &mail_with("<imap-timeouts@example.org>", body),
+                &raw,
+                NOW,
+            )
+            .unwrap();
+
+        let UpdateOutcome::Queued { id, reason } = outcome else {
+            panic!("an invented link must queue, got {outcome:?}");
+        };
+        assert!(reason.to_lowercase().contains("link"), "{reason}");
+        assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), old_thread);
+        assert_eq!(fx.read("SUMMARY.md"), old_summary);
+        let mail_hash = message_id_hash("work", "<imap-timeouts@example.org>");
+        let staged = format!(".unfiled/{mail_hash}/notes.txt");
+        assert!(fx.exists(&staged), "the attachment must stay staged");
+
+        let pending: PendingJournal =
+            serde_json::from_str(&fx.read(&format!("pending/{id}.json"))).unwrap();
+        assert_eq!(pending.attachments.len(), 1);
+        assert_eq!(pending.attachments[0].name, "notes.txt");
+        assert_eq!(pending.attachments[0].staged_path, staged);
+        assert!(pending.attachments[0].assigned);
+        assert!(
+            pending
+                .links
+                .iter()
+                .any(|link| link.canonical == "https://example.org/design"),
+            "{:?}",
+            pending.links
+        );
+
+        let mut review = fx.service(Box::new(FakeModel::err("must not be called")));
+        let error = review
+            .accept_pending(&fx.dir, &id, NOW, false)
+            .expect_err("the invented link must still be refused on accept");
+        assert!(error.to_string().contains("link"), "{error}");
+        assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), old_thread);
+        assert_eq!(fx.read("SUMMARY.md"), old_summary);
+        assert!(fx.exists(&format!("pending/{id}.json")));
+        assert!(fx.exists(&staged));
+    }
+
+    #[test]
+    fn accepting_a_queued_update_files_its_attachments_and_selected_links() {
+        let fx = Fixture::new();
+        let old_thread = thread_markdown(
+            EXISTING,
+            "CalDAV sync",
+            &format!("Old text. {}", "x".repeat(8_000)),
+        );
+        let old_summary = summary_markdown("Before.");
+        fx.put(&format!("threads/{EXISTING}.md"), &old_thread);
+        fx.put("SUMMARY.md", &old_summary);
+        let body = "The design is at https://example.org/design.";
+        let raw = raw_mail(body, &[("notes.txt", "text/plain", "attachment notes")]);
+        let shorter = thread_markdown_with_links(
+            EXISTING,
+            "CalDAV sync",
+            "New text.",
+            &["https://example.org/design"],
+        );
+        let mut p = proposal(EXISTING, None, shorter, summary_markdown("After."));
+        p.attachments = vec!["notes.txt".into()];
+        let mut service = fx.service(Box::new(FakeModel::ok(p)));
+
+        let outcome = service
+            .update(
+                "krantz",
+                &mail_with("<imap-timeouts@example.org>", body),
+                &raw,
+                NOW,
+            )
+            .unwrap();
+        let UpdateOutcome::Queued { id, .. } = outcome else {
+            panic!("expected a shrink queue, got {outcome:?}");
+        };
+        let mail_hash = message_id_hash("work", "<imap-timeouts@example.org>");
+        let staged = format!(".unfiled/{mail_hash}/notes.txt");
+        assert!(fx.exists(&staged));
+
+        // The shrink heuristic is the only objection accept still has; the
+        // explicit human override applies it and files the queued bytes.
+        let mut review = fx.service(Box::new(FakeModel::err("must not be called")));
+        let outcome = review.accept_pending(&fx.dir, &id, NOW, true).unwrap();
+
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Applied {
+                thread: EXISTING.into(),
+                new_thread: false,
+            }
+        );
+        assert_eq!(
+            fx.read(&format!("attachments/{EXISTING}/notes/v1-notes.txt")),
+            "attachment notes"
+        );
+        assert!(fx.exists("ATTACHMENTS.md"));
+        assert!(fx.exists("LINKS.md"));
+        assert!(fx.read("LINKS.md").contains("https://example.org/design"));
+        let selected = fx
+            .links()
+            .into_iter()
+            .find(|link| link["canonical"] == "https://example.org/design")
+            .expect("the selected link is recorded on accept");
+        assert_eq!(selected["selected"], true);
+        assert_eq!(selected["thread"], EXISTING);
+        assert!(!fx.exists(&staged), "filed bytes are no longer staged");
+        assert!(!fx.exists(&format!("pending/{id}.json")));
+        assert!(
+            fx.records().iter().any(|record| {
+                record["kind"] == "journal.attachment"
+                    && record["event"] == "versioned"
+                    && record["document"] == "notes"
+            }),
+            "{:?}",
+            fx.records()
+        );
+    }
+
+    #[test]
+    fn an_unassigned_attachment_stays_unfiled_and_is_audited() {
+        let fx = Fixture::new();
+        fx.put("SUMMARY.md", &summary_markdown("Before."));
+        let raw = raw_mail("no links", &[("notes.txt", "text/plain", "kept")]);
+        let mut service = fx.service(Box::new(FakeModel::ok(proposal(
+            "new",
+            Some("IMAP timeouts"),
+            thread_markdown("new", "IMAP timeouts", "The client stalls."),
+            summary_markdown("After."),
+        ))));
+
+        let outcome = service
+            .update(
+                "krantz",
+                &mail_with("<imap-timeouts@example.org>", "no links"),
+                &raw,
+                NOW,
+            )
+            .unwrap();
+
+        assert!(matches!(outcome, UpdateOutcome::Applied { .. }));
+        let mail_hash = message_id_hash("work", "<imap-timeouts@example.org>");
+        assert_eq!(fx.read(&format!(".unfiled/{mail_hash}/notes.txt")), "kept");
+        assert!(
+            fx.records().iter().any(|record| {
+                record["kind"] == "journal.attachment" && record["event"] == "unfiled"
+            }),
+            "{:?}",
+            fx.records()
+        );
+    }
+
+    #[test]
+    fn a_model_error_leaves_staged_attachments_and_touches_no_page() {
+        let fx = Fixture::new();
+        fx.put("SUMMARY.md", &summary_markdown("Before."));
+        let raw = raw_mail("no links", &[("notes.txt", "text/plain", "kept")]);
+        let mut service = fx.service(Box::new(FakeModel::err("model exploded")));
+
+        let outcome = service
+            .update(
+                "krantz",
+                &mail_with("<imap-timeouts@example.org>", "no links"),
+                &raw,
+                NOW,
+            )
+            .unwrap();
+
+        assert_eq!(outcome, UpdateOutcome::Failed);
+        assert_eq!(fx.read("SUMMARY.md"), summary_markdown("Before."));
+        assert!(!fx.exists("INDEX.md"));
+        let mail_hash = message_id_hash("work", "<imap-timeouts@example.org>");
+        assert_eq!(fx.read(&format!(".unfiled/{mail_hash}/notes.txt")), "kept");
+        assert_eq!(last_record(&fx)["kind"], "journal.error");
+    }
+
+    #[test]
+    fn send_attachment_text_false_hides_excerpts_but_still_files_the_attachment() {
+        let fx = Fixture::new();
+        fx.put("SUMMARY.md", &summary_markdown("Before."));
+        let raw = raw_mail(
+            "no links",
+            &[("files.html", "text/html", "<p>secret body</p>")],
+        );
+        let mut p = proposal(
+            "new",
+            Some("IMAP timeouts"),
+            thread_markdown("new", "IMAP timeouts", "The client stalls."),
+            summary_markdown("After."),
+        );
+        p.attachments = vec!["files.html".into()];
+        let (model, requests) = FakeModel::capturing(p);
+        let mut cfg = fx.cfg();
+        cfg.send_attachment_text = false;
+        let mut service = fx.service_with_cfg(Box::new(model), cfg);
+
+        service
+            .update(
+                "krantz",
+                &mail_with("<imap-timeouts@example.org>", "no links"),
+                &raw,
+                NOW,
+            )
+            .unwrap();
+
+        let requests = requests.borrow();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].attachments.len(), 1);
+        assert_eq!(requests[0].attachments[0].name, "files.html");
+        assert!(
+            requests[0].attachments[0].text_excerpt.is_none(),
+            "excerpts are disabled"
+        );
+        assert_eq!(
+            fx.read(&format!("attachments/{NEW_ID}/files/v1-files.html")),
+            "<p>secret body</p>"
+        );
+        assert!(
+            fx.exists(&format!("attachments/{NEW_ID}/files/v1-files.html.txt")),
+            "the sidecar is independent of send_attachment_text"
+        );
+    }
+
+    #[test]
+    fn store_extracted_text_false_still_sends_an_excerpt_but_writes_no_sidecar() {
+        let fx = Fixture::new();
+        fx.put("SUMMARY.md", &summary_markdown("Before."));
+        let raw = raw_mail("no links", &[("notes.txt", "text/plain", "body text")]);
+        let mut p = proposal(
+            "new",
+            Some("IMAP timeouts"),
+            thread_markdown("new", "IMAP timeouts", "The client stalls."),
+            summary_markdown("After."),
+        );
+        p.attachments = vec!["notes.txt".into()];
+        let (model, requests) = FakeModel::capturing(p);
+        let mut cfg = fx.cfg();
+        cfg.store_extracted_text = false;
+        let mut service = fx.service_with_cfg(Box::new(model), cfg);
+
+        service
+            .update(
+                "krantz",
+                &mail_with("<imap-timeouts@example.org>", "no links"),
+                &raw,
+                NOW,
+            )
+            .unwrap();
+
+        let requests = requests.borrow();
+        assert_eq!(
+            requests[0].attachments[0].text_excerpt.as_deref(),
+            Some("body text")
+        );
+        assert_eq!(
+            fx.read(&format!("attachments/{NEW_ID}/notes/v1-notes.txt")),
+            "body text"
+        );
+        assert!(
+            !fx.exists(&format!("attachments/{NEW_ID}/notes/v1-notes.txt.txt")),
+            "no sidecar when store_extracted_text is false"
+        );
+    }
+
+    #[test]
+    fn a_mail_without_attachments_or_links_updates_as_before() {
+        let fx = Fixture::new();
+        fx.put("SUMMARY.md", &summary_markdown("Before."));
+        let (model, requests) = FakeModel::capturing(proposal(
+            "new",
+            Some("IMAP timeouts"),
+            thread_markdown("new", "IMAP timeouts", "The client stalls."),
+            summary_markdown("After."),
+        ));
+        let mut service = fx.service(Box::new(model));
+
+        let outcome = service
+            .update(
+                "krantz",
+                &mail_with("<imap-timeouts@example.org>", "No links here."),
+                &raw_mail("No links here.", &[]),
+                NOW,
+            )
+            .unwrap();
+
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Applied {
+                thread: NEW_ID.into(),
+                new_thread: true,
+            }
+        );
+        let requests = requests.borrow();
+        assert!(requests[0].attachments.is_empty());
+        assert!(requests[0].links.is_empty());
+        assert!(!fx.exists(".unfiled"));
+        assert!(!fx.exists("links.jsonl"));
+    }
+
+    #[test]
+    fn a_synthetic_update_without_raw_bytes_still_applies() {
+        let fx = Fixture::new();
+        fx.put("SUMMARY.md", &summary_markdown("Before."));
+        let mut service = fx.service(Box::new(FakeModel::ok(proposal(
+            "new",
+            Some("IMAP timeouts"),
+            thread_markdown("new", "IMAP timeouts", "The client stalls."),
+            summary_markdown("After."),
+        ))));
+
+        let outcome = service.update("krantz", &mail(), b"", NOW).unwrap();
+
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Applied {
+                thread: NEW_ID.into(),
+                new_thread: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_filing_error_after_the_page_write_keeps_the_page_and_the_staged_bytes() {
+        let fx = Fixture::new();
+        fx.put("SUMMARY.md", &summary_markdown("Before."));
+        // A file where the attachments directory belongs makes filing fail
+        // after the page has already been published.
+        fs::write(fx.dir.join("attachments"), "not a directory").unwrap();
+        let raw = raw_mail("no links", &[("notes.txt", "text/plain", "kept")]);
+        let mut p = proposal(
+            "new",
+            Some("IMAP timeouts"),
+            thread_markdown("new", "IMAP timeouts", "The client stalls."),
+            summary_markdown("After."),
+        );
+        p.attachments = vec!["notes.txt".into()];
+        let mut service = fx.service(Box::new(FakeModel::ok(p)));
+
+        let outcome = service
+            .update(
+                "krantz",
+                &mail_with("<imap-timeouts@example.org>", "no links"),
+                &raw,
+                NOW,
+            )
+            .unwrap();
+
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Applied {
+                thread: NEW_ID.into(),
+                new_thread: true,
+            },
+            "a filing failure must not roll the page back"
+        );
+        assert!(fx.exists(&format!("threads/{NEW_ID}.md")));
+        assert_eq!(fx.read("SUMMARY.md"), summary_markdown("After."));
+        let mail_hash = message_id_hash("work", "<imap-timeouts@example.org>");
+        assert_eq!(fx.read(&format!(".unfiled/{mail_hash}/notes.txt")), "kept");
+        let records = fx.records();
+        assert!(
+            records.iter().any(|record| {
+                record["kind"] == "journal.error"
+                    && record["note"]
+                        .as_str()
+                        .is_some_and(|note| note.contains("attachment"))
+            }),
+            "{records:?}"
+        );
     }
 
     #[test]
