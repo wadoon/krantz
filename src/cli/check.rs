@@ -1289,6 +1289,81 @@ exit 0"#,
     }
 
     #[test]
+    fn accounts_delegates_to_the_free_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing-secret-command");
+        let mut cfg = Config::parse(WITH_ACCOUNT).unwrap();
+        let account = cfg.accounts.get_mut("work").unwrap();
+        account.password = None;
+        account.password_cmd = vec![missing.to_string_lossy().into_owned()];
+        let cats = cats_with_move("Missing");
+
+        let free = probe_account("work", &cfg.accounts["work"], &cfg, &cats).unwrap_err();
+        assert!(
+            format!("{free:#}").contains("resolving password_cmd"),
+            "unexpected error: {free:#}"
+        );
+
+        let paths = Paths::under(tmp.path());
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(cfg);
+        probes.cats = Some(cats);
+        let delegated = probes.accounts().unwrap_err();
+        assert_eq!(format!("{delegated:#}"), format!("{free:#}"));
+    }
+
+    #[test]
+    fn calendars_delegates_to_the_free_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::parse(INSECURE_CALENDAR).unwrap();
+        let calendar = cfg.calendars.get_mut("personal").unwrap();
+        // Rejected by `CalDavClient::new` before any socket is opened.
+        calendar.url = "http://127.0.0.1:9/dav/personal".to_string();
+        calendar.password = Some("secret".to_string());
+        calendar.password_cmd = Vec::new();
+        let calendar = calendar.clone();
+        let password = resolve_password(calendar.password.as_deref(), &calendar.password_cmd)
+            .expect("the literal password resolves");
+
+        let free = probe_calendar(&calendar, &password).unwrap_err();
+        assert!(
+            format!("{free:#}").contains("trailing slash"),
+            "unexpected error: {free:#}"
+        );
+
+        let paths = Paths::under(tmp.path());
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(cfg);
+        let delegated = probes.calendars().unwrap_err();
+        assert_eq!(
+            format!("{delegated:#}"),
+            format!("calendar \"personal\": {free:#}"),
+            "the caller must render the wrapped probe error with {{:#}}"
+        );
+    }
+
+    #[test]
+    fn llm_delegates_to_the_free_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let cfg = Config::parse(NOTIFY_NONE).unwrap();
+        let cats = cats_with_move("Missing");
+        let projects = llm_projects(&cfg, &paths).unwrap();
+
+        let free = probe_llm(&cfg.llm, &cats, &projects).unwrap_err();
+        assert!(
+            format!("{free:#}").contains("classifying a check message"),
+            "unexpected error: {free:#}"
+        );
+
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(cfg);
+        probes.cats = Some(cats);
+        let delegated = probes.llm().unwrap_err();
+        assert_eq!(format!("{delegated:#}"), format!("{free:#}"));
+    }
+
+    #[test]
     fn probe_smime_is_empty_when_absent_or_disabled() {
         let absent = Config::parse(WITH_ACCOUNT).unwrap();
         let account = absent.accounts.get("work").unwrap();
@@ -1328,6 +1403,38 @@ exit 0"#,
         let mut probes = RealProbes::new(&paths);
         probes.cfg = Some(cfg);
         assert_eq!(probes.smime().unwrap(), format!("work: {free}"));
+    }
+
+    #[test]
+    fn smime_probe_errors_carry_the_account_wrapper() {
+        let _fake_tool_lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let certutil = script(
+            dir.path(),
+            "certutil",
+            &certutil_script(
+                r#"printf '%s\n' '< 0> rsa      0123456789abcdef   Bob'
+exit 0"#,
+            ),
+        );
+        let openssl = script(dir.path(), "openssl", OPENSSL_VERSION_SCRIPT);
+        let cfg = smime_config(dir.path(), certutil, openssl);
+
+        let free = probe_smime(cfg.accounts.get("work").unwrap()).unwrap_err();
+        assert!(
+            format!("{free:#}").starts_with("the S/MIME private key"),
+            "the free probe must not carry the account name: {free:#}"
+        );
+
+        let paths = Paths::under(dir.path());
+        let mut probes = RealProbes::new(&paths);
+        probes.cfg = Some(cfg);
+        let delegated = probes.smime().unwrap_err();
+        assert_eq!(
+            format!("{delegated:#}"),
+            format!("account \"work\": {free:#}"),
+            "the caller must render the wrapped probe error with {{:#}}"
+        );
     }
 
     const NOTIFY_NONE: &str = r#"
