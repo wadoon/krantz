@@ -16,6 +16,7 @@ pub mod extract;
 pub mod folders;
 pub mod ics;
 pub mod imapx;
+pub mod journal;
 pub mod llm;
 pub mod logging;
 pub mod model;
