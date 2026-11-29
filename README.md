@@ -150,16 +150,18 @@ naming the folder to create, followed by a confirmation before continuing.
 **Secrets.** For each secret the wizard offers `secret-tool` (GNOME keyring),
 `pass`, or your own command. Only the resulting `password_cmd` / `api_key_cmd`
 argv is written to the config, and the secret value never appears in the file.
-`secret-tool` stores the secret by prompting on the terminal; the wizard then
-resolves the lookup before the live connection test, offering Retry or a
-different backend, so a broken lookup fails that test only if you abort (the
-S/MIME key check can only report it as not verified). The final `krantz check`
-may resolve the same command again. `pass` and your own command are run once
-to verify they return a non-empty value. A `pass` entry must already exist:
-the wizard only reads it with `pass show` and never creates or edits it. For
-your own command, arguments are split on whitespace with no shell quoting, so
-an argument containing spaces cannot be expressed; the program and its
-arguments are persisted in `config.toml`.
+`secret-tool` stores the secret by prompting on the terminal and is then
+looked up before the live connection test; a broken lookup offers Retry or a
+different backend, so it fails that test only if you abort (the S/MIME key
+check can only report it as not verified). `pass` and your own command are run
+once to verify they return a non-empty value and again to resolve that value
+for the live test, and the final `krantz check` resolves them once more. Such
+commands must therefore be repeatable: a one-time or non-repeatable command is
+not suitable. A `pass` entry must already exist: the wizard only reads it with
+`pass show` and never creates or edits it. For your own command, arguments are
+split on whitespace with no shell quoting, so an argument containing spaces
+cannot be expressed; the program and its arguments are persisted in
+`config.toml`.
 
 **Existing configuration is never silently replaced.** If a config already
 exists, the wizard asks before going further (unless `--force`), and in every
@@ -186,10 +188,12 @@ installs or starts the unit itself.
 
 **Defaults and aborting.** Prompts with a default show it; an empty line takes
 it. Until the final `Write this configuration?` confirmation, no config,
-backup, categories, or journal files are written. A `secret-tool` entry stored
-during the step remains, as does any `pass` entry you created; those live
-outside the config write. Declining the final confirmation (or an initial
-prompt that offers to stop) leaves existing files untouched and prints
+backup, categories, or journal files are written; the only journal-side
+pre-confirm write is the transient `.check-*` probe file, created and removed
+immediately. A `secret-tool` entry stored during the step remains, as does any
+`pass` entry you created; those live outside the config write. Declining the
+final confirmation (or an initial prompt that offers to stop) leaves existing
+files untouched and prints
 `Nothing written`. Aborting a failed probe or declining a missing-destination
 confirmation returns an error instead; the files are still unchanged.
 

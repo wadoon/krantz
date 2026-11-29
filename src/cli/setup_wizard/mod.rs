@@ -37,9 +37,10 @@ pub(crate) trait WizardProbes {
         cfg: &LlmConfig,
         cats: &CategorySet,
         projects: &[ProjectSummary],
+        api_key: Option<&str>,
     ) -> Result<String>;
     fn probe_notifications(&mut self, cfg: &NotifyConfig) -> Result<String>;
-    fn probe_smime(&mut self, acct: &AccountConfig) -> Result<String>;
+    fn probe_smime(&mut self, acct: &AccountConfig, password: Option<&str>) -> Result<String>;
     fn probe_smime_tools(&mut self, cfg: &SmimeConfig) -> Result<String>;
     fn list_smime_identities(&mut self, cfg: &SmimeConfig) -> Result<Vec<String>>;
     fn probe_journal(&mut self, cfg: &JournalConfig, paths: &Paths) -> Result<String>;
@@ -67,16 +68,17 @@ impl WizardProbes for RealWizardProbes {
         cfg: &LlmConfig,
         cats: &CategorySet,
         projects: &[ProjectSummary],
+        api_key: Option<&str>,
     ) -> Result<String> {
-        crate::cli::check::probe_llm(cfg, cats, projects)
+        crate::cli::check::probe_llm_with_key(cfg, cats, projects, api_key)
     }
 
     fn probe_notifications(&mut self, cfg: &NotifyConfig) -> Result<String> {
         crate::cli::check::probe_notifications(cfg)
     }
 
-    fn probe_smime(&mut self, acct: &AccountConfig) -> Result<String> {
-        crate::cli::check::probe_smime(acct)
+    fn probe_smime(&mut self, acct: &AccountConfig, password: Option<&str>) -> Result<String> {
+        crate::cli::check::probe_smime_with_password(acct, password)
     }
 
     fn probe_smime_tools(&mut self, cfg: &SmimeConfig) -> Result<String> {
@@ -130,10 +132,12 @@ pub(super) fn failure_choice(
 ///
 /// Retry runs the same backend and its lookup again; Edit re-asks which
 /// backend to use; Abort returns the original error. Errors name the backend
-/// and the non-secret label, never the secret value. The returned choice has
-/// already been verified to resolve to a non-empty secret, and the resolved
-/// value is returned alongside it for the caller's first live probe; the
-/// final check resolves it again when it needs the value.
+/// and the non-secret label, never the secret value. The value is resolved
+/// inside this helper; the store path may already have verified it, so a
+/// `pass` entry or a user command can run twice per secret step. The returned
+/// choice has already been verified to resolve to a non-empty secret, and the
+/// resolved value is returned alongside it for the caller's first live probe;
+/// the final check resolves it again when it needs the value.
 pub(super) fn ask_secret(
     p: &mut dyn Prompter,
     kind: &str,
@@ -356,9 +360,9 @@ mod tests {
             max_message_bytes: 1_048_576,
             smime: None,
         };
-        assert_eq!(probes.probe_smime(&account).unwrap(), "");
+        assert_eq!(probes.probe_smime(&account, None).unwrap(), "");
         assert_eq!(
-            probes.probe_smime(&account).unwrap(),
+            probes.probe_smime(&account, None).unwrap(),
             crate::cli::check::probe_smime(&account).unwrap()
         );
     }
@@ -459,6 +463,7 @@ mod tests {
             _cfg: &LlmConfig,
             cats: &CategorySet,
             _projects: &[ProjectSummary],
+            _api_key: Option<&str>,
         ) -> Result<String> {
             self.llm_calls += 1;
             self.llm_prompt_versions.push(cats.prompt_version.clone());
@@ -472,7 +477,11 @@ mod tests {
             Ok("simulated notification".into())
         }
 
-        fn probe_smime(&mut self, _acct: &AccountConfig) -> Result<String> {
+        fn probe_smime(
+            &mut self,
+            _acct: &AccountConfig,
+            _password: Option<&str>,
+        ) -> Result<String> {
             Ok("simulated S/MIME".into())
         }
 

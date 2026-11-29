@@ -1,8 +1,16 @@
 //! Secret delegation for the setup wizard (design §5).
 //!
-//! The wizard never reads a secret itself: `secret-tool` prompts on the
-//! terminal, `pass` and user commands are run once to prove they return a
-//! non-empty value, and only the resulting command argv reaches the config.
+//! The wizard does not prompt for the secret itself: `secret-tool` prompts on
+//! the terminal, while `pass` and user commands are run to prove they return a
+//! non-empty value. The wizard does read their stdout (to verify and then to
+//! resolve a value for the live probe), and only the resulting command argv
+//! reaches the config.
+//!
+//! `store_with_terminal` verifies a `pass` entry or user command once, and
+//! `ask_secret` then resolves it again for the caller's first live probe; the
+//! final `krantz check` resolves it once more. A `pass` entry or command
+//! therefore runs twice per secret step, and such commands must be
+//! repeatable: a one-time or non-idempotent command is not suitable.
 
 use std::process::{Command, Stdio};
 

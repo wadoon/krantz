@@ -1,11 +1,12 @@
 //! The optional S/MIME and project-journal steps (design §3, §6, §7).
 //!
 //! Both steps collect settings and prove them with the same probes
-//! `krantz check` runs. Neither writes config or journal files: the wizard
-//! flow calls [`install`] and then [`write_journal_project`] after the final
-//! confirmation. The S/MIME step does store a keyring/pass entry for the NSS
-//! password, and an existing journal root or project directory is probed with
-//! a transient `.check-*` file that is created and removed immediately.
+//! `krantz check` runs. Neither writes persistent config or journal files; the
+//! S/MIME step stores a keyring/pass entry and the journal probe writes a
+//! transient `.check-*` file. The wizard flow calls [`install`] and then
+//! [`write_journal_project`] after the final confirmation. An existing journal
+//! root or enabled project directory is probed with that `.check-*` file,
+//! which is created and removed immediately.
 //!
 //! [`install`]: super::draft::install
 
@@ -60,14 +61,17 @@ pub fn smime(p: &mut dyn Prompter, probes: &mut dyn WizardProbes, draft: &mut Dr
     // keyring/pass entry is created.
     cfg.identity = ask_identity(p, probes, &mut cfg)?;
 
-    let (choice, _secret) = ask_secret(p, "nss", &account_name)?;
+    let (choice, secret) = ask_secret(p, "nss", &account_name)?;
     cfg.password_cmd = choice.password_cmd;
 
     // Probe a clone of the account; the draft is assigned only after success.
+    // The secret step already resolved the password twice (store verification
+    // and its own resolution); the probe reuses that value so the command does
+    // not run a third time. Retry and Edit keep the same value.
     loop {
         let mut probe_account = draft.accounts[&account_name].clone();
         probe_account.smime = Some(cfg.clone());
-        match probes.probe_smime(&probe_account) {
+        match probes.probe_smime(&probe_account, Some(secret.as_str())) {
             Ok(detail) => {
                 println!("ok: S/MIME: {detail}");
                 break;
@@ -352,6 +356,7 @@ mod tests {
 
         smime_calls: usize,
         smime_accounts: Vec<AccountConfig>,
+        smime_passwords: Vec<Option<String>>,
         smime_failures: usize,
 
         tools_calls: usize,
@@ -385,6 +390,7 @@ mod tests {
             _cfg: &crate::config::LlmConfig,
             _cats: &crate::categories::CategorySet,
             _projects: &[crate::journal::ProjectSummary],
+            _api_key: Option<&str>,
         ) -> Result<String> {
             unreachable!("the optional steps must not probe the LLM")
         }
@@ -393,9 +399,10 @@ mod tests {
             unreachable!("the optional steps must not probe notifications")
         }
 
-        fn probe_smime(&mut self, acct: &AccountConfig) -> Result<String> {
+        fn probe_smime(&mut self, acct: &AccountConfig, password: Option<&str>) -> Result<String> {
             self.smime_calls += 1;
             self.smime_accounts.push(acct.clone());
+            self.smime_passwords.push(password.map(str::to_owned));
             if self.smime_calls <= self.smime_failures {
                 bail!("simulated S/MIME probe failure");
             }
@@ -563,6 +570,57 @@ mod tests {
         assert_eq!(smime.nss_db, "~/.pki/nssdb");
         assert_eq!(smime.password_cmd, [program]);
         assert_eq!(probes.smime_accounts[0].smime.as_ref().unwrap(), smime);
+    }
+
+    #[test]
+    fn the_smime_probe_reuses_the_resolved_password_and_runs_the_command_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let _lock = crate::smime::test_support::lock_fake_tools();
+        let program = dir.path().join("counting-nss-password");
+        let runs = dir.path().join("runs.txt");
+        fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\n\
+                 count='{}'\n\
+                 n=0\n\
+                 [ -f \"$count\" ] && n=$(cat \"$count\")\n\
+                 n=$((n + 1))\n\
+                 printf '%s\\n' \"$n\" > \"$count\"\n\
+                 [ \"$n\" -eq 3 ] && exit 1\n\
+                 printf '%s\\n' 'nss-secret'\n",
+                runs.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&program).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&program, perms).unwrap();
+        }
+        let program = program.to_string_lossy().into_owned();
+        let mut p = ScriptedPrompter::new(smime_answers(&program));
+        let mut probes = FakeProbes {
+            identities: vec!["Alice".into()],
+            ..Default::default()
+        };
+        let mut draft = draft_with_account("work");
+
+        smime(&mut p, &mut probes, &mut draft).unwrap();
+
+        assert_eq!(probes.smime_calls, 1);
+        assert_eq!(
+            probes.smime_passwords,
+            [Some("nss-secret".to_string())],
+            "the probe must receive the value ask_secret resolved"
+        );
+        assert_eq!(
+            fs::read_to_string(&runs).unwrap().trim(),
+            "2",
+            "the store verification plus ask_secret's resolution, with no probe run"
+        );
     }
 
     #[test]

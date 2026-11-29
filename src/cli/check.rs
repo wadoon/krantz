@@ -315,15 +315,45 @@ pub(crate) fn probe_calendar(cal: &CalendarConfig, password: &str) -> Result<Str
 }
 
 /// One minimal classification request through the production client: the
-/// same authentication, negotiation, prompt, and schema as real mail.
+/// same authentication, negotiation, prompt, and schema as real mail. The API
+/// key is resolved from the config.
 pub(crate) fn probe_llm(
     cfg: &LlmConfig,
     cats: &CategorySet,
     projects: &[ProjectSummary],
 ) -> Result<String> {
-    let model = cfg.model.clone();
     let mut client = LlmClient::new(cfg.clone(), cats.clone(), projects.to_vec())
         .context("building the LLM client")?;
+    classify_for_probe(&mut client, cfg)
+}
+
+/// Like [`probe_llm`], but with an already-resolved API key.
+///
+/// `Some` uses [`LlmClient::new_with_api_key`] and never runs `api_key_cmd` or
+/// reads `api_key_env`; `None` behaves exactly like [`probe_llm`] (the config
+/// is the source, so a local endpoint without a key works unchanged).
+pub(crate) fn probe_llm_with_key(
+    cfg: &LlmConfig,
+    cats: &CategorySet,
+    projects: &[ProjectSummary],
+    api_key: Option<&str>,
+) -> Result<String> {
+    let mut client = match api_key {
+        Some(key) => LlmClient::new_with_api_key(
+            cfg.clone(),
+            cats.clone(),
+            projects.to_vec(),
+            Some(key.to_owned()),
+        ),
+        None => LlmClient::new(cfg.clone(), cats.clone(), projects.to_vec()),
+    }
+    .context("building the LLM client")?;
+    classify_for_probe(&mut client, cfg)
+}
+
+/// Run the synthetic classification and render the one-line result.
+fn classify_for_probe(client: &mut LlmClient, cfg: &LlmConfig) -> Result<String> {
+    let model = cfg.model.clone();
     let classification = client
         .classify(&check_message())
         .with_context(|| format!("classifying a check message with model {model:?}"))?;
@@ -374,8 +404,32 @@ pub(crate) fn probe_notifications(cfg: &NotifyConfig) -> Result<String> {
 /// One S/MIME-enabled account: the OpenSSL and NSS tools must run, the
 /// configured identity must resolve to one certificate with a private key,
 /// and the trust bundle must load. Nothing is decrypted and no password or
-/// key is printed. A plain or disabled account yields the empty string.
+/// key is printed. A plain or disabled account yields the empty string. The
+/// NSS database password is resolved from the config.
 pub(crate) fn probe_smime(acct: &AccountConfig) -> Result<String> {
+    probe_smime_with(acct, smime::key_present)
+}
+
+/// Like [`probe_smime`], but with an already-resolved NSS database password.
+///
+/// `Some` is the resolved value and `None` means the database has no
+/// password; neither triggers a `password_cmd` lookup. The wizard resolves
+/// the password through its secret step and passes it here so the probe does
+/// not run the command again.
+pub(crate) fn probe_smime_with_password(
+    acct: &AccountConfig,
+    password: Option<&str>,
+) -> Result<String> {
+    probe_smime_with(acct, |cfg, identity| {
+        smime::key_present_with_password(cfg, identity, password)
+    })
+}
+
+/// The shared probe body, parameterized by how the private key is checked.
+fn probe_smime_with<F>(acct: &AccountConfig, key_check: F) -> Result<String>
+where
+    F: FnOnce(&crate::config::SmimeConfig, &smime::NssIdentity) -> Result<Option<bool>>,
+{
     let Some(smime_cfg) = acct.smime.as_ref().filter(|smime| smime.enabled) else {
         return Ok(String::new());
     };
@@ -383,8 +437,7 @@ pub(crate) fn probe_smime(acct: &AccountConfig) -> Result<String> {
         .context("probing the S/MIME tools (install nss-tools for certutil and pk12util)")?;
     let identity = smime::resolve_identity(smime_cfg)
         .with_context(|| format!("resolving the S/MIME identity {:?}", smime_cfg.identity))?;
-    let key =
-        smime::key_present(smime_cfg, &identity).context("checking the S/MIME private key")?;
+    let key = key_check(smime_cfg, &identity).context("checking the S/MIME private key")?;
     let key_note = match key {
         Some(true) => "private key present".to_string(),
         Some(false) => bail!(
@@ -455,7 +508,8 @@ fn probe_journal_directory_writable(dir: &Path) -> Result<()> {
 /// journal is an empty, filesystem-free success; when it is enabled a
 /// discovery, writability, or thread failure names the offending path. The
 /// only write is the transient `.check-*` probe file, created and removed
-/// immediately in the root and in every discovered project directory.
+/// immediately in the root and in every enabled project directory; a disabled
+/// project is never written, so its permissions are not probed.
 pub(crate) fn probe_journal(cfg: &JournalConfig, paths: &Paths) -> Result<String> {
     if !cfg.enabled {
         return Ok(String::new());
@@ -469,8 +523,12 @@ pub(crate) fn probe_journal(cfg: &JournalConfig, paths: &Paths) -> Result<String
     let store = JournalStore::new(root);
     let mut threads = 0;
     for project in registry.projects.values() {
-        probe_journal_directory_writable(&project.dir)
-            .with_context(|| format!("probing journal project {:?}", project.slug))?;
+        // A disabled project is never written, so it must not fail the check
+        // for being read-only; only its thread files are validated.
+        if project.enabled {
+            probe_journal_directory_writable(&project.dir)
+                .with_context(|| format!("probing journal project {:?}", project.slug))?;
+        }
         threads += store
             .validate_threads(&project.slug)
             .with_context(|| format!("validating journal project {:?}", project.slug))?;
@@ -1015,6 +1073,31 @@ enabled = true
         std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn journal_probe_skips_writability_for_a_read_only_disabled_project() {
+        // SAFETY: `geteuid` takes no arguments and reads process credentials.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root ignores mode bits, so the read-only premise does not hold.
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        let root = journal_root(&paths);
+        journal_project(&root, "krantz", JOURNAL_PROJECT);
+        let disabled = journal_project(&root, "side", JOURNAL_DISABLED_PROJECT);
+        std::fs::set_permissions(&disabled, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let cfg = Config::parse(JOURNAL_ENABLED).unwrap();
+        let detail = probe_journal(&cfg.journal, &paths)
+            .expect("a disabled project is never written, so its mode must not fail the probe");
+        assert_eq!(detail, "2 projects (1 enabled), 0 threads");
+
+        std::fs::set_permissions(&disabled, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     #[test]
     fn llm_projects_carry_the_enabled_registry() {
         let dir = tempfile::tempdir().unwrap();
@@ -1130,6 +1213,38 @@ exit 0"#;
         assert!(detail.contains("OpenSSL 3.0.13"), "detail: {detail}");
         assert!(detail.contains("private key present"), "detail: {detail}");
         assert!(detail.contains("work"), "detail: {detail}");
+    }
+
+    #[test]
+    fn probe_smime_with_password_does_not_run_the_password_command() {
+        let _fake_tool_lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let count = dir.path().join("password-runs.txt");
+        let password = script(
+            dir.path(),
+            "nss-password",
+            &format!("printf '%s\\n' run >> '{}'", count.display()),
+        );
+        let certutil = script(dir.path(), "certutil", &certutil_script(KEY_LISTING_ALICE));
+        let openssl = script(dir.path(), "openssl", OPENSSL_VERSION_SCRIPT);
+        let mut cfg = smime_config(dir.path(), certutil, openssl);
+        cfg.accounts
+            .get_mut("work")
+            .unwrap()
+            .smime
+            .as_mut()
+            .unwrap()
+            .password_cmd = vec![password];
+
+        let detail =
+            probe_smime_with_password(cfg.accounts.get("work").unwrap(), Some("nss-secret"))
+                .unwrap();
+
+        assert!(detail.contains("private key present"), "detail: {detail}");
+        assert!(
+            !count.exists(),
+            "the pre-resolved probe must not run password_cmd"
+        );
     }
 
     #[test]

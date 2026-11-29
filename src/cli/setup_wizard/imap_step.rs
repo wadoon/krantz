@@ -365,6 +365,7 @@ mod tests {
             _cfg: &LlmConfig,
             _cats: &CategorySet,
             _projects: &[ProjectSummary],
+            _api_key: Option<&str>,
         ) -> Result<String> {
             unreachable!("the IMAP step must not probe the LLM")
         }
@@ -373,7 +374,11 @@ mod tests {
             unreachable!("the IMAP step must not probe notifications")
         }
 
-        fn probe_smime(&mut self, _acct: &AccountConfig) -> Result<String> {
+        fn probe_smime(
+            &mut self,
+            _acct: &AccountConfig,
+            _password: Option<&str>,
+        ) -> Result<String> {
             unreachable!("the IMAP step must not probe S/MIME")
         }
 

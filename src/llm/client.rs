@@ -214,20 +214,6 @@ impl LlmClient {
     /// variable (with no command) means the request goes out without an
     /// `Authorization` header (allowed for local endpoints, spec §6).
     pub fn new(cfg: LlmConfig, cats: CategorySet, projects: Vec<ProjectSummary>) -> Result<Self> {
-        let url = format!(
-            "{}{}",
-            cfg.base_url.trim_end_matches('/'),
-            "/chat/completions"
-        );
-        url::Url::parse(&url).with_context(|| format!("invalid chat completions URL {url:?}"))?;
-        let agent = Agent::new_with_config(
-            config::Config::builder()
-                .timeout_global(Some(Duration::from_secs(cfg.timeout_seconds)))
-                // 4xx/5xx arrive as responses, not errors: the client reads
-                // error bodies (e.g. to detect a `response_format` rejection).
-                .http_status_as_error(false)
-                .build(),
-        );
         let api_key = match &cfg.api_key_env {
             Some(var) => {
                 let key = std::env::var(var).unwrap_or_default();
@@ -252,6 +238,36 @@ impl LlmClient {
             }
             None => None,
         };
+        Self::new_with_api_key(cfg, cats, projects, api_key)
+    }
+
+    /// Build a client with an already-resolved API key.
+    ///
+    /// This never runs `cfg.api_key_env` or `cfg.api_key_cmd`; `api_key` is
+    /// used as given (`None` sends no `Authorization` header). The wizard
+    /// resolves the key through its secret step and passes the value here so
+    /// the probe does not execute the command a second time. The key is never
+    /// logged.
+    pub fn new_with_api_key(
+        cfg: LlmConfig,
+        cats: CategorySet,
+        projects: Vec<ProjectSummary>,
+        api_key: Option<String>,
+    ) -> Result<Self> {
+        let url = format!(
+            "{}{}",
+            cfg.base_url.trim_end_matches('/'),
+            "/chat/completions"
+        );
+        url::Url::parse(&url).with_context(|| format!("invalid chat completions URL {url:?}"))?;
+        let agent = Agent::new_with_config(
+            config::Config::builder()
+                .timeout_global(Some(Duration::from_secs(cfg.timeout_seconds)))
+                // 4xx/5xx arrive as responses, not errors: the client reads
+                // error bodies (e.g. to detect a `response_format` rejection).
+                .http_status_as_error(false)
+                .build(),
+        );
         Ok(LlmClient {
             agent,
             url,
@@ -925,6 +941,54 @@ mod tests {
                 .to_str()
                 .unwrap(),
             "Bearer cmd-secret"
+        );
+    }
+
+    #[tokio::test]
+    // The fake-tool lock is a std mutex by design (the documented guard shared
+    // with the S/MIME unit tests); it must stay held for the whole test.
+    #[allow(clippy::await_holding_lock)]
+    async fn new_with_api_key_uses_the_given_key_and_never_runs_the_command() {
+        let _lock = crate::smime::test_support::lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let count = dir.path().join("runs.txt");
+        let script = fake_command(
+            dir.path(),
+            &format!(
+                "printf '%s\\n' run >> '{}'\nprintf 'cmd-secret\\n'",
+                count.display()
+            ),
+        );
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/chat/completions"))
+            .respond_with(completion(
+                r#"{"category":"invoice","confidence":0.9,"reason":"r"}"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let mut cfg = test_cfg(&server.uri());
+        cfg.api_key_cmd = vec![script];
+        let mut client =
+            LlmClient::new_with_api_key(cfg, test_cats(), vec![], Some("given-key".into()))
+                .unwrap();
+        client.classify(&extracted()).unwrap();
+
+        assert!(
+            !count.exists(),
+            "the pre-resolved client must not run api_key_cmd"
+        );
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0]
+                .headers
+                .get("Authorization")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "Bearer given-key"
         );
     }
 

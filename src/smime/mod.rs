@@ -23,7 +23,8 @@ mod openssl;
 pub use detect::{Envelope, detect};
 pub use nss::{
     NssExportError, NssIdentity, clear_identity_cache, expand_path, export_identity_pem,
-    key_present, list_identities, resolve_identity, tool_version, trusted_ca_bundle,
+    key_present, key_present_with_password, list_identities, resolve_identity, tool_version,
+    trusted_ca_bundle,
 };
 pub use openssl::{VerifyError, VerifyOutput, decrypt, verify, version};
 

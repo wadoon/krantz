@@ -210,22 +210,27 @@ pub fn llm(
     let default = draft.llm.model.clone();
     draft.llm.model = p.ask("LLM model", Some(&default))?;
 
-    if p.confirm("Does the LLM endpoint need an API key?", false)? {
-        let (choice, _secret) = ask_secret(p, "llm", "api")?;
+    let api_key = if p.confirm("Does the LLM endpoint need an API key?", false)? {
+        let (choice, secret) = ask_secret(p, "llm", "api")?;
         draft.llm.api_key_cmd = choice.password_cmd;
         // Mutual exclusion: `Config::validate` rejects both being set.
         draft.llm.api_key_env = None;
+        // The secret step already resolved the key twice (store verification
+        // and its own resolution); the probe reuses that value so the command
+        // does not run a third time.
+        Some(secret)
     } else {
         // "No key" must remove a key left on the draft, not merely skip the
         // question.
         draft.llm.api_key_cmd.clear();
         draft.llm.api_key_env = None;
-    }
+        None
+    };
 
     // The journal step runs later, so the probe has no project summaries yet;
     // Task 8 runs the full `krantz check` against the written config.
     loop {
-        match probes.probe_llm(&draft.llm, cats, &[]) {
+        match probes.probe_llm(&draft.llm, cats, &[], api_key.as_deref()) {
             Ok(detail) => {
                 println!("ok: LLM: {detail}");
                 return Ok(());
@@ -362,6 +367,7 @@ mod tests {
 
         llm_calls: usize,
         llm_configs: Vec<LlmConfig>,
+        llm_api_keys: Vec<Option<String>>,
         llm_prompt_versions: Vec<String>,
         llm_category_counts: Vec<usize>,
         llm_project_counts: Vec<usize>,
@@ -396,9 +402,11 @@ mod tests {
             cfg: &LlmConfig,
             cats: &CategorySet,
             projects: &[ProjectSummary],
+            api_key: Option<&str>,
         ) -> Result<String> {
             self.llm_calls += 1;
             self.llm_configs.push(cfg.clone());
+            self.llm_api_keys.push(api_key.map(str::to_owned));
             self.llm_prompt_versions.push(cats.prompt_version.clone());
             self.llm_category_counts.push(cats.categories.len());
             self.llm_project_counts.push(projects.len());
@@ -417,7 +425,11 @@ mod tests {
             Ok("fake notify".to_string())
         }
 
-        fn probe_smime(&mut self, _acct: &AccountConfig) -> Result<String> {
+        fn probe_smime(
+            &mut self,
+            _acct: &AccountConfig,
+            _password: Option<&str>,
+        ) -> Result<String> {
             unreachable!("the services step must not probe S/MIME")
         }
 
@@ -1064,6 +1076,61 @@ mod tests {
         draft
             .build()
             .expect("the key path must leave a config the validator accepts");
+    }
+
+    #[test]
+    fn the_llm_probe_reuses_the_resolved_key_and_runs_the_command_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let _lock = crate::smime::test_support::lock_fake_tools();
+        let program = dir.path().join("counting-api-key");
+        let runs = dir.path().join("runs.txt");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\n\
+                 count='{}'\n\
+                 n=0\n\
+                 [ -f \"$count\" ] && n=$(cat \"$count\")\n\
+                 n=$((n + 1))\n\
+                 printf '%s\\n' \"$n\" > \"$count\"\n\
+                 [ \"$n\" -eq 3 ] && exit 1\n\
+                 printf '%s\\n' 'api-key-value'\n",
+                runs.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&program).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&program, perms).unwrap();
+        }
+        let program = program.to_string_lossy().into_owned();
+        let mut p = ScriptedPrompter::new([
+            Answer::Text(String::new()), // base URL: draft default
+            Answer::Text(String::new()), // model: draft default
+            Answer::Text("y".into()),    // needs an API key?
+            Answer::Index(2),            // secret backend: command
+            Answer::Text(program.clone()),
+            Answer::Text(String::new()), // secret arguments
+        ]);
+        let mut probes = FakeProbes::default();
+        let mut draft = Draft::new();
+
+        llm(&mut p, &mut probes, &mut draft, &expected_categories()).unwrap();
+
+        assert_eq!(probes.llm_calls, 1);
+        assert_eq!(
+            probes.llm_api_keys,
+            [Some("api-key-value".to_string())],
+            "the probe must receive the value ask_secret resolved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&runs).unwrap().trim(),
+            "2",
+            "the store verification plus ask_secret's resolution, with no probe run"
+        );
     }
 
     #[test]

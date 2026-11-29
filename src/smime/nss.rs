@@ -360,12 +360,10 @@ pub fn list_identities(cfg: &SmimeConfig) -> Result<Vec<String>> {
 /// password source failed, the tool exited non-zero, or it could not run), so
 /// `krantz check` can warn instead of failing. The database password only ever
 /// goes through a transient `0600` file, never argv.
+///
+/// This resolves `cfg.password_cmd` once and delegates to
+/// [`key_present_with_password`].
 pub fn key_present(cfg: &SmimeConfig, id: &NssIdentity) -> Result<Option<bool>> {
-    let dir = super::private_tempdir_builder("krantz-smime-keys-")
-        .tempdir()
-        .context("creating the S/MIME key-check directory")?;
-    let password_path = dir.path().join(DB_PASSWORD_FILE);
-
     let password = match resolve_db_password(cfg) {
         Ok(password) => password,
         Err(err) => {
@@ -373,6 +371,25 @@ pub fn key_present(cfg: &SmimeConfig, id: &NssIdentity) -> Result<Option<bool>> 
             return Ok(None);
         }
     };
+    key_present_with_password(cfg, id, password.as_deref())
+}
+
+/// Check whether the identity's nickname appears in `certutil -K`, using an
+/// already-resolved database password.
+///
+/// `password: None` means the database has no password; it never triggers a
+/// `cfg.password_cmd` lookup. The wizard resolves the password through its
+/// secret step and passes it here so the probe does not run the command again.
+/// The password only ever goes through a transient `0600` file, never argv.
+pub fn key_present_with_password(
+    cfg: &SmimeConfig,
+    id: &NssIdentity,
+    password: Option<&str>,
+) -> Result<Option<bool>> {
+    let dir = super::private_tempdir_builder("krantz-smime-keys-")
+        .tempdir()
+        .context("creating the S/MIME key-check directory")?;
+    let password_path = dir.path().join(DB_PASSWORD_FILE);
 
     let mut args = vec![OsString::from("-K"), OsString::from("-d"), db_arg(cfg)];
     if let Some(password) = password {
