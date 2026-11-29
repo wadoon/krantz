@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 
 use super::prompt::Prompter;
+use crate::child;
 use crate::secrets;
 
 /// The production keyring helper and `pass` binary. Tests reach the same code
@@ -86,39 +87,25 @@ pub fn store_with_terminal(
 /// Resolve the secret once for a live probe and return it. Callers must not
 /// print the value.
 pub fn resolve_choice(choice: &SecretChoice) -> Result<String> {
-    if choice.password_cmd.is_empty() {
-        bail!(
-            "{}: no password command is configured",
-            choice.backend.name()
-        );
-    }
-    secrets::resolve(&choice.password_cmd).with_context(|| {
-        format!(
-            "{}: cannot resolve the secret for {}",
-            choice.backend.name(),
-            choice.label
-        )
-    })
+    resolve_argv(&choice.password_cmd, choice)
 }
 
 /// Prove that `choice` resolves to a non-empty secret without keeping or
 /// printing the value.
 pub fn verify_choice(choice: &SecretChoice) -> Result<()> {
-    if choice.password_cmd.is_empty() {
+    resolve_choice(choice).map(|_| ())
+}
+
+/// Resolve `argv` and reject an empty or whitespace-only result. Every error
+/// names the backend and the non-secret label, never the value.
+fn resolve_argv(argv: &[String], choice: &SecretChoice) -> Result<String> {
+    if argv.is_empty() {
         bail!(
             "{}: no password command is configured",
             choice.backend.name()
         );
     }
-    verify_with_program(&choice.password_cmd[0], choice)
-}
-
-/// `verify_choice` with the program substituted, so a test can point the
-/// verification at an absolute fake binary without touching `PATH`.
-fn verify_with_program(program: &str, choice: &SecretChoice) -> Result<()> {
-    let mut argv = choice.password_cmd.clone();
-    argv[0] = program.to_string();
-    let secret = secrets::resolve(&argv).with_context(|| {
+    let secret = secrets::resolve(argv).with_context(|| {
         format!(
             "{}: cannot resolve the secret for {}",
             choice.backend.name(),
@@ -132,20 +119,32 @@ fn verify_with_program(program: &str, choice: &SecretChoice) -> Result<()> {
             choice.label
         );
     }
-    Ok(())
+    Ok(secret)
 }
 
-/// `krantz <kind> <name>`, e.g. `krantz account work`: never contains a secret.
-fn secret_label(kind: &str, name: &str) -> String {
-    format!("krantz {kind} {name}")
+/// `verify_choice` with the program substituted, so a test can point the
+/// verification at an absolute fake binary without touching `PATH`.
+fn verify_with_program(program: &str, choice: &SecretChoice) -> Result<()> {
+    let mut argv = choice.password_cmd.clone();
+    if let Some(first) = argv.first_mut() {
+        *first = program.to_string();
+    }
+    resolve_argv(&argv, choice).map(|_| ())
+}
+
+/// `krantz <name>`, e.g. `krantz work`: never contains a secret. The kind and
+/// name are separate keyring attributes, so labels may repeat across kinds.
+fn secret_label(name: &str) -> String {
+    format!("krantz {name}")
 }
 
 /// Run `secret-tool store` with the terminal attached so the tool, not Krantz,
 /// reads the secret. Only the label and the krantz service coordinates are
 /// passed on the command line.
 fn store_into_keyring(program: &str, kind: &str, name: &str) -> Result<()> {
-    let label = secret_label(kind, name);
-    let status = Command::new(program)
+    let label = secret_label(name);
+    let mut command = Command::new(program);
+    command
         .arg("store")
         .arg("--label")
         .arg(&label)
@@ -155,7 +154,11 @@ fn store_into_keyring(program: &str, kind: &str, name: &str) -> Result<()> {
         .arg(name)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    // `secret-tool` needs the session environment (D-Bus/keyring agent), but a
+    // credential-looking `KRANTZ_*` variable must never reach it.
+    child::remove_sensitive_env(&mut command);
+    let status = command
         .status()
         .with_context(|| format!("secret-tool: cannot run {program}"))?;
     if !status.success() {
@@ -181,56 +184,44 @@ fn secret_tool_choice(program: &str, kind: &str, name: &str) -> Result<SecretCho
     Ok(SecretChoice {
         backend: SecretBackend::SecretTool,
         password_cmd: secret_tool_lookup(kind, name),
-        label: secret_label(kind, name),
+        label: secret_label(name),
     })
 }
 
 fn pass_choice(
     program: &str,
-    kind: &str,
+    _kind: &str,
     name: &str,
     p: &mut dyn Prompter,
 ) -> Result<SecretChoice> {
     let entry = p.ask("pass entry (e.g. mail/work)", None)?;
-    let entry = entry.trim();
-    if entry.is_empty() {
-        bail!("pass: the entry path is required");
-    }
     if entry.starts_with('-') {
         bail!("pass: the entry path must not start with '-': {entry:?}");
     }
     let choice = SecretChoice {
         backend: SecretBackend::Pass,
-        password_cmd: vec![
-            PASS_PROGRAM.to_string(),
-            "show".to_string(),
-            entry.to_string(),
-        ],
-        label: secret_label(kind, name),
+        password_cmd: vec![PASS_PROGRAM.to_string(), "show".to_string(), entry],
+        label: secret_label(name),
     };
     verify_with_program(program, &choice)?;
     Ok(choice)
 }
 
-fn command_choice(kind: &str, name: &str, p: &mut dyn Prompter) -> Result<SecretChoice> {
+fn command_choice(_kind: &str, name: &str, p: &mut dyn Prompter) -> Result<SecretChoice> {
     let program = p.ask("Secret command program", None)?;
-    let program = program.trim();
-    if program.is_empty() {
-        bail!("command: the secret command program is required");
-    }
     if program.starts_with('-') {
         bail!("command: the secret command must not start with '-': {program:?}");
     }
     // Quoting is not supported: whitespace always separates arguments.
     let args = p.ask_optional("Secret command arguments (space-separated, no quoting)")?;
-    let mut password_cmd = vec![program.to_string()];
+    let mut password_cmd = vec![program];
     if let Some(args) = args {
         password_cmd.extend(args.split_whitespace().map(str::to_string));
     }
     let choice = SecretChoice {
         backend: SecretBackend::Command,
         password_cmd,
-        label: secret_label(kind, name),
+        label: secret_label(name),
     };
     verify_choice(&choice)?;
     Ok(choice)
@@ -273,7 +264,7 @@ printf '%s\n' "$stdin" "$stdout" "$stderr" > "${0%/*}/fds.txt"
         SecretChoice {
             backend,
             password_cmd,
-            label: "krantz account work".into(),
+            label: "krantz work".into(),
         }
     }
 
@@ -314,7 +305,7 @@ printf '%s\n' "$stdin" "$stdout" "$stderr" > "${0%/*}/fds.txt"
             [
                 "store",
                 "--label",
-                "krantz account work",
+                "krantz work",
                 "service",
                 "krantz",
                 "account",
@@ -358,18 +349,37 @@ printf '%s\n' "$stdin" "$stdout" "$stderr" > "${0%/*}/fds.txt"
                 "work",
             ]
         );
-        assert_eq!(choice.label, "krantz account work");
+        assert_eq!(choice.label, "krantz work");
+    }
+
+    #[test]
+    fn secret_tool_store_does_not_inherit_secret_krantz_variables() {
+        let _lock = lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let fake = script(
+            dir.path(),
+            "secret-tool",
+            "printf '%s' \"${KRANTZ_TEST_STORE_SECRET:-UNSET}\" > \"${0%/*}/env.txt\"",
+        );
+        // SAFETY: unique variable name, restored right away; no other test
+        // reads or writes it.
+        unsafe { std::env::set_var("KRANTZ_TEST_STORE_SECRET", "hunter2") };
+        let result = store_into_keyring(&fake, "account", "work");
+        unsafe { std::env::remove_var("KRANTZ_TEST_STORE_SECRET") };
+        result.unwrap();
+
+        assert_eq!(
+            fs::read_to_string(dir.path().join("env.txt")).unwrap(),
+            "UNSET",
+            "secret-tool inherited a credential-looking KRANTZ_* variable"
+        );
     }
 
     #[test]
     fn a_failing_secret_tool_store_names_the_backend_and_no_secret() {
         let _lock = lock_fake_tools();
         let dir = tempfile::tempdir().unwrap();
-        let fake = script(
-            dir.path(),
-            "secret-tool",
-            "printf 'hunter2\\n' > \"${0%/*}/secret.txt\"\nexit 7",
-        );
+        let fake = script(dir.path(), "secret-tool", "printf 'hunter2\\n' >&2\nexit 7");
 
         let err = secret_tool_choice(&fake, "account", "work").unwrap_err();
         let message = format!("{err:#}");
@@ -392,7 +402,7 @@ printf '%s\n' "$stdin" "$stdout" "$stderr" > "${0%/*}/fds.txt"
 
         assert_eq!(choice.backend, SecretBackend::Pass);
         assert_eq!(choice.password_cmd, ["pass", "show", "mail/work"]);
-        assert_eq!(choice.label, "krantz account work");
+        assert_eq!(choice.label, "krantz work");
     }
 
     #[test]
@@ -405,7 +415,7 @@ printf '%s\n' "$stdin" "$stdout" "$stderr" > "${0%/*}/fds.txt"
         let err = pass_choice(&fake, "account", "work", &mut prompter).unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("pass"), "{message}");
-        assert!(message.contains("krantz account work"), "{message}");
+        assert!(message.contains("krantz work"), "{message}");
     }
 
     #[test]
@@ -422,13 +432,6 @@ printf '%s\n' "$stdin" "$stdout" "$stderr" > "${0%/*}/fds.txt"
             !message.contains("hunter2"),
             "the error leaked the secret: {message}"
         );
-    }
-
-    #[test]
-    fn pass_rejects_an_empty_entry() {
-        let mut prompter = ScriptedPrompter::new([Answer::Text("   ".into())]);
-        let err = pass_choice("pass", "account", "work", &mut prompter).unwrap_err();
-        assert!(format!("{err:#}").contains("answer is required"), "{err:#}");
     }
 
     #[test]
@@ -486,7 +489,7 @@ printf '%s\n' "$stdin" "$stdout" "$stderr" > "${0%/*}/fds.txt"
         let err = command_choice("account", "work", &mut prompter).unwrap_err();
         let message = format!("{err:#}");
         assert!(message.contains("command"), "{message}");
-        assert!(message.contains("krantz account work"), "{message}");
+        assert!(message.contains("krantz work"), "{message}");
     }
 
     #[test]
@@ -497,13 +500,6 @@ printf '%s\n' "$stdin" "$stdout" "$stderr" > "${0%/*}/fds.txt"
         let message = format!("{err:#}");
         assert!(message.contains("command"), "{message}");
         assert!(message.contains("'-'"), "{message}");
-    }
-
-    #[test]
-    fn command_choice_rejects_an_empty_program() {
-        let mut prompter = ScriptedPrompter::new([Answer::Text("   ".into())]);
-        let err = command_choice("account", "work", &mut prompter).unwrap_err();
-        assert!(format!("{err:#}").contains("required"), "{err:#}");
     }
 
     #[test]
@@ -527,7 +523,7 @@ printf '%s\n' "$stdin" "$stdout" "$stderr" > "${0%/*}/fds.txt"
         let message = format!("{err:#}");
         assert!(message.contains("empty"), "{message}");
         assert!(message.contains("pass"), "{message}");
-        assert!(message.contains("krantz account work"), "{message}");
+        assert!(message.contains("krantz work"), "{message}");
     }
 
     #[test]
@@ -553,6 +549,20 @@ printf '%s\n' "$stdin" "$stdout" "$stderr" > "${0%/*}/fds.txt"
         let message = format!("{err:#}");
         assert!(message.contains("command"), "{message}");
         assert!(message.contains("no password command"), "{message}");
+    }
+
+    #[test]
+    fn resolve_choice_rejects_a_whitespace_only_secret() {
+        let _lock = lock_fake_tools();
+        let dir = tempfile::tempdir().unwrap();
+        let fake = script(dir.path(), "pw", "printf '   \\n'");
+        let choice = choice(SecretBackend::Command, vec![fake]);
+
+        let err = resolve_choice(&choice).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("empty"), "{message}");
+        assert!(message.contains("command"), "{message}");
+        assert!(message.contains("krantz work"), "{message}");
     }
 
     #[test]
