@@ -2,8 +2,9 @@
 //!
 //! Text, Markdown, CSV and HTML are decoded in memory; DOCX and ODT are
 //! opened as zip archives and only the relevant XML entry is read, within an
-//! uncompressed-size cap. Nothing is extracted to disk and malformed input is
-//! reported as an error, never a panic. PDF extraction is deferred to Task 4.
+//! uncompressed-size cap. PDF text is delegated to the bounded `pdftotext`
+//! child in [`super::pdf`]. Nothing is extracted to disk and malformed input
+//! is reported as an error, never a panic.
 
 use std::io::{Cursor, Read};
 
@@ -12,7 +13,7 @@ use roxmltree::{Document, Node};
 use zip::result::ZipError;
 
 use crate::config::JournalConfig;
-use crate::journal::attach::AttachmentData;
+use crate::journal::attach::{AttachmentData, pdf_text};
 
 /// HTML → text conversion width, in characters.
 const HTML_WIDTH: usize = 80;
@@ -70,10 +71,7 @@ pub fn extract_text(a: &AttachmentData, cfg: &JournalConfig) -> TextExtract {
             "odt",
             extract_odt_bounded(&a.bytes, MAX_ZIP_ENTRY_BYTES, cfg.max_extract_chars),
         ),
-        "application/pdf" => (
-            "pdf",
-            Err(anyhow!("PDF text extraction is not implemented yet")),
-        ),
+        "application/pdf" => ("pdf", pdf_text(&a.bytes, cfg)),
         _ => {
             return TextExtract {
                 text: None,
@@ -780,16 +778,42 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn pdf_is_deferred_with_an_error() {
+    fn pdf_text_uses_the_configured_pdftotext() {
+        // `cat` stands in for `pdftotext`: it ignores `- -` and copies stdin.
+        // An absolute path also proves the configured binary is used.
+        let config = JournalConfig {
+            pdftotext: "/bin/cat".to_string(),
+            ..cfg(1000)
+        };
         let got = extract_text(
-            &data("application/pdf", "report.pdf", b"%PDF-1.7"),
-            &cfg(1000),
+            &data("application/pdf", "report.pdf", b"%PDF-1.7 fake body"),
+            &config,
+        );
+        assert_eq!(got.text.as_deref(), Some("%PDF-1.7 fake body"));
+        assert_eq!(got.extractor, "pdf");
+        assert_eq!(got.error, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_pdftotext_keeps_text_none_and_records_the_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tool = dir.path().join("absent-pdftotext");
+        let config = JournalConfig {
+            pdftotext: tool.display().to_string(),
+            ..cfg(1000)
+        };
+        let got = extract_text(
+            &data("application/pdf", "report.pdf", b"%PDF-1.7 fake body"),
+            &config,
         );
         assert_eq!(got.text, None);
         assert_eq!(got.extractor, "pdf");
         let error = got.error.expect("pdf error");
-        assert!(error.contains("not implemented"), "error: {error}");
+        assert!(error.contains("absent-pdftotext"), "error: {error}");
+        assert!(!error.contains("fake body"), "error: {error}");
     }
 
     #[test]
