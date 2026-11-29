@@ -32,6 +32,7 @@ tempfile = "3.27"
 toml = "1.2"
 ureq = "3.5"
 url = "2.5"
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 insta = { version = "1.49", features = ["json"] }
