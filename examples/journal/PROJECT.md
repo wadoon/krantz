@@ -8,5 +8,6 @@ enabled = true
 +++
 # Example project
 
-Anything here is yours. Krantz reads this page for context but never sends
-it to the model and never rewrites it.
+Krantz reads the front matter above to classify mail. Everything below this
+line is yours: it stays on this machine, is never sent to the model, and is
+never rewritten.

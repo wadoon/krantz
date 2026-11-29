@@ -159,9 +159,16 @@ impl Probes for RealProbes<'_> {
                 .validate_threads(&project.slug)
                 .with_context(|| format!("validating journal project {:?}", project.slug))?;
         }
+        let projects = registry.projects.len();
+        let enabled = registry
+            .projects
+            .values()
+            .filter(|project| project.enabled)
+            .count();
+        let project_noun = if projects == 1 { "project" } else { "projects" };
+        let thread_noun = if threads == 1 { "thread" } else { "threads" };
         Ok(format!(
-            "{} project(s), {threads} thread(s)",
-            registry.projects.len()
+            "{projects} {project_noun} ({enabled} enabled), {threads} {thread_noun}"
         ))
     }
 
@@ -757,6 +764,7 @@ enabled = true
         let paths = Paths::under(dir.path());
         let root = journal_root(&paths);
         let project = journal_project(&root, "krantz", JOURNAL_PROJECT);
+        journal_project(&root, "side", JOURNAL_DISABLED_PROJECT);
         journal_thread(&project, "2026-11-28-imap-timeouts", JOURNAL_THREAD);
         let before = tree(&root);
 
@@ -764,8 +772,10 @@ enabled = true
         probes.cfg = Some(Config::parse(JOURNAL_ENABLED).unwrap());
 
         let detail = probes.journal().unwrap();
-        assert!(detail.contains("1 project"), "{detail}");
-        assert!(detail.contains("1 thread"), "{detail}");
+        assert_eq!(
+            detail, "2 projects (1 enabled), 1 thread",
+            "the probe reports exact counts, including disabled projects"
+        );
         assert_eq!(tree(&root), before, "the journal probe must not write");
     }
 

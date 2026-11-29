@@ -66,6 +66,19 @@ max_actions_per_hour = 60
 burst_threshold = 20
 burst_window_seconds = 60
 
+# Optional project journals (design §2–§12). Each immediate subdirectory of
+# the root containing a PROJECT.md is one project; `krantz init --journal`
+# writes a sample. Attachments and external-link indexes arrive in a later
+# milestone, so only the core keys are listed here.
+[journal]
+enabled = false                    # opt in; journals never run by default
+root = "~/.local/share/krantz/journal"
+min_confidence = 0.6               # journal only at or above this project confidence
+model = ""                         # empty = llm.model
+max_file_bytes = 65536             # per model-written thread or SUMMARY.md
+shrink_guard_percent = 40          # queue a rewrite that loses more than this
+history_limit = 100                # snapshots kept per thread
+
 [actions.command.cleanup]
 path = "/usr/local/bin/krantz-cleanup"
 args = []

@@ -130,8 +130,9 @@ enabled = true
 +++
 # Example project
 
-Anything here is yours. Krantz reads this page for context but never sends
-it to the model and never rewrites it.
+Krantz reads the front matter above to classify mail. Everything below this
+line is yours: it stays on this machine, is never sent to the model, and is
+never rewritten.
 "#;
 
 /// Create `<journal root>/<slug>/PROJECT.md`, refusing an existing file
@@ -144,7 +145,7 @@ fn write_journal_sample(paths: &Paths, force: bool) -> Result<()> {
     let project_md = project.join("PROJECT.md");
     if project_md.exists() && !force {
         bail!(
-            "refusing to overwrite existing {} (use --force to replace it)",
+            "refusing to overwrite existing {} (it may contain your notes; use --force to replace it and delete them)",
             project_md.display()
         );
     }
@@ -237,10 +238,37 @@ mod tests {
             message.contains(&project_md.display().to_string()),
             "the error must name the existing project file: {message}"
         );
+        assert!(
+            message.contains("delete them"),
+            "the warning must say --force loses the human notes: {message}"
+        );
         assert_eq!(
             std::fs::read_to_string(&project_md).unwrap(),
             "hand-written notes\n",
             "the sample must not overwrite human notes"
         );
+    }
+
+    #[test]
+    fn init_journal_force_replaces_the_project_and_its_notes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::under(tmp.path());
+        let project = journal_root(&paths).join("journal");
+        std::fs::create_dir_all(&project).unwrap();
+        let project_md = project.join("PROJECT.md");
+        std::fs::write(&project_md, "hand-written notes\n").unwrap();
+
+        init(&paths, true, true).unwrap();
+
+        let text = std::fs::read_to_string(&project_md).unwrap();
+        assert!(
+            text.contains("Krantz reads the front matter above to classify mail."),
+            "explicit --force writes the sample: {text}"
+        );
+        assert!(
+            text.contains("never sent to the model"),
+            "the sample must state the notes' privacy: {text}"
+        );
+        assert!(!text.contains("hand-written notes"), "{text}");
     }
 }

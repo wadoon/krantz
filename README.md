@@ -55,6 +55,8 @@ Mail rules are rigid; LLM agents are unpredictable. krantz splits the problem:
 - JSONL audit log, atomic state with `.bak` recovery, crash reconciliation.
 - Decrypt S/MIME encrypted mail and verify signed mail through your existing
   NSS identity; a bad or untrusted signature queues dangerous actions.
+- Keep a living journal per project: one summary, one file per discussion, a
+  generated index, history, and a review queue for guard-tripped updates.
 - `krantz check` verifies accounts, folders, S/MIME tools and identity,
   calendar, notifications, and the LLM before you enable the service.
 - Stateless `krantz classify --eml` for tuning categories offline.
@@ -95,7 +97,7 @@ facts — a hallucinated date cannot create a calendar event.
 cargo build --release
 install -m0755 target/release/krantz ~/.local/bin/krantz
 
-krantz init
+krantz init                               # add --journal for a sample project
 $EDITOR ~/.config/krantz/config.toml      # accounts, calendar, LLM endpoint
 $EDITOR ~/.config/krantz/categories.md    # categories and actions
 krantz check                              # verify everything before running
@@ -273,6 +275,104 @@ Out of scope: signing or encrypting outgoing mail, in-process PKCS#11, PGP,
 multiple identities per account, nesting deeper than one layer, and
 certificate management.
 
+## Project journals
+
+A project journal is a living page per project. Mail that the classifier labels
+with a project is routed to one discussion thread; the model writes the prose
+and Krantz owns paths, validation, snapshots, and review.
+
+```toml
+[journal]
+enabled = true
+root = "~/.local/share/krantz/journal"
+min_confidence = 0.6               # journal only at or above this project confidence
+model = ""                         # empty = llm.model
+max_file_bytes = 65536             # per model-written thread or SUMMARY.md
+shrink_guard_percent = 40          # queue a rewrite that loses more than this
+history_limit = 100                # snapshots kept per thread
+```
+
+`krantz init --journal` creates the journal root and a sample
+`journal/PROJECT.md`; without `--journal`, `init` does not touch journals.
+`examples/journal/PROJECT.md` is the same sample project.
+
+### Projects and files
+
+```text
+<journal root>/
+  krantz/                          # project; directory name == slug
+    PROJECT.md                     # your registry entry and notes
+    SUMMARY.md                     # model-written project status page
+    INDEX.md                       # generated; never hand-edited
+    AUDIT.md                       # human-readable change log
+    threads/
+      2026-11-29-imap-timeouts.md  # one discussion
+    history/<timestamp>/...        # snapshots of everything replaced
+    pending/<id>.json              # guard-tripped proposal
+    pending/<id>.diff
+```
+
+- **`PROJECT.md`** registers a project and holds your notes. The front matter
+  needs `slug`, `name`, and `description` (`aliases`, `keywords`, and `enabled`
+  are optional); the slug must equal the directory name. Only the slug, name,
+  description, and aliases go to the classifier. The notes below the front
+  matter stay local, are never sent to the model, and are never rewritten.
+- **`threads/<date>-<slug>.md`** is one discussion. It has `+++` front matter
+  (`id`, `title`, `status`, dates, optional `next_action`, `deadline`,
+  `people`, `awaiting`) and the headings `# <title>`, `## Summary`, `## Log`,
+  `## Links`. Krantz generates the id and path from the title; the model never
+  chooses a path.
+- **`SUMMARY.md`** is the model-written status page with `# <project>`,
+  `## Status`, and `## Focus`.
+- **`INDEX.md`** is rebuilt from the thread files: open threads, deadlines,
+  recently closed threads, and links to the audit. Do not hand-edit it.
+- **`AUDIT.md`** is the readable event log; the same events go to
+  `audit.jsonl`.
+
+The classifier labels each mail with a project and `project_confidence`. A
+mail is journaled only when the project exists, is enabled, and the confidence
+is at least `min_confidence`; one mail updates one thread (or opens one new
+thread). `dry_run = true` never calls the journal model and never touches the
+journal.
+
+### Review, history, and audit
+
+Before writing, Krantz validates the proposed thread and summary (front matter,
+required headings, size, and a shrink guard), snapshots every replaced file to
+`history/`, writes atomically, rebuilds `INDEX.md`, and appends `AUDIT.md` and
+`audit.jsonl`. A proposal that fails a guard is not written: it is queued as
+`pending/<id>.json` plus a review diff, and the audit records
+`journal.update` with `event = "guard_tripped"`.
+
+```sh
+krantz journal list
+krantz journal show krantz [thread]
+krantz journal pending [project]
+krantz journal diff krantz 2026-11-29-imap-timeouts-1
+krantz journal accept krantz 2026-11-29-imap-timeouts-1
+krantz journal reject krantz 2026-11-29-imap-timeouts-1
+krantz journal history krantz [thread]
+krantz journal undo krantz [thread]
+krantz journal audit krantz
+krantz journal reindex [project]
+```
+
+`accept` re-validates the stored proposal and never bypasses a guard; if the
+current page makes it invalid, Krantz reports the reason and leaves the queue
+in place. `reject` discards it. Review needs no LLM endpoint or network access.
+`audit.jsonl`/`AUDIT.md` record accepted updates, guard trips, review
+decisions, undo/reindex, and errors with the model, prompt version, hashed
+mail id, content hashes, line counts, and guard verdict — never bodies,
+attachment contents, or URLs.
+
+`krantz check` validates the journal root, every `PROJECT.md`, unique slugs,
+and every thread file. A broken registry is fatal at startup; one bad thread is
+reported by `check` and skipped by the daemon.
+
+Attachments, document versions, and external-link indexes are the next journal
+milestone. This milestone writes threads, summary, index, history, review
+files, and audit.
+
 ## Commands
 
 | Command | Purpose |
@@ -286,9 +386,14 @@ certificate management.
 | `krantz undo <id>` | Reverse a recorded move or flag |
 | `krantz pause` / `resume` | Hold or resume non-notify auto actions |
 | `krantz classify --eml msg.eml [--account work] [--json]` | Classify one file, print the plan, execute nothing; `--account` applies that account's S/MIME extraction and policy gate |
-| `krantz check` | Verify config, folders, S/MIME tools and identity, CalDAV, notifications, LLM |
+| `krantz check` | Verify config, folders, S/MIME tools and identity, journals, CalDAV, notifications, LLM |
+| `krantz journal list` / `show <project> [thread]` | Projects with open/pending counts; a project or thread page |
+| `krantz journal pending` / `diff <project> <id>` | Guard-tripped proposals and their diffs |
+| `krantz journal accept` / `reject <project> <id>` | Re-validate and apply, or discard, a queued proposal |
+| `krantz journal history` / `undo <project> [thread]` | Snapshots and restoring the latest one |
+| `krantz journal audit <project>` / `reindex [project]` | Tail `AUDIT.md`; rebuild generated indexes |
 | `krantz clean --older-than 30d` | Delete stale failed items |
-| `krantz init` | Write starter config and categories |
+| `krantz init [--journal]` | Write starter config, categories, and an optional sample journal project |
 
 `approve` and `reject` only write decision files; the daemon consumes them
 within a second. The CLI never executes mail actions and never edits
@@ -330,6 +435,11 @@ within a second. The CLI never executes mail actions and never edits
   Message-ID, never bodies. Bodies are written to a separate `0600` file only
   when `log_message_bodies = true`.
 - Queued items keep subject and sender for `review`, never the body.
+- A journal update sends the project metadata, `SUMMARY.md`, generated index,
+  candidate thread pages, and the mail to the journal model at the same
+  endpoint (the body is empty when `send_body = false`). The `PROJECT.md` notes
+  body never leaves the machine, and this milestone sends no attachments or
+  extracted links.
 - API keys are read from the environment variable named by `llm.api_key_env`
   and sent only as a `Bearer` header. `check` never prints them. Command and
   notification-command children receive only
@@ -346,6 +456,7 @@ within a second. The CLI never executes mail actions and never edits
 | Config | `$XDG_CONFIG_HOME/krantz/config.toml` |
 | Categories | `$XDG_CONFIG_HOME/krantz/categories.md` |
 | State, audit, queue | `$XDG_STATE_HOME/krantz/` |
+| Project journals (default) | `$XDG_DATA_HOME/krantz/journal/` |
 
 State directories are `0700`; every file krantz writes is `0600`. State is one
 JSON snapshot written temp → fsync → rename → directory fsync, with a `.bak`
@@ -376,7 +487,7 @@ construction, the file queue, atomic state recovery, IMAP command construction,
 CalDAV XML/similarity, notification limits, command I/O, the daemon tick, the
 CLI, and an end-to-end poll → classify → queue → approve → act → audit loop.
 Real `openssl smime` sign/encrypt/decrypt round trips run when `openssl` is
-installed and skip with a note otherwise. 523 tests run by default; two are
+installed and skip with a note otherwise. 822 tests run by default; two are
 `#[ignore]`.
 
 Live tests are opt-in:
@@ -406,7 +517,8 @@ KRANTZ_IMAP_DESTRUCTIVE=1 \
   tools rather than PKCS#11, so the key is exported transiently per decryption.
 - **No OAuth2.** App passwords only (Gmail/M365 via app password or an
   app-password-capable provider).
-- **No Gmail label APIs, attachment processing, or reply drafting.**
+- **No Gmail label APIs or reply drafting.** Journal attachments, document
+  versions, and external-link indexes arrive in the next journal milestone.
 - **STARTTLS session reads are not bounded** by the `imap` 2.4 API; implicit
   TLS (993) is fully bounded. Prefer 993.
 - **Single user, Linux desktop.** The socket-less design and notification
