@@ -69,6 +69,8 @@ fn thread(id: &str, title: &str, markdown: &str) -> ThreadMeta {
 
 fn mail() -> MailDigest {
     MailDigest {
+        account: "work".into(),
+        message_id: "<mail@example.org>".into(),
         subject: "MAIL-SUBJECT-MARKER".into(),
         from: "Alice <alice@example.org>".into(),
         date: "Sun, 28 Nov 2026 09:00:00 +0100".into(),
@@ -640,6 +642,17 @@ async fn a_close_tag_in_the_mail_cannot_break_the_wrapper() {
     }
 }
 
+#[test]
+fn model_name_reports_the_effective_model() {
+    let empty =
+        LlmJournalModel::from_config(cfg("http://127.0.0.1:9"), cats(), vec![], "").unwrap();
+    assert_eq!(empty.model_name(), "test-model");
+    let overridden =
+        LlmJournalModel::from_config(cfg("http://127.0.0.1:9"), cats(), vec![], "journal-model")
+            .unwrap();
+    assert_eq!(overridden.model_name(), "journal-model");
+}
+
 #[tokio::test]
 async fn empty_model_override_keeps_the_llm_model() {
     let server = MockServer::start().await;
@@ -658,6 +671,10 @@ struct Fake {
 }
 
 impl JournalModel for Fake {
+    fn model_name(&self) -> &str {
+        "fake"
+    }
+
     fn propose(&mut self, _req: &JournalRequest) -> Result<JournalProposal> {
         self.calls += 1;
         Ok(JournalProposal {

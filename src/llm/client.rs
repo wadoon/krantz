@@ -337,6 +337,12 @@ impl LlmClient {
         Self::new(cfg, cats, projects)
     }
 
+    /// The effective model name of this client (`[journal] model` when set,
+    /// otherwise `[llm] model`). Audit records use it.
+    pub fn model_name(&self) -> &str {
+        &self.cfg.model
+    }
+
     /// One generic strict-JSON completion with a custom system/user prompt.
     ///
     /// This is the journal editor's call (design §4): it reuses the same

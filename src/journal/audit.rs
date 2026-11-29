@@ -296,6 +296,11 @@ impl JournalAudit<'_> {
         if event.is_update() {
             line.push_str(&format!(" — +{}/−{}", detail.added, detail.removed));
         }
+        if let Some(guard) = &detail.guard
+            && event == JournalEvent::GuardTripped
+        {
+            line.push_str(&format!(" — guard {}", inline_code(guard)));
+        }
         if !note.is_empty() {
             line.push_str(&format!(" — \"{note}\""));
         }
@@ -519,6 +524,42 @@ mod tests {
         assert_eq!(
             markdown,
             "- 2026-11-28T14:07:40Z — guard tripped — thread `caldav-sync` — +0/−0 — \"summary lost required heading\"\n"
+        );
+    }
+
+    #[test]
+    fn guard_reason_is_rendered_in_the_markdown_line() {
+        let (tmp, dir) = project("alpha");
+        let path = tmp.path().join("audit.jsonl");
+        let mut audit = Audit::open(&path, 100_000, 2).unwrap();
+        let mut journal = JournalAudit {
+            audit: &mut audit,
+            project_dir: dir.clone(),
+        };
+        let detail = JournalDetail {
+            guard: Some("missing required heading `## Log`".into()),
+            ..JournalDetail::default()
+        };
+
+        journal
+            .log_with(
+                "2026-11-28T14:07:40Z",
+                JournalEvent::GuardTripped,
+                Some("caldav-sync"),
+                "model note",
+                &detail,
+            )
+            .unwrap();
+
+        let markdown = read_markdown(&dir);
+        assert!(
+            markdown.contains("guard `missing required heading '## Log'`"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("model note"), "{markdown}");
+        assert_eq!(
+            read_jsonl(&path)[0]["guard"],
+            "missing required heading `## Log`"
         );
     }
 

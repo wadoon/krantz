@@ -10,18 +10,20 @@
 //! index; and audits the result.
 //!
 //! A guard refusal writes nothing: the proposal lands in `pending/<id>.json`
-//! for review. A model or I/O error is audited as `journal.error` and returned
+//! for review. A disabled journal or project is refused before any model call
+//! or write. A model or I/O error is audited as `journal.error` and returned
 //! as [`UpdateOutcome::Failed`], never panicking. The only `Err` is a caller
 //! mistake (an unknown project or an unusable timestamp), because there is no
 //! project directory to audit against.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate};
 use sha2::Digest;
 
-use crate::audit::Audit;
+use crate::audit::{Audit, message_id_hash};
 use crate::config::JournalConfig;
 use crate::journal::audit::{DecisionSource, JournalAudit, JournalDetail, JournalEvent};
 use crate::journal::guard::{GuardFailure, GuardLimits, check_summary, check_thread};
@@ -42,6 +44,8 @@ const MAX_SLUG_CHARS: usize = 80;
 /// Above this many line pairs the audit line counts use a cheap estimate
 /// instead of the quadratic LCS.
 const MAX_LCS_CELLS: usize = 4_000_000;
+/// Candidate threads shown to the journal model (design §4).
+const MAX_CANDIDATE_THREADS: usize = 8;
 
 /// What one journal update did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,7 +54,8 @@ pub enum UpdateOutcome {
     Applied { thread: String, new_thread: bool },
     /// A guard refused the proposal; it is waiting in `pending/`.
     Queued { id: String, reason: String },
-    /// A model or I/O error stopped the update.
+    /// A model or I/O error stopped the update, or the journal/project is
+    /// disabled and the update was refused before any work.
     Failed,
 }
 
@@ -59,11 +64,10 @@ pub struct JournalService {
     registry: JournalRegistry,
     store: JournalStore,
     model: Box<dyn JournalModel>,
+    /// The `[journal]` settings, including the enable switch.
     cfg: JournalConfig,
     limits: GuardLimits,
     audit: Audit,
-    /// The configured journal model override, for audit records.
-    model_name: Option<String>,
 }
 
 impl JournalService {
@@ -79,10 +83,6 @@ impl JournalService {
             max_file_bytes: cfg.max_file_bytes,
             shrink_guard_percent: cfg.shrink_guard_percent,
         };
-        let model_name = {
-            let name = cfg.model.trim();
-            (!name.is_empty()).then(|| name.to_owned())
-        };
         Self {
             registry,
             store,
@@ -90,7 +90,6 @@ impl JournalService {
             cfg,
             limits,
             audit,
-            model_name,
         }
     }
 
@@ -108,18 +107,34 @@ impl JournalService {
         let Some(project) = self.registry.get(project_slug).cloned() else {
             bail!("unknown journal project {project_slug:?}");
         };
+        // A disabled journal or project is refused before any model call,
+        // snapshot, audit, or journal write.
+        if !self.cfg.enabled || !project.enabled {
+            return Ok(UpdateOutcome::Failed);
+        }
         let date = journal_date(now)?;
+        let mail_id_hash = message_id_hash(&mail.account, &mail.message_id);
 
         let summary = match self.store.read_summary(project_slug) {
             Ok(summary) => summary,
             Err(err) => {
-                return self.fail(&project, now, &format!("reading SUMMARY.md: {err:#}"));
+                return self.fail(
+                    &project,
+                    now,
+                    Some(&mail_id_hash),
+                    &format!("reading SUMMARY.md: {err:#}"),
+                );
             }
         };
         let threads = match self.store.threads(project_slug) {
             Ok(threads) => threads,
             Err(err) => {
-                return self.fail(&project, now, &format!("reading journal threads: {err:#}"));
+                return self.fail(
+                    &project,
+                    now,
+                    Some(&mail_id_hash),
+                    &format!("reading journal threads: {err:#}"),
+                );
             }
         };
         let index = render_index(&project, &threads, now);
@@ -127,13 +142,18 @@ impl JournalService {
             project: project.clone(),
             summary: summary.clone(),
             index,
-            threads: threads.clone(),
+            threads: rank_threads(&threads, mail),
             mail: mail.clone(),
         };
         let proposal = match self.model.propose(&request) {
             Ok(proposal) => proposal,
             Err(err) => {
-                return self.fail(&project, now, &format!("journal model failed: {err:#}"));
+                return self.fail(
+                    &project,
+                    now,
+                    Some(&mail_id_hash),
+                    &format!("journal model failed: {err:#}"),
+                );
             }
         };
 
@@ -141,18 +161,23 @@ impl JournalService {
         let (thread_id, thread_markdown) = if new_thread {
             let title = proposal.thread_title.as_deref().unwrap_or_default();
             if title.trim().is_empty() {
-                return self.fail(&project, now, "a new thread needs a non-empty title");
+                return self.fail(
+                    &project,
+                    now,
+                    Some(&mail_id_hash),
+                    "a new thread needs a non-empty title",
+                );
             }
             let slug = slugify(title);
             if slug.is_empty() {
                 return self.fail(
                     &project,
                     now,
+                    Some(&mail_id_hash),
                     "the new thread title has no usable slug characters",
                 );
             }
-            let base = format!("{date}-{slug}");
-            let id = unique_thread_id(&project.dir, &threads, &base);
+            let id = unique_thread_id(&project.dir, &threads, &date, &slug);
             let markdown = assign_thread_id(&proposal.thread_markdown, &id);
             (id, markdown)
         } else {
@@ -161,6 +186,7 @@ impl JournalService {
                 return self.fail(
                     &project,
                     now,
+                    Some(&mail_id_hash),
                     &format!("the model returned an unsafe thread id {id:?}"),
                 );
             }
@@ -168,6 +194,7 @@ impl JournalService {
                 return self.queue(
                     &project,
                     now,
+                    &mail_id_hash,
                     &threads,
                     &id,
                     &proposal.thread_markdown,
@@ -192,6 +219,7 @@ impl JournalService {
             return self.queue(
                 &project,
                 now,
+                &mail_id_hash,
                 &threads,
                 &thread_id,
                 &thread_markdown,
@@ -209,6 +237,7 @@ impl JournalService {
             return self.queue(
                 &project,
                 now,
+                &mail_id_hash,
                 &threads,
                 &thread_id,
                 &thread_markdown,
@@ -226,38 +255,93 @@ impl JournalService {
         if previous_thread.is_some()
             && let Err(err) = self.store.snapshot(&project.slug, &thread_rel)
         {
-            return self.fail(&project, now, &format!("snapshotting the thread: {err:#}"));
+            return self.fail(
+                &project,
+                now,
+                Some(&mail_id_hash),
+                &format!("snapshotting the thread: {err:#}"),
+            );
         }
         if had_summary && let Err(err) = self.store.snapshot(&project.slug, summary_rel) {
-            return self.fail(&project, now, &format!("snapshotting SUMMARY.md: {err:#}"));
+            return self.fail(
+                &project,
+                now,
+                Some(&mail_id_hash),
+                &format!("snapshotting SUMMARY.md: {err:#}"),
+            );
         }
 
         if let Err(err) =
             self.store
                 .write_atomic(&project.slug, &thread_rel, thread_markdown.as_bytes())
         {
-            return self.fail(&project, now, &format!("writing the thread: {err:#}"));
+            // The atomic rename may have published despite the error; restore
+            // and rebuild the index so the visible state is consistent.
+            self.rollback(
+                &project,
+                now,
+                &thread_rel,
+                summary_rel,
+                previous_thread,
+                had_summary,
+                &summary,
+                false,
+            );
+            return self.fail(
+                &project,
+                now,
+                Some(&mail_id_hash),
+                &format!("writing the thread: {err:#}"),
+            );
         }
         if let Err(err) = self.store.write_atomic(
             &project.slug,
             summary_rel,
             proposal.summary_markdown.as_bytes(),
         ) {
-            self.restore_thread(&project, &thread_rel, previous_thread);
-            return self.fail(&project, now, &format!("writing SUMMARY.md: {err:#}"));
+            self.rollback(
+                &project,
+                now,
+                &thread_rel,
+                summary_rel,
+                previous_thread,
+                had_summary,
+                &summary,
+                true,
+            );
+            return self.fail(
+                &project,
+                now,
+                Some(&mail_id_hash),
+                &format!("writing SUMMARY.md: {err:#}"),
+            );
         }
         if let Err(err) = self.store.rebuild_index(&project, now) {
-            self.restore_summary(&project, summary_rel, had_summary, &summary);
-            self.restore_thread(&project, &thread_rel, previous_thread);
-            return self.fail(&project, now, &format!("rebuilding INDEX.md: {err:#}"));
+            self.rollback(
+                &project,
+                now,
+                &thread_rel,
+                summary_rel,
+                previous_thread,
+                had_summary,
+                &summary,
+                true,
+            );
+            return self.fail(
+                &project,
+                now,
+                Some(&mail_id_hash),
+                &format!("rebuilding INDEX.md: {err:#}"),
+            );
         }
 
         let (added, removed) = line_changes(previous_thread, &thread_markdown);
         let detail = JournalDetail {
             added,
             removed,
-            model: self.model_name.clone(),
+            model: Some(self.model.model_name().to_owned()),
             prompt_version: Some(JOURNAL_PROMPT_VERSION.to_owned()),
+            mail_id_hash: Some(mail_id_hash.clone()),
             content_hash_before: previous_thread.map(content_hash),
             content_hash_after: Some(content_hash(&thread_markdown)),
             guard: Some(GUARD_PASSED.to_owned()),
@@ -281,18 +365,42 @@ impl JournalService {
         })
     }
 
+    /// Restore the thread and summary after a failed apply and rebuild the
+    /// index so it reflects the restored files.
+    ///
+    /// `summary_maybe_written` is false when the thread write itself failed
+    /// (the summary was never attempted) and true after a summary/index
+    /// failure. A failed rollback rebuild is logged as a possible inconsistency.
+    #[allow(clippy::too_many_arguments)]
+    fn rollback(
+        &self,
+        project: &Project,
+        now: &str,
+        thread_rel: &Path,
+        summary_rel: &Path,
+        previous_thread: Option<&str>,
+        had_summary: bool,
+        previous_summary: &str,
+        summary_maybe_written: bool,
+    ) {
+        self.restore_thread(project, thread_rel, previous_thread);
+        if summary_maybe_written {
+            self.restore_summary(project, summary_rel, had_summary, previous_summary);
+        }
+        if let Err(err) = self.store.rebuild_index(project, now) {
+            log::warn!(
+                "journal index rebuild after rollback failed; INDEX.md may be inconsistent: {err:#}"
+            );
+        }
+    }
+
     /// Restore the thread file after a later step failed, or remove a newly
     /// created thread. A rollback failure is logged: the original error is the
     /// one returned to the caller.
     fn restore_thread(&self, project: &Project, rel: &Path, previous: Option<&str>) {
         let result = match previous {
             Some(text) => self.store.write_atomic(&project.slug, rel, text.as_bytes()),
-            None => std::fs::remove_file(project.dir.join(rel)).map_err(|err| {
-                anyhow!(
-                    "removing the new thread {}: {err}",
-                    project.dir.join(rel).display()
-                )
-            }),
+            None => remove_if_exists(&project.dir.join(rel)),
         };
         if let Err(err) = result {
             log::warn!("journal rollback of {} failed: {err:#}", rel.display());
@@ -306,12 +414,7 @@ impl JournalService {
             self.store
                 .write_atomic(&project.slug, rel, previous.as_bytes())
         } else {
-            std::fs::remove_file(project.dir.join(rel)).map_err(|err| {
-                anyhow!(
-                    "removing the new summary {}: {err}",
-                    project.dir.join(rel).display()
-                )
-            })
+            remove_if_exists(&project.dir.join(rel))
         };
         if let Err(err) = result {
             log::warn!("journal rollback of {} failed: {err:#}", rel.display());
@@ -324,6 +427,7 @@ impl JournalService {
         &mut self,
         project: &Project,
         now: &str,
+        mail_id_hash: &str,
         threads: &[ThreadMeta],
         thread_id: &str,
         thread_markdown: &str,
@@ -351,14 +455,16 @@ impl JournalService {
             return self.fail(
                 project,
                 now,
+                Some(mail_id_hash),
                 &format!("writing the pending proposal: {err:#}"),
             );
         }
 
         let reason = failure.to_string();
         let detail = JournalDetail {
-            model: self.model_name.clone(),
+            model: Some(self.model.model_name().to_owned()),
             prompt_version: Some(JOURNAL_PROMPT_VERSION.to_owned()),
+            mail_id_hash: Some(mail_id_hash.to_owned()),
             content_hash_before: previous.map(content_hash),
             content_hash_after: Some(content_hash(thread_markdown)),
             guard: Some(reason.clone()),
@@ -380,10 +486,17 @@ impl JournalService {
     }
 
     /// Audit a model or I/O failure and turn it into `Failed`.
-    fn fail(&mut self, project: &Project, now: &str, message: &str) -> Result<UpdateOutcome> {
+    fn fail(
+        &mut self,
+        project: &Project,
+        now: &str,
+        mail_id_hash: Option<&str>,
+        message: &str,
+    ) -> Result<UpdateOutcome> {
         let detail = JournalDetail {
-            model: self.model_name.clone(),
+            model: Some(self.model.model_name().to_owned()),
             prompt_version: Some(JOURNAL_PROMPT_VERSION.to_owned()),
+            mail_id_hash: mail_id_hash.map(str::to_owned),
             guard: Some("error".to_owned()),
             decision_source: Some(DecisionSource::Auto),
             ..JournalDetail::default()
@@ -412,24 +525,84 @@ impl JournalService {
     }
 }
 
-/// The `YYYY-MM-DD` prefix of an RFC 3339 update timestamp.
+/// The `YYYY-MM-DD` date of an update timestamp.
+///
+/// Accepts exactly a 10-character `YYYY-MM-DD` date or a full RFC 3339
+/// timestamp; a date-shaped prefix of a longer string is not accepted.
 fn journal_date(now: &str) -> Result<String> {
-    let date = now
-        .get(..10)
-        .ok_or_else(|| anyhow!("journal timestamp {now:?} is not RFC 3339"))?;
-    NaiveDate::parse_from_str(date, "%Y-%m-%d")
-        .map_err(|_| anyhow!("journal timestamp {now:?} is not RFC 3339"))?;
-    Ok(date.to_owned())
+    let invalid = || anyhow!("journal timestamp {now:?} is not RFC 3339");
+    if now.len() == 10 {
+        NaiveDate::parse_from_str(now, "%Y-%m-%d").map_err(|_| invalid())?;
+        return Ok(now.to_owned());
+    }
+    let parsed = DateTime::parse_from_rfc3339(now).map_err(|_| invalid())?;
+    Ok(parsed.date_naive().format("%Y-%m-%d").to_string())
+}
+
+/// Remove `path`, treating an already-missing file as success.
+fn remove_if_exists(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(anyhow!("removing {}: {err}", path.display())),
+    }
+}
+
+/// Rank candidate threads for the route prompt (design §4).
+///
+/// Score is the number of distinct tokens shared by the mail's subject/from
+/// and the thread's title/people/next action; ties fall back to
+/// `last_touched` descending. The model only ever sees
+/// [`MAX_CANDIDATE_THREADS`] candidates, so ranking must happen before the
+/// request is built or an older relevant thread could never be merged.
+fn rank_threads(threads: &[ThreadMeta], mail: &MailDigest) -> Vec<ThreadMeta> {
+    let mail_tokens = tokens(&format!("{} {}", mail.subject, mail.from));
+    let mut scored: Vec<(usize, &ThreadMeta)> = threads
+        .iter()
+        .map(|thread| {
+            let mut text = String::new();
+            text.push_str(&thread.title);
+            text.push(' ');
+            text.push_str(&thread.people.join(" "));
+            text.push(' ');
+            if let Some(next_action) = &thread.next_action {
+                text.push_str(next_action);
+            }
+            let thread_tokens = tokens(&text);
+            (mail_tokens.intersection(&thread_tokens).count(), thread)
+        })
+        .collect();
+    scored.sort_by(|(left_score, left), (right_score, right)| {
+        right_score
+            .cmp(left_score)
+            .then_with(|| right.last_touched.cmp(&left.last_touched))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    scored
+        .into_iter()
+        .take(MAX_CANDIDATE_THREADS)
+        .map(|(_, thread)| thread.clone())
+        .collect()
+}
+
+/// Distinct lowercase alphanumeric tokens of `text`.
+fn tokens(text: &str) -> HashSet<String> {
+    text.split(|ch: char| !ch.is_alphanumeric())
+        .filter(|token| token.chars().count() > 1)
+        .map(str::to_lowercase)
+        .collect()
 }
 
 /// Lowercase `[a-z0-9-]` slug of a thread title, at most
-/// [`MAX_SLUG_CHARS`] characters.
+/// [`MAX_SLUG_CHARS`] characters and never ending in `-`.
 fn slugify(title: &str) -> String {
     let mut out = String::new();
     let mut separator = false;
     for ch in title.chars() {
         if ch.is_ascii_alphanumeric() {
-            if separator && !out.is_empty() && out.len() < MAX_SLUG_CHARS {
+            // Reserve room for both the separator and the next character so a
+            // cut cannot leave a trailing `-`.
+            if separator && !out.is_empty() && out.len() + 2 <= MAX_SLUG_CHARS {
                 out.push('-');
             }
             separator = false;
@@ -440,22 +613,41 @@ fn slugify(title: &str) -> String {
             separator = true;
         }
     }
+    while out.ends_with('-') {
+        out.pop();
+    }
     out
 }
 
-/// `base`, or the first free `base-2`, `base-3`, ... not already on disk.
-fn unique_thread_id(project_dir: &Path, threads: &[ThreadMeta], base: &str) -> String {
+/// The `date-slug` id, or the first free `date-slug-2`, `date-slug-3`, ...
+///
+/// A collision suffix is subtracted from the slug budget, so the slug part
+/// stays within [`MAX_SLUG_CHARS`] and never ends in `-`.
+fn unique_thread_id(project_dir: &Path, threads: &[ThreadMeta], date: &str, slug: &str) -> String {
     let dir = project_dir.join(THREADS_DIR);
-    let mut id = base.to_owned();
-    let mut suffix = 2;
+    let mut attempt = 1u32;
     loop {
+        let suffix = if attempt == 1 {
+            String::new()
+        } else {
+            format!("-{attempt}")
+        };
+        let room = MAX_SLUG_CHARS.saturating_sub(suffix.len());
+        let mut stem: String = slug.chars().take(room).collect();
+        while stem.ends_with('-') {
+            stem.pop();
+        }
+        let id = if stem.is_empty() {
+            format!("{date}{suffix}")
+        } else {
+            format!("{date}-{stem}{suffix}")
+        };
         let listed = threads.iter().any(|thread| thread.id == id);
         let on_disk = dir.join(format!("{id}.md")).exists();
         if !listed && !on_disk {
             return id;
         }
-        id = format!("{base}-{suffix}");
-        suffix += 1;
+        attempt += 1;
     }
 }
 
@@ -565,13 +757,16 @@ fn next_pending_id(project_dir: &Path, thread_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::fs;
     use std::path::PathBuf;
+    use std::rc::Rc;
 
     use serde_json::Value;
     use tempfile::TempDir;
 
     use super::*;
+    use crate::audit::message_id_hash;
     use crate::journal::{
         JournalModel, JournalProposal, JournalRequest, MailDigest, PendingJournal,
     };
@@ -620,14 +815,30 @@ mod tests {
         fn cfg(&self) -> JournalConfig {
             JournalConfig {
                 enabled: true,
-                model: "fake-model".into(),
                 ..JournalConfig::default()
             }
         }
 
         fn service(&self, model: Box<dyn JournalModel>) -> JournalService {
+            self.service_with_cfg(model, self.cfg())
+        }
+
+        fn service_with_cfg(
+            &self,
+            model: Box<dyn JournalModel>,
+            cfg: JournalConfig,
+        ) -> JournalService {
             let audit = Audit::open(&self.audit_path, 10_000_000, 2).unwrap();
-            JournalService::new(self.registry(), self.store(), model, self.cfg(), audit)
+            JournalService::new(self.registry(), self.store(), model, cfg, audit)
+        }
+
+        fn disable_project(&self) {
+            fs::write(
+                self.dir.join("PROJECT.md"),
+                "+++\nslug = \"krantz\"\nname = \"Krantz\"\n\
+                 description = \"Mail triage agent.\"\nenabled = false\n+++\n\nNotes.\n",
+            )
+            .unwrap();
         }
 
         fn put(&self, rel: &str, content: &str) {
@@ -672,9 +883,13 @@ mod tests {
     }
 
     fn thread_markdown(id: &str, title: &str, summary: &str) -> String {
+        thread_markdown_on(id, title, summary, "2026-11-29")
+    }
+
+    fn thread_markdown_on(id: &str, title: &str, summary: &str, last_touched: &str) -> String {
         format!(
             "+++\nid = \"{id}\"\ntitle = \"{title}\"\nstatus = \"active\"\n\
-             created = \"2026-11-28\"\nlast_touched = \"2026-11-29\"\n\
+             created = \"2026-11-28\"\nlast_touched = \"{last_touched}\"\n\
              next_action = \"Review the fixture\"\npeople = [\"alice@example.org\"]\n+++\n\
              # {title}\n\n## Summary\n\n{summary}\n\n## Log\n\n\
              - 2026-11-28: opened.\n\n## Links\n\n- none\n"
@@ -687,6 +902,8 @@ mod tests {
 
     fn mail() -> MailDigest {
         MailDigest {
+            account: "work".into(),
+            message_id: "<imap-timeouts@example.org>".into(),
             subject: "IMAP timeouts".into(),
             from: "Alice <alice@example.org>".into(),
             date: "Sun, 29 Nov 2026 09:00:00 +0100".into(),
@@ -700,24 +917,46 @@ mod tests {
 
     struct FakeModel {
         reply: std::result::Result<JournalProposal, String>,
+        seen: Option<Rc<RefCell<Vec<Vec<String>>>>>,
     }
 
     impl FakeModel {
         fn ok(proposal: JournalProposal) -> Self {
             Self {
                 reply: Ok(proposal),
+                seen: None,
             }
+        }
+
+        fn observing(proposal: JournalProposal) -> (Self, Rc<RefCell<Vec<Vec<String>>>>) {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            (
+                Self {
+                    reply: Ok(proposal),
+                    seen: Some(Rc::clone(&seen)),
+                },
+                seen,
+            )
         }
 
         fn err(message: &str) -> Self {
             Self {
                 reply: Err(message.into()),
+                seen: None,
             }
         }
     }
 
     impl JournalModel for FakeModel {
-        fn propose(&mut self, _req: &JournalRequest) -> Result<JournalProposal> {
+        fn model_name(&self) -> &str {
+            "fake-model"
+        }
+
+        fn propose(&mut self, req: &JournalRequest) -> Result<JournalProposal> {
+            if let Some(seen) = &self.seen {
+                seen.borrow_mut()
+                    .push(req.threads.iter().map(|thread| thread.id.clone()).collect());
+            }
             match &self.reply {
                 Ok(proposal) => Ok(proposal.clone()),
                 Err(message) => Err(anyhow::anyhow!("{message}")),
@@ -785,6 +1024,10 @@ mod tests {
         assert_eq!(record["project"], "krantz");
         assert_eq!(record["thread"], NEW_ID);
         assert_eq!(record["model"], "fake-model");
+        assert_eq!(
+            record["mail_id_hash"],
+            message_id_hash("work", "<imap-timeouts@example.org>")
+        );
         assert_eq!(record["decision_source"], "auto");
         assert_eq!(record["guard"], "passed");
         assert!(
@@ -908,6 +1151,10 @@ mod tests {
         assert!(
             record["guard"].as_str().unwrap().contains("## Log"),
             "{record}"
+        );
+        assert!(
+            fx.read("AUDIT.md").contains("## Log"),
+            "AUDIT.md must carry the guard reason, not only the model note"
         );
     }
 
@@ -1160,5 +1407,155 @@ mod tests {
             }
             other => panic!("expected an unknown-thread queue, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_disabled_journal_refuses_without_a_model_call_or_write() {
+        let fx = Fixture::new();
+        let mut cfg = fx.cfg();
+        cfg.enabled = false;
+        let mut service = fx.service_with_cfg(Box::new(FakeModel::err("must not be called")), cfg);
+
+        let outcome = service.update("krantz", &mail(), NOW).unwrap();
+
+        assert_eq!(outcome, UpdateOutcome::Failed);
+        assert!(!fx.exists("SUMMARY.md"));
+        assert!(!fx.exists("INDEX.md"));
+        assert!(fx.records().is_empty(), "a refusal must not be audited");
+    }
+
+    #[test]
+    fn a_disabled_project_refuses_without_a_model_call_or_write() {
+        let fx = Fixture::new();
+        fx.disable_project();
+        let mut service = fx.service(Box::new(FakeModel::err("must not be called")));
+
+        let outcome = service.update("krantz", &mail(), NOW).unwrap();
+
+        assert_eq!(outcome, UpdateOutcome::Failed);
+        assert!(!fx.exists("SUMMARY.md"));
+        assert!(!fx.exists("INDEX.md"));
+        assert!(fx.records().is_empty(), "a refusal must not be audited");
+    }
+
+    #[test]
+    fn an_older_relevant_thread_is_ranked_first() {
+        let fx = Fixture::new();
+        let relevant = "2026-01-01-imap-timeouts";
+        fx.put(
+            &format!("threads/{relevant}.md"),
+            &thread_markdown_on(relevant, "IMAP timeouts", "Old but relevant.", "2026-01-01"),
+        );
+        for index in 0..9 {
+            let id = format!("2026-11-29-unrelated-{index}");
+            fx.put(
+                &format!("threads/{id}.md"),
+                &thread_markdown_on(
+                    &id,
+                    &format!("Quarterly report {index}"),
+                    "New but unrelated.",
+                    "2026-11-29",
+                ),
+            );
+        }
+        fx.put("SUMMARY.md", &summary_markdown("Before."));
+        let (model, seen) = FakeModel::observing(proposal(
+            "new",
+            Some("Something new"),
+            thread_markdown("new", "Something new", "Unrelated mail."),
+            summary_markdown("After."),
+        ));
+        let mut service = fx.service(Box::new(model));
+
+        let outcome = service.update("krantz", &mail(), NOW).unwrap();
+
+        assert!(matches!(outcome, UpdateOutcome::Applied { .. }));
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].len(), MAX_CANDIDATE_THREADS);
+        assert_eq!(
+            seen[0][0], relevant,
+            "the older relevant thread must outrank newer unrelated ones: {:?}",
+            seen[0]
+        );
+    }
+
+    #[test]
+    fn an_index_failure_restores_the_thread_and_summary() {
+        let fx = Fixture::new();
+        let old_thread = thread_markdown(EXISTING, "CalDAV sync", "Old text.");
+        let old_summary = summary_markdown("Before.");
+        fx.put(&format!("threads/{EXISTING}.md"), &old_thread);
+        fx.put("SUMMARY.md", &old_summary);
+        fs::create_dir(fx.dir.join("INDEX.md")).unwrap();
+        let model = FakeModel::ok(proposal(
+            EXISTING,
+            None,
+            thread_markdown(EXISTING, "CalDAV sync", "New text."),
+            summary_markdown("After."),
+        ));
+        let mut service = fx.service(Box::new(model));
+
+        let outcome = service.update("krantz", &mail(), NOW).unwrap();
+
+        assert_eq!(outcome, UpdateOutcome::Failed);
+        assert_eq!(fx.read(&format!("threads/{EXISTING}.md")), old_thread);
+        assert_eq!(fx.read("SUMMARY.md"), old_summary);
+        let index = fx.dir.join("INDEX.md");
+        assert!(index.is_dir(), "the index path must not be replaced");
+        assert!(
+            fs::read_to_string(&index).is_err(),
+            "no stale generated index may remain"
+        );
+        let record = last_record(&fx);
+        assert_eq!(record["kind"], "journal.error");
+        assert!(
+            record["note"].as_str().unwrap().contains("INDEX.md"),
+            "{record}"
+        );
+    }
+
+    #[test]
+    fn journal_date_accepts_only_a_whole_date_or_rfc3339() {
+        assert_eq!(journal_date("2026-11-29").unwrap(), "2026-11-29");
+        assert_eq!(journal_date("2026-11-29T12:00:00Z").unwrap(), "2026-11-29");
+        assert_eq!(
+            journal_date("2026-11-29T12:00:00+01:00").unwrap(),
+            "2026-11-29"
+        );
+        assert!(journal_date("2026-11-29garbage").is_err());
+        assert!(journal_date("2026-13-99").is_err());
+    }
+
+    #[test]
+    fn slugs_do_not_end_in_a_dash() {
+        assert_eq!(slugify("IMAP timeouts"), "imap-timeouts");
+        assert_eq!(slugify("trailing ---"), "trailing");
+        let capped = slugify(&format!("{} tail", "a".repeat(MAX_SLUG_CHARS - 1)));
+        assert_eq!(capped.len(), MAX_SLUG_CHARS);
+        assert!(!capped.ends_with('-'), "{capped}");
+    }
+
+    #[test]
+    fn collision_suffixes_respect_the_slug_cap() {
+        let slug = "a".repeat(MAX_SLUG_CHARS);
+        let first = unique_thread_id(
+            std::path::Path::new("/nonexistent-project"),
+            &[],
+            "2026-11-29",
+            &slug,
+        );
+        let first_slug = first.strip_prefix("2026-11-29-").unwrap();
+        assert_eq!(first_slug.len(), MAX_SLUG_CHARS);
+        assert!(!first_slug.ends_with('-'));
+
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("threads")).unwrap();
+        fs::write(tmp.path().join(format!("threads/{first}.md")), "x").unwrap();
+        let second = unique_thread_id(tmp.path(), &[], "2026-11-29", &slug);
+        let second_slug = second.strip_prefix("2026-11-29-").unwrap();
+        assert!(second_slug.ends_with("-2"), "{second}");
+        assert_eq!(second_slug.len(), MAX_SLUG_CHARS);
+        assert!(!second_slug.trim_end_matches("-2").ends_with('-'));
     }
 }

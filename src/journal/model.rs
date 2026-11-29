@@ -74,6 +74,10 @@ const TRUNCATION_MARKER: &str = "\n[truncated]";
 /// does not read the configuration itself.
 #[derive(Clone, Debug)]
 pub struct MailDigest {
+    /// Account the mail arrived on (never sent to the model).
+    pub account: String,
+    /// RFC 5322 message id (never sent to the model).
+    pub message_id: String,
     pub subject: String,
     pub from: String,
     pub date: String,
@@ -142,6 +146,9 @@ struct UpdateDraft {
 /// The journal editor step of the pipeline.
 pub trait JournalModel {
     fn propose(&mut self, req: &JournalRequest) -> Result<JournalProposal>;
+
+    /// The effective model name, for audit records.
+    fn model_name(&self) -> &str;
 }
 
 /// The LLM-backed journal editor.
@@ -175,6 +182,10 @@ impl LlmJournalModel {
 }
 
 impl JournalModel for LlmJournalModel {
+    fn model_name(&self) -> &str {
+        self.client.model_name()
+    }
+
     fn propose(&mut self, req: &JournalRequest) -> Result<JournalProposal> {
         let summary_size = req.summary.chars().count();
         if summary_size > MAX_SUMMARY_CHARS {
