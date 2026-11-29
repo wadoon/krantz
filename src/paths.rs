@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::config::JournalConfig;
+use crate::config::{DEFAULT_JOURNAL_ROOT, JournalConfig};
 
 /// Every file location krantz reads or writes, resolved from one layout.
 #[derive(Clone)]
@@ -19,6 +19,9 @@ pub struct Paths {
     /// State directory: `$XDG_STATE_HOME/krantz` (or `root/state` under a
     /// sandbox root).
     pub state_dir: PathBuf,
+    /// Data directory: `$XDG_DATA_HOME/krantz` (or `root/data` under a
+    /// sandbox root); the default journal root lives under it.
+    pub data_dir: PathBuf,
     pub config_file: PathBuf,
     pub categories_file: PathBuf,
     // Produced interface for the later subcommands (status, run, ...): not
@@ -40,8 +43,9 @@ pub struct Paths {
 impl Paths {
     /// Resolve the standard XDG layout from the environment.
     ///
-    /// Falls back to `~/.config` / `~/.local/state` when `XDG_CONFIG_HOME` or
-    /// `XDG_STATE_HOME` is unset or empty.
+    /// Falls back to `~/.config` / `~/.local/state` / `~/.local/share` when
+    /// `XDG_CONFIG_HOME`, `XDG_STATE_HOME` or `XDG_DATA_HOME` is unset or
+    /// empty.
     pub fn from_env() -> Result<Paths> {
         let home = || home_dir().context("HOME is not set and no XDG directory is configured");
         let config_base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
@@ -52,22 +56,28 @@ impl Paths {
             Some(v) => PathBuf::from(v),
             None => home()?.join(".local").join("state"),
         };
+        let data_base = match std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            Some(v) => PathBuf::from(v),
+            None => home()?.join(".local").join("share"),
+        };
         Ok(Paths::new(
             config_base.join("krantz"),
             state_base.join("krantz"),
+            data_base.join("krantz"),
         ))
     }
 
-    /// Layout under a single sandbox root: `root/config` and `root/state`.
+    /// Layout under a single sandbox root: `root/config`, `root/state` and
+    /// `root/data`.
     ///
     /// Produced interface: exercised by the unit tests below and consumed by
     /// later subcommands that operate on a sandbox root.
     #[allow(dead_code)]
     pub fn under(root: &Path) -> Paths {
-        Paths::new(root.join("config"), root.join("state"))
+        Paths::new(root.join("config"), root.join("state"), root.join("data"))
     }
 
-    fn new(config_dir: PathBuf, state_dir: PathBuf) -> Paths {
+    fn new(config_dir: PathBuf, state_dir: PathBuf, data_dir: PathBuf) -> Paths {
         Paths {
             config_file: config_dir.join("config.toml"),
             categories_file: config_dir.join("categories.md"),
@@ -81,27 +91,39 @@ impl Paths {
             pid_file: state_dir.join("krantz.pid"),
             config_dir,
             state_dir,
+            data_dir,
         }
     }
 
     /// Resolve `[journal] root` to a concrete directory, expanding `~`.
     ///
-    /// Called at startup, never from config validation: it reads `HOME` but
-    /// creates and stats nothing.
+    /// The documented default resolves to `data_dir/journal`, so a sandbox
+    /// layout keeps it inside the sandbox. Called at startup, never from
+    /// config validation: it reads `HOME` but creates and stats nothing.
     pub fn journal_root(&self, journal: &JournalConfig) -> Result<PathBuf> {
+        if journal.root == DEFAULT_JOURNAL_ROOT {
+            return Ok(self.data_dir.join("journal"));
+        }
         let root = journal.root.as_str();
         if root.trim().is_empty() {
             bail!("journal.root must not be empty");
         }
-        if root == "~" {
-            return home_dir().context("journal.root is \"~\" but HOME is not set");
-        }
-        if let Some(rest) = root.strip_prefix("~/") {
-            return Ok(home_dir()
+        let expanded = if root == "~" {
+            home_dir().context("journal.root is \"~\" but HOME is not set")?
+        } else if let Some(rest) = root.strip_prefix("~/") {
+            if rest.starts_with('/') {
+                bail!("journal.root {root:?} must not escape HOME");
+            }
+            home_dir()
                 .context("journal.root starts with \"~/\" but HOME is not set")?
-                .join(rest));
+                .join(rest)
+        } else {
+            PathBuf::from(root)
+        };
+        if !expanded.is_absolute() {
+            bail!("journal.root must be an absolute path, got {root:?}");
         }
-        Ok(PathBuf::from(root))
+        Ok(expanded)
     }
 
     /// Create every directory in the layout with mode `0700`. Idempotent.
@@ -109,6 +131,7 @@ impl Paths {
         for dir in [
             &self.config_dir,
             &self.state_dir,
+            &self.data_dir,
             &self.pending_dir,
             &self.decisions_dir,
             &self.control_dir,
@@ -220,6 +243,7 @@ mod tests {
         let paths = Paths::under(Path::new("/tmp/krantz-test"));
         assert_eq!(paths.config_dir, PathBuf::from("/tmp/krantz-test/config"));
         assert_eq!(paths.state_dir, PathBuf::from("/tmp/krantz-test/state"));
+        assert_eq!(paths.data_dir, PathBuf::from("/tmp/krantz-test/data"));
         assert_eq!(
             paths.config_file,
             PathBuf::from("/tmp/krantz-test/config/config.toml")
@@ -271,6 +295,7 @@ mod tests {
         for dir in [
             &paths.config_dir,
             &paths.state_dir,
+            &paths.data_dir,
             &paths.pending_dir,
             &paths.decisions_dir,
             &paths.control_dir,
@@ -335,6 +360,46 @@ mod tests {
             paths.journal_root(&journal_with_root("~")).unwrap(),
             PathBuf::from(&home)
         );
+    }
+
+    #[test]
+    fn journal_root_default_resolves_under_data_dir() {
+        let paths = Paths::under(Path::new("/tmp/krantz-test"));
+        assert_eq!(
+            paths.journal_root(&JournalConfig::default()).unwrap(),
+            PathBuf::from("/tmp/krantz-test/data/journal")
+        );
+        // An explicit copy of the documented default stays sandboxed too.
+        assert_eq!(
+            paths
+                .journal_root(&journal_with_root(DEFAULT_JOURNAL_ROOT))
+                .unwrap(),
+            PathBuf::from("/tmp/krantz-test/data/journal")
+        );
+    }
+
+    #[test]
+    fn journal_root_rejects_relative_root() {
+        let paths = Paths::under(Path::new("/tmp/krantz-test"));
+        for root in ["journal", "./journal", "../journal", "~other/journal"] {
+            let err = paths.journal_root(&journal_with_root(root)).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("absolute"),
+                "unexpected error for {root:?}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn journal_root_rejects_tilde_path_that_escapes_home() {
+        let paths = Paths::under(Path::new("/tmp/krantz-test"));
+        for root in ["~//etc", "~///tmp/journal"] {
+            let err = paths.journal_root(&journal_with_root(root)).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("escape"),
+                "unexpected error for {root:?}: {err:#}"
+            );
+        }
     }
 
     #[test]

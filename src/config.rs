@@ -240,6 +240,12 @@ pub struct ActionsConfig {
     pub command: BTreeMap<String, CommandConfig>,
 }
 
+/// The documented default journal root (design §11).
+///
+/// `Paths::journal_root` resolves this value to `Paths::data_dir/journal`, so
+/// a sandbox layout keeps the default under its sandbox root.
+pub const DEFAULT_JOURNAL_ROOT: &str = "~/.local/share/krantz/journal";
+
 /// `[journal]` settings (design §11).
 ///
 /// Every field has a default, so an absent table keeps the journal off and a
@@ -268,7 +274,7 @@ impl Default for JournalConfig {
     fn default() -> Self {
         JournalConfig {
             enabled: false,
-            root: "~/.local/share/krantz/journal".into(),
+            root: DEFAULT_JOURNAL_ROOT.into(),
             min_confidence: 0.6,
             model: String::new(),
             max_file_bytes: 65536,
@@ -961,5 +967,24 @@ mod tests {
     fn rejects_unknown_journal_key() {
         let toml = format!("{}[journal]\nbogus = 1\n", without_journal());
         assert!(Config::parse(&toml).is_err());
+    }
+
+    #[test]
+    fn accepts_journal_boundary_values() {
+        for confidence in ["0.0", "1.0"] {
+            let toml = full_toml()
+                .replace(
+                    "min_confidence = 0.6",
+                    &format!("min_confidence = {confidence}"),
+                )
+                .replace("shrink_guard_percent = 40", "shrink_guard_percent = 100")
+                .replace("max_file_bytes = 65536", "max_file_bytes = 1")
+                .replace("history_limit = 100", "history_limit = 1");
+            let c = Config::parse(&toml).unwrap();
+            assert_eq!(c.journal.min_confidence, confidence.parse::<f64>().unwrap());
+            assert_eq!(c.journal.shrink_guard_percent, 100);
+            assert_eq!(c.journal.max_file_bytes, 1);
+            assert_eq!(c.journal.history_limit, 1);
+        }
     }
 }
