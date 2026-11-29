@@ -61,7 +61,8 @@ pub enum Cmd {
     Init(InitArgs),
     /// Interactively build a config and verify every connection
     Setup {
-        /// Replace an existing config instead of offering a backup
+        /// Replace an existing config without asking (a timestamped backup is
+        /// still made)
         #[arg(long)]
         force: bool,
     },
