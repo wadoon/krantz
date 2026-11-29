@@ -294,7 +294,9 @@ pub fn list_pending(project_dir: &Path) -> Result<Vec<PendingJournal>>;
 pub fn write_pending(project_dir: &Path, p: &PendingJournal) -> Result<()>;
 pub fn unified_diff(old: &str, new: &str, context: usize) -> String;
 pub fn accept_pending(service: &mut JournalService, project_dir: &Path, id: &str, now: &str) -> Result<UpdateOutcome>;
-pub fn reject_pending(project_dir: &Path, id: &str) -> Result<()>;
+pub fn remove_pending(project_dir: &Path, id: &str) -> Result<()>;
+// Rejection goes through JournalService::reject_pending (audited); there is no
+// free reject function.
 ```
 
 - [ ] **Step 1: Write failing tests** — diff has `---/+++/@@` and context; pending JSON round-trips; accept re-validates and applies, snapshots, audits, deletes pending; accept with a now-invalid proposal fails and leaves pending; reject deletes without touching files; list sorted by created_at.
