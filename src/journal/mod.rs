@@ -15,13 +15,17 @@
 pub mod audit;
 pub mod guard;
 pub mod model;
+pub mod pending;
 pub mod registry;
+pub mod service;
 pub mod store;
 pub mod types;
 
 pub use audit::{DecisionSource, JournalAudit, JournalDetail, JournalEvent};
 pub use guard::{GuardFailure, GuardLimits, check_summary, check_thread};
 pub use model::{JournalModel, JournalProposal, JournalRequest, LlmJournalModel, MailDigest};
+pub use pending::{PendingJournal, write_pending};
 pub use registry::{JournalRegistry, Project, ProjectSummary, classifier_projects, parse_project};
+pub use service::{JournalService, UpdateOutcome};
 pub use store::{JournalStore, render_index};
 pub use types::{ThreadMeta, ThreadStatus, parse_thread, thread_display, validate_summary};

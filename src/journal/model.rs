@@ -31,8 +31,14 @@ use crate::journal::{Project, ProjectSummary, ThreadMeta};
 use crate::llm::client::LlmClient;
 use crate::model::{Facts, SmimeFacts};
 
-/// Output bound for the update call: a 32k-character thread plus summary.
-pub const JOURNAL_MAX_OUTPUT_TOKENS: u32 = 16_384;
+/// Output bound for the update call: a 32k-character thread plus a 32k
+/// summary. Both caps are characters, so the tokens must be sized for two
+/// near-limit files; 32,768 leaves room for JSON escaping overhead.
+pub const JOURNAL_MAX_OUTPUT_TOKENS: u32 = 32_768;
+
+/// Version recorded with every journal audit event (design §9). Bump this
+/// whenever either journal system prompt changes.
+pub const JOURNAL_PROMPT_VERSION: &str = "2026-11-28";
 
 /// Output bound for the route call: one id and an optional title.
 const ROUTE_MAX_OUTPUT_TOKENS: u32 = 256;
